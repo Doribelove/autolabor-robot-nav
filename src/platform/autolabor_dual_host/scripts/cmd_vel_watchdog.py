@@ -88,6 +88,10 @@ class CommandWatchdog:
             queue_size=1,
             tcp_nodelay=True,
         )
+        # Master RPCs can block. Keep the velocity timer independent of them.
+        self.graph_timer = rospy.Timer(
+            rospy.Duration(1.0 / self.graph_check_rate_hz), self._refresh_graph
+        )
         self.timer = rospy.Timer(
             rospy.Duration(1.0 / self.publish_rate_hz), self._tick
         )
@@ -133,6 +137,7 @@ class CommandWatchdog:
         return set()
 
     def _command_callback(self, message):
+        receipt = time.monotonic()
         values = (
             float(message.linear.x),
             float(message.linear.y),
@@ -145,7 +150,10 @@ class CommandWatchdog:
             values, self.max_linear_speed, self.max_angular_speed
         )
         with self.lock:
-            self.latest_receipt = time.monotonic()
+            # A delayed callback must not replace a newer command (including a stop).
+            if self.latest_receipt is not None and receipt < self.latest_receipt:
+                return
+            self.latest_receipt = receipt
             self.latest_command_error = "" if accepted else reason
             if accepted:
                 command = Twist()
@@ -185,39 +193,38 @@ class CommandWatchdog:
             )
         return ""
 
+    def _refresh_graph(self, _event=None):
+        check_started = time.monotonic()
+        graph_error = self._inspect_graph()
+        with self.lock:
+            self.graph_error = graph_error
+            self.last_graph_check = check_started
+
     def _tick(self, _event=None):
-        now = time.monotonic()
         with self.lock:
-            if now - self.last_graph_check >= 1.0 / self.graph_check_rate_hz:
-                self.graph_error = self._inspect_graph()
-                self.last_graph_check = now
-
-            command = self.latest_command
+            now = time.monotonic()
+            # Allow one command lease for the next scheduled graph check to finish.
+            graph_due = self.last_graph_check + 1.0 / self.graph_check_rate_hz
             receipt = self.latest_receipt
-            command_error = self.latest_command_error
-            graph_error = self.graph_error
-
-        output = Twist()
-        active = False
-        if not self.motion_enabled:
-            reason = "motion authorization is disabled"
-        elif graph_error:
-            reason = graph_error
-        elif command_error:
-            reason = command_error
-        elif command is None or receipt is None:
-            reason = "waiting for a valid command"
-        elif now - receipt > self.command_timeout_sec:
-            reason = "input command lease expired"
-        else:
-            output = command
-            active = True
-            reason = "fresh authorized command"
-
-        self.output_pub.publish(output)
-        with self.lock:
-            self.output_active = active
-            self.output_reason = reason
+            output = Twist()
+            self.output_active = False
+            if not self.motion_enabled:
+                self.output_reason = "motion authorization is disabled"
+            elif self.graph_error:
+                self.output_reason = self.graph_error
+            elif now - graph_due > self.command_timeout_sec:
+                self.output_reason = "ROS graph check overdue"
+            elif self.latest_command_error:
+                self.output_reason = self.latest_command_error
+            elif self.latest_command is None or receipt is None:
+                self.output_reason = "waiting for a valid command"
+            elif now - receipt > self.command_timeout_sec:
+                self.output_reason = "input command lease expired"
+            else:
+                output = self.latest_command
+                self.output_active = True
+                self.output_reason = "fresh authorized command"
+            self.output_pub.publish(output)
         self._publish_status()
 
     def _publish_status(self, force=False):
@@ -265,6 +272,9 @@ class CommandWatchdog:
         self.diagnostics_pub.publish(array)
 
     def _shutdown(self):
+        # A timer still waiting for the master must not resume motion on return.
+        with self.lock:
+            self.motion_enabled = False
         deadline = time.monotonic() + self.shutdown_zero_sec
         zero = Twist()
         while time.monotonic() < deadline:
