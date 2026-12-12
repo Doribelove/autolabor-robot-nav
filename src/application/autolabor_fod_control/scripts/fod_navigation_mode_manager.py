@@ -24,8 +24,8 @@ from std_srvs.srv import SetBool, SetBoolResponse, Trigger, TriggerResponse
 from autolabor_fod_msgs.msg import FodDetectionArray
 from autolabor_fod_control.visual_servo import PixelDetection, recovery_depth_allowed, validate_detection
 from autolabor_fod_control.gps_recovery import (
-    FOD_GOAL_RADIUS_M, FodGpsMemory, depth_point_in_world,
-    inside_vehicle_footprint, point_matches_recovery_goal,
+    FOD_ACQUIRE_MAX_RANGE_M, FOD_GOAL_RADIUS_M, FodGpsMemory, depth_point_in_world,
+    detection_outside_vehicle, point_matches_recovery_goal,
 )
 from autolabor_fod_control.recovery_verification import RecoveryVerification, TERMINAL, rear_corridor_clear
 
@@ -54,6 +54,9 @@ FOD_VERIFY = "FOD_VERIFY"
 RETURNING_GPS = "RETURNING_GPS"
 FOD_ABORTED = "FOD_ABORTED"
 FAULT_STOP = "FAULT_STOP"
+
+GROUP_RECOVERY_RADIUS_M = 4.5
+GPS_PICKUP_SPEED_MPS = 0.6
 
 
 def _strict_bool_param(name, default):
@@ -161,15 +164,29 @@ class FodNavigationModeManager:
         self.command_source = GPS_SOURCE
         self.visual_state = "UNKNOWN"
         self.gps_paused = False
+        self.remote_paused = False
+        self.remote_pause_started = None
+        self.remote_pause_revision = 0
+        self.remote_resume_gps = False
+        self.remote_visual_paused = False
+        self.remote_command_lock = threading.Lock()
         self.allow_move_base_goals = True
         self.latest_odom_receipt = None
         self.latest_linear_x = None
         self.latest_angular_z = None
         self.verification_enabled = _strict_bool_param('~verification_enabled', True)
-        self.verification_roi_top = float(rospy.get_param('/fod_visual_servo/roi_top_fraction', 0.0))
+        ground_top = rospy.get_param('/fod_visual_servo/roi_top_fraction', 0.0)
+        self.verification_roi_top = float(rospy.get_param('/fod_visual_servo/verification_roi_top_fraction', ground_top))
         self.verification_roi_bottom = float(rospy.get_param('/fod_visual_servo/roi_bottom_fraction', 1.0))
         self.verification_this_run = False
         self.verification = RecoveryVerification()
+        self.group_profile = self.group_profile_pending = False
+        self.group_handoff_candidate = None
+        self.group_visual_engaged = False
+        self.group_goal_wait_started = self.group_goal_wait_route_id = None
+        self.normal_recovery_radius_m = self.recovery_radius_m
+        self.normal_verification_roi = (0., self.verification_roi_top, 1., self.verification_roi_bottom)
+        self.verification_roi = self.normal_verification_roi
         self.verification_odom = None
         self.verification_scan = None
         self.verification_scan_receipt = None
@@ -273,8 +290,12 @@ class FodNavigationModeManager:
         self.mode_service = rospy.Service(
             "~set_fod_enabled", SetBool, self._set_fod_enabled_cb
         )
+        self.group_profile_service = rospy.Service(
+            '~set_group_profile', SetBool, self._set_group_profile_cb)
         self.direct_mode_service = rospy.Service(
             "~set_direct_fod_enabled", SetBool, self._set_direct_fod_enabled_cb)
+        self.remote_pause_service = rospy.Service(
+            "~set_remote_paused", SetBool, self._set_remote_paused_cb)
         self.prepare_goal_service = rospy.Service(
             "~prepare_gps_goal", Trigger, self._prepare_gps_goal_cb)
         self.verification_service = rospy.Service(
@@ -509,16 +530,27 @@ class FodNavigationModeManager:
                 return
             arrived = (route.get("state") == "COMPLETE"
                        and self.gps_route.get("active", False))
-            if (self.gps_fallback_enabled and self.recovery_armed and self.mode == GPS_ACTIVE
+            if ((self.gps_fallback_enabled or getattr(self, 'group_profile', False))
+                    and self.recovery_armed and self.mode == GPS_ACTIVE
                     and route.get("active") and self.gps_route.get("route_id")
                     and route.get("route_id") != self.gps_route.get("route_id")):
                 self.fod_gps_memory.reset()
                 self.fod_gps_point = None
                 self.fod_reference_goal = None
+                self.group_handoff_candidate = None
                 self.fod_approach_started = False
                 self.recovery_generation += 1
+                self.group_goal_wait_started = self.group_goal_wait_route_id = None
             self.gps_route = route
-            if (self.recovery_armed and self.mode == GPS_ACTIVE
+            if (arrived and self.recovery_armed and self.mode == GPS_ACTIVE
+                    and getattr(self, 'group_profile', False)):
+                # A near-target retry may reach GPS tolerance before the rod/
+                # motor startup and stable camera acquisition have finished.
+                # Retain this attempt; GPS arrival alone is not pickup proof.
+                self.group_goal_wait_started = time.monotonic()
+                self.group_goal_wait_route_id = route.get('route_id')
+                self.reason = '已到 GPS 点，等待机构和本点视觉接近；尚未完成回收'
+            elif (self.recovery_armed and self.mode == GPS_ACTIVE
                     and not route.get("active", False)
                     and (arrived or route.get("state") in ("CANCELED", "ABORTED", "SUPERSEDED", "KEEPOUT_BLOCKED"))):
                 self.recovery_armed = False
@@ -566,6 +598,8 @@ class FodNavigationModeManager:
             self.keepout_frame = frame
 
     def _detections_cb(self, msg):
+        if getattr(self, 'remote_paused', False):
+            return
         if self.gps_fallback_enabled:
             with self.lock:
                 if (msg.header.stamp.is_zero() or
@@ -594,9 +628,13 @@ class FodNavigationModeManager:
                     and detection.confidence >= self.min_confidence):
                 # Reinspect valid detector output from the configured image ROI.
                 # ZED currently publishes only lower-half detections.
-                # The navigation goal's 0.3 m circle does not limit reinspection.
+                # The navigation goal's matching radius does not limit reinspection.
                 # Missing depth may still prove a residual object; it must not count as an empty frame.
-                verification_observations.append(detection)
+                roi = getattr(self, 'verification_roi', (0., 0., 1., 1.))
+                if (not getattr(self, 'group_profile', False) or
+                        (detection.x < roi[2]*msg.image_width and detection.x+detection.width > roi[0]*msg.image_width
+                         and detection.y < roi[3]*msg.image_height and detection.y+detection.height > roi[1]*msg.image_height)):
+                    verification_observations.append(detection)
             if detection.class_name in self.allowed_class_names:
                 tracking_observations.append(detection)
             if (detection.class_name in self.allowed_class_names
@@ -623,6 +661,25 @@ class FodNavigationModeManager:
         with self.lock:
             self.camera_info = msg
 
+    def _set_group_profile_cb(self, request):
+        # One-shot setting for the NEXT arm request, not a motion request.
+        with self.lock:
+            self.group_profile_pending = bool(request.data)
+        return SetBoolResponse(True, '下一次回收使用分组参数' if request.data else '下一次使用普通单点参数')
+
+    def _new_verification(self, grouped=False):
+        self.group_profile = bool(grouped)
+        self.group_handoff_candidate = None
+        self.group_visual_engaged = False
+        self.group_goal_wait_started = self.group_goal_wait_route_id = None
+        self.fod_match_diagnostic = None
+        self.recovery_radius_m = GROUP_RECOVERY_RADIUS_M if grouped else self.normal_recovery_radius_m
+        self.verification_roi = (.35, .60, .65, .95) if grouped else self.normal_verification_roi
+        check = RecoveryVerification()
+        if grouped:
+            check.distance_m = 1.
+        return check
+
     def _set_verification_enabled_cb(self, request):
         with self.lock:
             if request.data and (self.mode not in (GPS_ACTIVE, FOD_COMPLETE_STOP, FOD_ABORTED) or self.recovery_armed):
@@ -638,12 +695,17 @@ class FodNavigationModeManager:
         return SetBoolResponse(success=True, message=(f'下一轮回收结束后倒退 {self.verification.distance_m:g} 米并检查相机'
                                                       if request.data else '回收后倒退复查已关闭'))
 
-    def _recovery_finished_locked(self, reason):
+    def _recovery_finished_locked(self, reason, handoff_detail=""):
         self.recovery_armed = False
         self.command_source = STOP_SOURCE
         self.allow_move_base_goals = False
         self.reason = reason
         self.mode = FOD_COMPLETE_STOP
+        if getattr(self, 'group_profile', False) and not self.group_visual_engaged:
+            verification_reason = '到达 GPS 点但未完成视觉接近，不能判定回收成功'
+            if handoff_detail:
+                verification_reason += '；' + handoff_detail
+            self.verification.finish('INCONCLUSIVE', verification_reason)
         if getattr(self, 'verification_this_run', False) and self.verification.phase == 'IDLE':
             self.verification.prepare()
             self.mode, self.reason = FOD_VERIFY, self.verification.reason
@@ -695,6 +757,8 @@ class FodNavigationModeManager:
                                                msg.gamepad_emergency, msg.robot_emergency))
 
     def _verification_image_cb(self, msg):
+        if getattr(self, 'remote_paused', False):
+            return
         with self.lock:
             current = self.verification
             if current.phase != 'OBSERVING':
@@ -707,8 +771,9 @@ class FodNavigationModeManager:
             import cv2
             import numpy as np
             image = cv2.imdecode(np.frombuffer(msg.data, np.uint8), cv2.IMREAD_GRAYSCALE)
-            band = (image[round(image.shape[0]*self.verification_roi_top):
-                          round(image.shape[0]*self.verification_roi_bottom)]
+            roi = getattr(self, 'verification_roi', (0.,self.verification_roi_top,1.,self.verification_roi_bottom))
+            band = (image[round(image.shape[0]*roi[1]):round(image.shape[0]*roi[3]),
+                          round(image.shape[1]*roi[0]):round(image.shape[1]*roi[2])]
                     if image is not None else None)
             valid = (band is not None and band.size > 0
                      and not (band.std() < 1. and (band.mean() < 2. or band.mean() > 253.)))
@@ -758,6 +823,27 @@ class FodNavigationModeManager:
         self.reason = check.reason
         return speed
 
+    def _record_fod_match_locked(self, generation, route_id, msg, reason, nearest_m=None):
+        if (generation != self.recovery_generation or route_id != self.gps_route.get("route_id")
+                or not (self.recovery_armed or self.mode in (ENTERING_FOD, FOD_ACTIVE))):
+            return
+        key = (generation, route_id)
+        diagnostic = getattr(self, "fod_match_diagnostic", None)
+        if diagnostic is None or diagnostic["key"] != key:
+            diagnostic = dict(key=key, closest_m=None, last_nonempty="")
+            self.fod_match_diagnostic = diagnostic
+        frame_detail = f"检测帧 {msg.header.stamp.to_sec():.3f}，原始检测 {len(msg.detections)} 个，{reason}"
+        if nearest_m is not None:
+            frame_detail += f"，最近候选距下发点 {nearest_m:.3f} 米"
+            if diagnostic["closest_m"] is None or nearest_m < diagnostic["closest_m"]:
+                diagnostic["closest_m"] = nearest_m
+        diagnostic["latest"] = frame_detail
+        if msg.detections:
+            diagnostic["last_nonempty"] = frame_detail
+        self.fod_gps_reason = f"匹配半径 {FOD_GOAL_RADIUS_M:g} 米；{frame_detail}"
+        if self.mode == GPS_ACTIVE:
+            rospy.loginfo_throttle(2.0, "FOD 交接候选 route_id=%s %s", route_id, self.fod_gps_reason)
+
     def _remember_fod_gps(self, msg, observations, tracking_observations):
         with self.lock:
             if not self._use_gps_fallback():
@@ -771,6 +857,7 @@ class FodNavigationModeManager:
             camera, pose, origin = self.camera_info, self.gps_pose, self.gps_origin
             generation = self.recovery_generation
             route = dict(self.gps_route)
+        goal_errors = []
         try:
             if camera is None or pose is None or origin is None:
                 raise ValueError("等待相机内参、GPS 定位和原点")
@@ -779,7 +866,7 @@ class FodNavigationModeManager:
                 raise ValueError("相机内参和检测坐标系/分辨率不一致")
             if msg.header.stamp.is_zero():
                 raise ValueError("检测缺少源时间戳")
-            if (not route.get("active") or not route.get("route_id")
+            if ((not route.get("active") and not self._group_completed_goal_waiting(route)) or not route.get("route_id")
                     or str(route.get("frame_id", "")).lstrip("/") != pose[2].lstrip("/")):
                 raise ValueError("等待本次有效 GPS 最终目标；继续原导航")
             goal_xy = (float(route["final_x"]), float(route["final_y"]))
@@ -800,20 +887,22 @@ class FodNavigationModeManager:
                     eligible.append(d)
                     continue
                 p = depth_point_in_world(d, camera.P, (t.x,t.y,t.z), (q.x,q.y,q.z,q.w))
+                can_acquire = d in observations and 0 < d.range_m <= FOD_ACQUIRE_MAX_RANGE_M
+                if can_acquire:
+                    goal_errors.append(math.dist(p[:2], goal_xy))
                 if point_matches_recovery_goal(p, goal_xy):
                     eligible.append(d)
-                    if d in observations and 0 < d.range_m <= 6.0:
+                    if can_acquire:
                         world_points.append((d, p))
+            within_radius = len(world_points)
             # Reject the vehicle's own sweeper before selecting the nearest
             # FOD. Once acquired, a real FOD may enter the chassis envelope.
             acquiring = self.fod_gps_memory.point is None
             if acquiring:
                 body = self.tf_buffer.lookup_transform(
                     "base_link", msg.header.frame_id, msg.header.stamp, rospy.Duration(0.08)).transform
-                bt, bq = body.translation, body.rotation
-                world_points = [(d, p) for d, p in world_points if not inside_vehicle_footprint(
-                    depth_point_in_world(d, camera.P, (bt.x,bt.y,bt.z), (bq.x,bq.y,bq.z,bq.w)),
-                    self.vehicle_footprint)]
+                world_points = [(d, p) for d, p in world_points
+                                if detection_outside_vehicle(d, camera.P, body, self.vehicle_footprint)]
             with self.lock:
                 if (not self._use_gps_fallback() or generation != self.recovery_generation
                         or self.gps_route.get("route_id") != route["route_id"]
@@ -821,24 +910,59 @@ class FodNavigationModeManager:
                     return
                 self.fod_reference_goal = dict(route_id=route["route_id"], frame_id=pose[2],
                                                x=goal_xy[0], y=goal_xy[1])
+                stamp = msg.header.stamp.to_sec()
+                self.fod_gps_memory.observe(stamp, world_points, (t.x,t.y))
+                group_target = self._group_handoff_target_locked()
                 if world_points and self.recovery_armed and self.mode == GPS_ACTIVE:
-                    # Start the already configured 0.6 m/s pickup speed at
-                    # the first eligible nearby FOD, before confirmation and
-                    # the stopped-controller handoff consume its field of view.
+                    # An eligible observation also slows a non-group GPS pickup.
                     self.fod_approach_started = True
-                self.fod_gps_memory.observe(msg.header.stamp.to_sec(), world_points, (t.x,t.y))
+                    if (getattr(self, 'group_profile', False) and group_target is None
+                            and self.fod_gps_memory.last_seen_stamp == stamp
+                            and not getattr(self, 'remote_paused', False) and not self.recovery_cancel_requested.is_set()):
+                        # The identity selected by observe() survives actuator startup and braking.
+                        group_target = self.fod_gps_memory.last_detection
+                        self.group_handoff_candidate = (generation, route['route_id'], group_target)
+                        rospy.loginfo("分组回收首帧交接 route_id=%s track_id=%d 相机测距=%.2f 米",
+                                      route['route_id'], group_target.track_id, group_target.range_m)
                 if self.fod_gps_memory.point is not None and not self.fod_gps_memory.frozen:
                     self.fod_gps_memory.match_visible(msg.header.stamp.to_sec(), eligible)
                 self.fod_gps_point = self.fod_gps_memory.snapshot(*origin)
-                self.fod_gps_reason = ("已记录原 GPS 目标 0.3 米内 FOD；丢失后穿越 0.8 米"
-                                      if self.fod_gps_point else
-                                      "等待原 GPS 目标 0.3 米内稳定 FOD：{}/{} 帧；继续原导航".format(
-                                          len(self.fod_gps_memory.samples), self.fod_gps_memory.frames))
+                samples = len(self.fod_gps_memory.samples)
+                frames = self.fod_gps_memory.frames
+                if self.fod_gps_point and self.fod_gps_memory.last_seen_stamp == msg.header.stamp.to_sec():
+                    reason = f"已锁定目标 track_id={self.fod_gps_point['track_id']}，本帧可见"
+                elif self.fod_gps_point:
+                    reason = "本帧未匹配到已锁定目标"
+                elif not msg.detections:
+                    reason = "相机未检出 FOD"
+                elif not tracking_observations:
+                    reason = "类别、框几何或 10 米深度上限筛选后无候选"
+                elif not observations:
+                    reason = "置信度、有效深度或跟踪 ID 筛选后无候选"
+                elif not goal_errors:
+                    reason = "没有 6 米内的有效测深候选"
+                elif not within_radius:
+                    reason = "候选均超出下发点匹配半径"
+                elif not world_points:
+                    reason = "圈内候选均落在本车外廓内"
+                elif group_target is not None:
+                    reason = f"已收到本点首帧，交给相机按新帧锁定，交接 track_id={group_target.track_id}"
+                elif samples >= frames:
+                    reason = f"已收集 {samples}/{frames} 帧，位置尚未稳定锁定"
+                else:
+                    reason = f"等待同一目标稳定锁定 {samples}/{frames} 帧"
+                reason += f"；有效测深 {len(goal_errors)} 个，圈内 {within_radius} 个，外廓筛选后 {len(world_points)} 个"
+                self._record_fod_match_locked(
+                    generation, route["route_id"], msg, reason, min(goal_errors, default=None))
         except (ValueError, TypeError, KeyError, tf2_ros.TransformException) as exc:
             with self.lock:
-                self.fod_gps_reason = "FOD GPS 记录：" + str(exc)
+                reason = f"TF 不可用：{exc}" if isinstance(exc, tf2_ros.TransformException) else str(exc)
+                self._record_fod_match_locked(
+                    generation, route.get("route_id"), msg, reason, min(goal_errors, default=None))
 
     def _prepare_gps_fallback_locked(self, reason="目标丢失"):
+        if getattr(self, 'group_profile', False):
+            return False  # This profile uses the measured 1.0 m visual crossing.
         if (not self._use_gps_fallback() or not self.fod_gps_point
                 or not self.recovery_sweep_ready or self.recovery_cancel_requested.is_set()):
             return False
@@ -863,6 +987,8 @@ class FodNavigationModeManager:
 
     def _maybe_fallback_to_gps(self):
         with self.lock:
+            if getattr(self, 'remote_paused', False):
+                return
             if self.proximity_worker_started:
                 return
             if self.mode not in (GPS_ACTIVE, FOD_ACTIVE):
@@ -889,6 +1015,8 @@ class FodNavigationModeManager:
 
     def _execute_gps_fallback(self):
         """Called with transition_lock held; no old GPS velocity may escape."""
+        if getattr(self, 'remote_paused', False):
+            return False, '远端暂停中，保留 GPS 接续任务'
         try:
             with self.lock:
                 if self.mode != ENTERING_GPS_RECOVERY or self.recovery_cancel_requested.is_set():
@@ -955,8 +1083,19 @@ class FodNavigationModeManager:
         # Per-session selection only; do not change the GPS navigation profile.
         return self.gps_fallback_enabled and not getattr(self, 'direct_recovery', False)
 
+    def _group_handoff_target_locked(self):
+        candidate = getattr(self, 'group_handoff_candidate', None)
+        if candidate is not None:
+            generation, route_id, target = candidate
+            if (generation == self.recovery_generation and route_id == self.gps_route.get('route_id')
+                    and (self.gps_route.get('active') or self._group_completed_goal_waiting(self.gps_route))):
+                return target
+        return None
+
     def _has_fod_locked(self):
         if self._use_gps_fallback():
+            if getattr(self, 'group_profile', False) and self.mode in (GPS_ACTIVE, ENTERING_FOD):
+                return self._group_handoff_target_locked() is not None
             return self.fod_gps_point is not None and self.fod_gps_memory.recently_visible(
                 self.detection_stamp, self.target_loss_grace_sec)
         if not self.fod_target_present or self.detection_receipt is None:
@@ -973,16 +1112,58 @@ class FodNavigationModeManager:
         if not (0.0 <= age <= self.odom_timeout_sec
                 and 0.0 <= source_age <= self.odom_timeout_sec):
             return None
-        return final_goal_distance(self.gps_route, *self.gps_pose)
+        route = self.gps_route
+        if self._group_completed_goal_waiting(route):
+            # Compute distance to the completed final point without changing
+            # the actual GPS route or claiming that it is still running.
+            route = dict(route, active=True)
+        return final_goal_distance(route, *self.gps_pose)
+
+    def _group_completed_goal_waiting(self, route):
+        return (getattr(self, 'group_profile', False)
+                and getattr(self, 'group_goal_wait_started', None) is not None
+                and route.get('route_id') == self.group_goal_wait_route_id
+                and route.get('state') in ('COMPLETE', 'IDLE_PAUSED', 'IDLE'))
+
+    def _group_wait_tick(self, now):
+        with self.lock:
+            started = getattr(self, 'group_goal_wait_started', None)
+            if (not getattr(self, 'group_profile', False) or started is None
+                    or getattr(self, 'remote_paused', False) or not self.recovery_armed
+                    or self.mode != GPS_ACTIVE or self.proximity_worker_started
+                    or now-started < self.transition_timeout_sec):
+                return
+            route_id = self.group_goal_wait_route_id
+            sweep = '清扫机构已就绪' if self.recovery_sweep_ready else (
+                '清扫机构未就绪（' + getattr(self, 'sweep_status', '无反馈') + '）')
+            diagnostic = getattr(self, 'fod_match_diagnostic', None)
+            vision = '本次未记录到目标匹配检测帧'
+            if diagnostic and diagnostic['key'] == (self.recovery_generation, route_id):
+                vision = diagnostic['latest']
+                if diagnostic['last_nonempty'] and diagnostic['last_nonempty'] != vision:
+                    vision += '；最后一次有检测：' + diagnostic['last_nonempty']
+                if diagnostic['closest_m'] is not None:
+                    vision += f"；本次最近候选距下发点 {diagnostic['closest_m']:.3f} 米"
+            detail = (f"到点后等待 {now-started:.1f} 秒，{sweep}，"
+                      f"匹配半径 {FOD_GOAL_RADIUS_M:g} 米；{vision}")
+            rospy.logwarn("FOD 交接超时 route_id=%s %s", route_id, detail)
+            self._recovery_finished_locked(
+                '到达本点后仍未获得有效视觉回收，当前尝试无法确认成功', detail)
+        threading.Thread(target=self._finish_gps_recovery_worker,
+                         name='group-no-target-finish', daemon=True).start()
 
     def _maybe_start_recovery(self):
         with self.lock:
-            if (self.shutdown_event.is_set() or not self.recovery_armed
+            if (getattr(self, 'remote_paused', False) or self.shutdown_event.is_set() or not self.recovery_armed
                     or self.mode != GPS_ACTIVE or self.proximity_worker_started):
                 return
             distance = self._recovery_distance_locked()
             if distance is None or distance >= self.recovery_radius_m:
+                self.group_handoff_candidate = None
                 return
+            if getattr(self, 'group_profile', False):
+                # Keep the GPS approach slow for this target, even before its first detection.
+                self.fod_approach_started = True
             # Start sweeping and lower the assembly once on entry to the target area, even
             # without a camera/detection stream. GPS keeps command ownership.
             if (self.sweep_start_requested
@@ -999,7 +1180,7 @@ class FodNavigationModeManager:
                     # Recheck after acquiring the transition lock: the operator
                     # may have canceled recovery or replaced the GPS target.
                     distance = self._recovery_distance_locked()
-                    if (not self.recovery_armed or self.mode != GPS_ACTIVE
+                    if (getattr(self, 'remote_paused', False) or not self.recovery_armed or self.mode != GPS_ACTIVE
                             or self.shutdown_event.is_set() or distance is None
                             or distance >= self.recovery_radius_m):
                         return
@@ -1030,7 +1211,8 @@ class FodNavigationModeManager:
                     # GPS may have reached/replaced the goal while the TCP
                     # transaction was in flight. Recheck before visual takeover.
                     distance = self._recovery_distance_locked()
-                    if (distance is None or distance >= self.recovery_radius_m
+                    if (getattr(self, 'remote_paused', False) or self.recovery_cancel_requested.is_set()
+                            or distance is None or distance >= self.recovery_radius_m
                             or not self.recovery_sweep_ready or not self._has_fod_locked()):
                         return
                     self.recovery_armed = False  # One recovery per button press.
@@ -1390,20 +1572,28 @@ class FodNavigationModeManager:
         with self.lock:
             target_missing = (self.retain_gps_route and not self.direct_recovery
                               and not self._has_fod_locked())
+            matching = self._use_gps_fallback()
+            seed = None
+            if matching:
+                if self.group_profile:
+                    seed = self._group_handoff_target_locked()
+                elif self.fod_gps_memory.track_id:
+                    seed = self.fod_gps_memory.last_detection
+            reference = dict(self.fod_reference_goal or {}) if matching else {}
+            if reference and self.group_profile:
+                reference["vehicle_footprint"] = self.vehicle_footprint
         if target_missing:
             return self._resume_waiting_for_target()
 
-        # Visual acquisition and the GPS memory must refer to the same FOD,
-        # even if another box becomes nearer while the chassis is stopping.
-        preferred = self.fod_gps_memory.track_id if self._use_gps_fallback() else 0
-        rospy.set_param(self.visual_enable_service.rsplit("/", 1)[0] + "/preferred_track_id", preferred)
+        # Give visual acquisition the identity that triggered this handoff.
+        rospy.set_param(self.visual_enable_service.rsplit("/", 1)[0] + "/preferred_track_id", seed.track_id if seed else 0)
         rospy.set_param(self.visual_enable_service.rsplit("/", 1)[0] + "/preferred_target",
-                        vars(self.fod_gps_memory.last_detection)
-                        if preferred and self.fod_gps_memory.last_detection is not None else {})
+                        vars(seed) if seed else {})
         rospy.set_param(self.visual_enable_service.rsplit("/", 1)[0] + "/gps_handoff_on_approach_limit",
-                        bool(self._use_gps_fallback() and self.fod_gps_point))
+                        bool(self._use_gps_fallback() and self.fod_gps_point and not self.group_profile))
+        rospy.set_param(self.visual_enable_service.rsplit('/', 1)[0] + '/group_profile', self.group_profile)
         rospy.set_param(self.visual_enable_service.rsplit("/", 1)[0] + "/recovery_reference_goal",
-                        self.fod_reference_goal if self._use_gps_fallback() else {})
+                        reference)
         success, message = self._call_set_bool(self.visual_enable_service, True)
         if not success:
             reason = "visual controller enable failed: {}; GPS remains paused".format(
@@ -1417,6 +1607,7 @@ class FodNavigationModeManager:
             if self.mode != ENTERING_FOD or self.visual_state == "ABORT":
                 return False, self.reason
             self.mode = FOD_ACTIVE
+            self.group_visual_engaged = True
             self.reason = (
                 "独立相机回收：锁定最近有效 FOD，视觉靠近；原 GPS 路线保持暂停"
                 if self.direct_recovery else
@@ -1433,6 +1624,7 @@ class FodNavigationModeManager:
     def _return_to_gps(self, reason_prefix, keep_sweep=False):
         with self.lock:
             self.recovery_armed = False
+            self.group_handoff_candidate = None
         self._set_mode(
             RETURNING_GPS,
             "{}; disabling visual motion and confirming stop".format(reason_prefix),
@@ -1514,6 +1706,8 @@ class FodNavigationModeManager:
 
     def _set_direct_fod_enabled_cb(self, request):
         """Same servo/actuators/arbiter, explicitly started without a GPS goal."""
+        if request.data and getattr(self, 'remote_paused', False):
+            return SetBoolResponse(False, '远端暂停中，请先继续当前任务')
         if not request.data:
             with self.lock:
                 if not self.direct_recovery:
@@ -1564,7 +1758,8 @@ class FodNavigationModeManager:
                 self.recovery_generation += 1
                 self.recovery_cancel_requested.clear()
                 self.verification_this_run = self.verification_enabled
-                self.verification = RecoveryVerification()
+                self.group_profile_pending = False
+                self.verification = self._new_verification(False)
                 self.fod_gps_memory.reset()
                 self.fod_gps_point = None
                 self.fod_reference_goal = None
@@ -1577,6 +1772,8 @@ class FodNavigationModeManager:
             return SetBoolResponse(success=success, message=message)
 
     def _set_fod_enabled_cb(self, request):
+        if request.data and getattr(self, 'remote_paused', False):
+            return SetBoolResponse(False, '远端暂停中，请先继续当前任务')
         if not request.data:
             # Cancel is visible to an in-flight loss handoff before it can
             # submit a GPS target, even while this service waits for the lock.
@@ -1603,8 +1800,10 @@ class FodNavigationModeManager:
                     )
                 if not self.recovery_armed:
                     self.direct_recovery = False
-                    self.verification_this_run = self.verification_enabled
-                    self.verification = RecoveryVerification()
+                    grouped = getattr(self, 'group_profile_pending', False)
+                    self.group_profile_pending = False
+                    self.verification_this_run = self.verification_enabled or grouped
+                    self.verification = self._new_verification(grouped)
                     if not self.retain_gps_route:
                         self.recovery_cancel_requested.clear()
                         self.recovery_generation += 1
@@ -1631,7 +1830,12 @@ class FodNavigationModeManager:
                             self.sweep_start_requested = False
                             self.recovery_sweep_ready = False
                         self.recovery_armed = True
-                        self.reason = "回收已开启：目标小于 {:.1f} 米升杆 3 秒并启动清扫；只锁定原 GPS 目标 0.3 米内 FOD，丢失后穿越 0.8 米".format(self.recovery_radius_m)
+                        self.reason = (
+                            f"回收已开启：目标小于 {self.recovery_radius_m:.1f} 米升杆 3 秒并启动清扫；"
+                            f"只锁定原 GPS 目标 {FOD_GOAL_RADIUS_M:g} 米内 FOD，丢失后穿越 0.8 米")
+                        if self.group_profile:
+                            self.reason = (f'距本点小于 {self.recovery_radius_m:g} 米时，GPS 限速 '
+                                           f'{GPS_PICKUP_SPEED_MPS:g} m/s。看到首帧合格 FOD 即停车交接给相机')
                         if not self.gps_route.get("active", False):
                             self.reason = "回收已开启，等待新的有效 GPS 导航目标；已结束的旧目标不触发回收"
                     self._publish_status(force=True)
@@ -1643,6 +1847,7 @@ class FodNavigationModeManager:
             if mode == GPS_ACTIVE:
                 with self.lock:
                     self.recovery_armed = False
+                    self.group_handoff_candidate = None
                     self.reason = "camera recovery disabled; normal GPS navigation"
                 self._stop_recovery_sweep()
                 self._publish_status(force=True)
@@ -1657,9 +1862,103 @@ class FodNavigationModeManager:
             )
             return SetBoolResponse(success=success, message=message)
 
+    def _set_remote_paused_cb(self, request):
+        # Stop the existing sole publisher before waiting for any service or
+        # actuator transition. No extra /cmd_vel publisher or goal is created.
+        if request.data:
+            with self.lock:
+                self.remote_pause_revision += 1
+                self.remote_paused = True
+                self._publish_zero_locked('远端暂停：保留当前目标和回收进度')
+            self._publish_status(force=True)
+        with self.remote_command_lock, self.transition_lock:
+            visual_pause_service = self.visual_enable_service.rsplit('/', 1)[0] + '/set_paused'
+            with self.lock:
+                revision = self.remote_pause_revision
+                if request.data and self.remote_pause_started is None:
+                    self.remote_pause_started = time.monotonic()
+                    self.remote_resume_gps = self.command_source == GPS_SOURCE and not self.gps_paused
+                mode = self.mode
+            if request.data:
+                errors = []
+                if mode == FOD_ACTIVE:
+                    ok, message = self._call_set_bool(visual_pause_service, True)
+                    self.remote_visual_paused = ok
+                    if not ok:
+                        errors.append(message)
+                ok, message = self._pause_navigation_route(True)
+                if ok:
+                    self.gps_paused = True
+                else:
+                    errors.append(message)
+                self._cancel_all_move_base_goals()
+                self._publish_status(force=True)
+                return SetBoolResponse(not errors, '车体已请求停车；当前目标保留' +
+                                       ('；暂停接口异常：'+'; '.join(errors) if errors else '，等待继续'))
+            if not self.remote_paused:
+                return SetBoolResponse(True, '当前没有远端暂停；未新建或重启任务')
+            if self.verification_emergency or mode in (FAULT_STOP, FOD_ABORTED):
+                return SetBoolResponse(False, '当前急停或任务故障仍有效；继续命令不会清除它')
+            if mode == FOD_ACTIVE and not self.remote_visual_paused:
+                return SetBoolResponse(False, '视觉暂停未确认，请重新发送停止命令后再继续')
+            if self.remote_visual_paused:
+                ok, message = self._call_set_bool(visual_pause_service, False)
+                if not ok:
+                    return SetBoolResponse(False, message)
+                self.remote_visual_paused = False
+            if self.remote_resume_gps and mode in (GPS_ACTIVE, GPS_FOD_RECOVERY):
+                ok, message = self._pause_navigation_route(False)
+                if not ok:
+                    return SetBoolResponse(False, message)
+                self.gps_paused = False
+            with self.lock:
+                if revision != self.remote_pause_revision:
+                    return SetBoolResponse(False, '收到更新的停止命令，继续保持停车')
+                elapsed = time.monotonic()-self.remote_pause_started if self.remote_pause_started else 0.
+                if getattr(self, 'group_goal_wait_started', None) is not None:
+                    self.group_goal_wait_started += elapsed
+                if self.mode == FOD_VERIFY:
+                    check = self.verification
+                    if check.reverse_started is not None:
+                        check.reverse_started += elapsed
+                    check.stopped_since = None
+                    if check.phase == 'OBSERVING':
+                        # Resume with a fresh observation window; paused frames
+                        # and earlier residual streaks cannot decide this check.
+                        check.observe_started = time.monotonic()
+                        check.observe_ros_started = rospy.Time.now().to_sec()
+                        check.first_frame = check.last_frame = check.last_frame_receipt = None
+                        check.last_image = check.last_image_receipt = None
+                        check.frame_count = check.image_count = 0
+                        check.peak_stable_sec = 0.
+                        check.peak_consecutive_frames = 0
+                        check.residual_detected = False
+                        check.stable_track_id = None
+                        check.tracks = []
+                        check.image_error = None
+                self.arbiter.clear(GPS_SOURCE)
+                self.arbiter.clear(FOD_SOURCE)
+                self.remote_paused = False
+                self.remote_pause_started = None
+            self._publish_status(force=True)
+        if self.mode == ENTERING_GPS_RECOVERY:
+            threading.Thread(target=self._gps_fallback_worker, daemon=True).start()
+        else:
+            self._maybe_start_recovery()
+        return SetBoolResponse(True, '已继续被暂停的当前目标；未重新发点或重置回收进度')
+
     def _publish_command(self, _event=None):
         now = time.monotonic()
+        self._group_wait_tick(now)
         with self.lock:
+            if getattr(self, 'remote_paused', False):
+                self._publish_zero_locked('远端暂停：当前任务保留')
+                return
+            if (self.mode == GPS_ACTIVE and getattr(self, 'group_profile', False)
+                    and self._group_handoff_target_locked() is not None
+                    and (self.proximity_worker_started or self.recovery_sweep_ready)):
+                self._publish_zero_locked('本点已收到合格 FOD，停车等待视觉交接')
+                return
             linear_x, angular_z, output_reason = self.arbiter.sample(
                 self.command_source, now
             )
@@ -1669,13 +1968,15 @@ class FodNavigationModeManager:
                 output_reason = self.verification.reason
             if (self.command_source == GPS_SOURCE and
                     (self.mode == GPS_FOD_RECOVERY or
-                     (self.recovery_armed and self.gps_fallback_enabled and
-                      (self.fod_gps_point or self.fod_approach_started)))):
+                     (self.recovery_armed and (self.fod_approach_started or
+                                               (self.gps_fallback_enabled and self.fod_gps_point))))):
                 # The requested pickup speed also applies to GPS fallback;
                 # scale yaw with speed to retain Ackermann curvature.
-                scale = min(1.0, 0.6 / max(abs(linear_x), 1e-9))
+                scale = min(1.0, GPS_PICKUP_SPEED_MPS / max(abs(linear_x), 1e-9))
                 linear_x *= scale
                 angular_z *= scale
+                if scale < 1.0:
+                    output_reason = f"GPS 回收接近限速 {GPS_PICKUP_SPEED_MPS:g} m/s"
             # Explicit GPS keepout mode also covers visual approach/0.8 m
             # collection, which bypasses the TEB costmaps. No effect when off.
             geometry = getattr(self, "keepout", None)
@@ -1709,9 +2010,12 @@ class FodNavigationModeManager:
             )
             gps_age = self.arbiter.age(GPS_SOURCE, now)
             fod_age = self.arbiter.age(FOD_SOURCE, now)
+            group_target = self._group_handoff_target_locked()
             return {
                 "state": self.mode,
-                "reason": self.reason,
+                "remote_paused": getattr(self, 'remote_paused', False),
+                "reason": ('远端暂停：当前目标和进度保留；'+self.reason
+                           if getattr(self, 'remote_paused', False) else self.reason),
                 "command_source": "VERIFICATION" if self.mode == FOD_VERIFY and self.verification.phase == 'REVERSING' else self.command_source,
                 "output_reason": self.last_output_reason,
                 "gps_paused": self.gps_paused,
@@ -1720,6 +2024,10 @@ class FodNavigationModeManager:
                 "direct_recovery": self.direct_recovery,
                 "recovery_armed": self.recovery_armed,
                 "recovery_radius_m": self.recovery_radius_m,
+                "group_recovery_radius_m": GROUP_RECOVERY_RADIUS_M,
+                "group_profile": getattr(self, 'group_profile', False),
+                "group_handoff_track_id": group_target.track_id if group_target else None,
+                "verification_roi": list(getattr(self, 'verification_roi', (0.,0.,1.,1.))),
                 "final_goal_distance_m": self._recovery_distance_locked(),
                 "fod_target_available": self._has_fod_locked(),
                 "gps_fallback_enabled": self._use_gps_fallback(),

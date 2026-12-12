@@ -30,7 +30,9 @@ OPERATOR_ZED_PUBLISH_FPS="${OPERATOR_ZED_PUBLISH_FPS:-60.0}"
 OPERATOR_ZED_DEPTH_MODE="${OPERATOR_ZED_DEPTH_MODE:-ULTRA}"
 OPERATOR_ZED_TENSORRT_ENGINE="${OPERATOR_ZED_TENSORRT_ENGINE:-$HOME/.cache/autolabor_fod/fod_zed_full_544x960_fp16.engine}"
 OPERATOR_FOD_PROFILE="${OPERATOR_FOD_PROFILE:-airport_recall}"
-OPERATOR_START_RABBITMQ="${OPERATOR_START_RABBITMQ:-true}"
+# The legacy collection_vehicle queue also carries detector 100 traffic.
+# Use FOD-102's private platform inbox for field dispatch.
+OPERATOR_START_RABBITMQ="${OPERATOR_START_RABBITMQ:-false}"
 OPERATOR_START_PLATFORM_LINK="${OPERATOR_START_PLATFORM_LINK:-true}"
 OPERATOR_IMAGE_QUALITY_CONTROL="${OPERATOR_IMAGE_QUALITY_CONTROL:-true}"
 OPERATOR_IMAGE_QUALITY_EXPOSURE_MAX_US="${OPERATOR_IMAGE_QUALITY_EXPOSURE_MAX_US:-12000}"
@@ -359,7 +361,12 @@ fi
 
 echo "==> opening the integrated Qt console while navigation initializes"
 if [[ "$OPERATOR_START_PLATFORM_LINK" == "true" ]]; then
+  listen_for_assignments=false
+  if [[ "$OPERATOR_NAVIGATION_MODE" == "gps" && "$OPERATOR_START_VISION" == "true" ]]; then
+    listen_for_assignments=true
+  fi
   python3 -u "$SCRIPT_DIR/fod_platform_link.py" "_log_directory:=$LOG_DIR/platform_link" \
+    "_listen_for_assignments:=$listen_for_assignments" \
     >"$PLATFORM_LINK_LOG" 2>&1 &
   PLATFORM_LINK_PID=$!
 fi

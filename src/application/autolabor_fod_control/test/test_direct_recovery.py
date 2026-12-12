@@ -26,6 +26,9 @@ class DirectRecoveryTest(unittest.TestCase):
         n.retain_gps_route, n.gps_fallback_enabled = True, True
         n.direct_recovery, n.recovery_armed = False, False
         n.recovery_generation, n.recovery_radius_m = 0, 10.
+        n.normal_recovery_radius_m = 10.
+        n.group_profile = n.group_profile_pending = n.group_visual_engaged = False
+        n.normal_verification_roi = (0., .5, 1., 1.)
         n.verification_enabled, n.verification_this_run = True, False
         n.verification = RecoveryVerification()
         n.arbiter = CommandArbiter(.5)

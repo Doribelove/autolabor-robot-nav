@@ -27,8 +27,30 @@ def validate_targets(points):
         if not name or len(name)>80 or name in names: raise ValueError('点名不能为空、重复或超过 80 字')
         if not math.isfinite(lat) or not math.isfinite(lon) or not -85<=lat<=85 or not -180<=lon<=180:
             raise ValueError(name+'：经纬度范围无效；输入顺序为 点名 经度 纬度')
-        names.add(name); result.append({'name':name,'longitude':lon,'latitude':lat})
+        target = {'name':name,'longitude':lon,'latitude':lat}
+        if 'fod_id' in point:
+            fod_id = point['fod_id']
+            if type(fod_id) is not int or not 1 <= fod_id <= ((1 << 53) - 1 - 99) // 100:
+                raise ValueError(name + '：FOD ID 无效')
+            target['fod_id'] = fod_id
+        names.add(name)
+        result.append(target)
     return result
+
+
+def merge_targets(existing, incoming):
+    """Append a remote batch atomically, retaining operator points and selection names."""
+    result = validate_targets(existing)
+    by_name = {p['name']: p for p in result}
+    for point in validate_targets(incoming):
+        old = by_name.get(point['name'])
+        if old == point or (old and 'fod_id' in point and old.get('fod_id') == point['fod_id']):
+            continue  # Broker redelivery is not a new FOD.
+        if old is not None:
+            raise ValueError('远端点名冲突，原点保留：' + point['name'])
+        result.append(point)
+        by_name[point['name']] = point
+    return validate_targets(result)
 
 
 def parse_targets(text):

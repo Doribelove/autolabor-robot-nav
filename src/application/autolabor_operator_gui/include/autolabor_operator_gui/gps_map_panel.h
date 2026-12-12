@@ -52,9 +52,10 @@ public:
   explicit FodTargetsPanel(QWidget* parent=nullptr);
   void setOnline(bool online);
   void loadPoints(const QJsonArray& points);
+  void showRecoveryStatus(const QString& message);
 Q_SIGNALS:
   void operationEvent(const QString& text,bool error);
-  void navigationRequested(const QString& name,double latitude,double longitude);
+  void recoveryRequested(const QString& name,double latitude,double longitude);
   void showNavigationMap();
 private:
   void run(const QString& command,const QJsonValue& payload,bool apply_after=false);
@@ -70,6 +71,7 @@ private:
   QPlainTextEdit* input_;
   QGraphicsView* preview_;
   QLabel* status_;
+  QLabel* recovery_status_;
 };
 }
 #endif

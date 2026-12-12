@@ -41,7 +41,8 @@ class ObstacleScanTest(unittest.TestCase):
         cls.subs = [rospy.Subscriber(topic, kind, lambda msg, key=key: cls.latest.update({key: msg}),
                                     queue_size=2) for topic, kind, key in [
             ('/scan', LaserScan, 'scan'), ('/cloud_livox_body', PointCloud2, 'cloud'),
-            ('/move_base/local_costmap/costmap', OccupancyGrid, 'map')]]
+            ('/move_base/local_costmap/costmap', OccupancyGrid, 'map'),
+            ('/move_base/global_costmap/costmap', OccupancyGrid, 'global_map')]]
         cls.timer = rospy.Timer(rospy.Duration(.05), cls.publish)
         time.sleep(1.)
 
@@ -241,6 +242,33 @@ class ObstacleScanTest(unittest.TestCase):
         self.configure(road + [self.point(3., 0., .35)])
         self.assertEqual(len(self.scan_ranges()), 1)
         self.assertAlmostEqual(self.scan_ranges()[0], 3., places=4)
+
+    def test_12_rolling_global_map_drops_unobservable_marks(self):
+        def costs_near(wx, wy):
+            grid = self.latest.get('global_map')
+            if grid is None:
+                return []
+            f = grid.info
+            x = math.floor((wx-f.origin.position.x)/f.resolution)
+            y = math.floor((wy-f.origin.position.y)/f.resolution)
+            return [grid.data[j*f.width+i] for j in range(y-1, y+2) for i in range(x-1, x+2)
+                    if 0 <= i < f.width and 0 <= j < f.height]
+
+        # A return recorded at 7 m remains in the 40 m rolling map when the
+        # robot backs away 3 m, but it is then outside the 8 m scan window.
+        self.configure([self.point(7., 0., .5), self.point(2., 1., .5)])
+        self.wait_for(lambda: 100 in costs_near(7., 0.))
+        self.configure([self.point(5., 1., .5)], pose=(-3., 0., 0.))
+        self.wait_for(lambda: bool(costs_near(7., 0.)) and max(costs_near(7., 0.)) == 0
+                      and 100 in costs_near(2., 1.))
+
+        # A real obstacle at the old world position becomes occupied again
+        # when it re-enters the lidar radius. Normal ray clearing still works.
+        self.configure([self.point(7., 0., .5), self.point(2., 1., .5)])
+        self.wait_for(lambda: 100 in costs_near(7., 0.))
+        self.configure([self.point(2., 1., .5)])
+        self.wait_for(lambda: bool(costs_near(7., 0.)) and max(costs_near(7., 0.)) == 0
+                      and 100 in costs_near(2., 1.))
 
 
 if __name__ == '__main__':

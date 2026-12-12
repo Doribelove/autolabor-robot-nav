@@ -1,0 +1,196 @@
+2026-12-09　FOD-102 有编号的回收点通过原 CMD1008 的 STATUS、ERRORCODE 逐点上报。
+ERRORCODE 使用“FOD id × 100 + 两位原因码”，00 为无详细原因，01 为最终相机复查仍有 FOD。
+例如 STATUS=6、ERRORCODE=29990000 表示 FOD 299900 成功。7、29990001 表示该点最终复查仍有 FOD。
+设备心跳的原始错误码照常上报。完整下发与上报约定见 FOD_PLATFORM_LINK.txt 的 2026-12-09 首节。
+
+2026-12-03 远端制动状态
+实际车辆在 FOD_CAR_HEARTBEAT 的 CMD1008 中通过 DATA[0].BRAKE 上报远端制动状态。
+BRAKE 为 JSON 布尔值，true 时平台显示“制动”，恢复原任务或新 MISSION 接管后为 false。
+STATUS 仍使用现有任务状态码。SPEED 继续上报底盘实测速度，可反映制动中的速度变化。
+此字段随正常心跳持续发送，不新增应答报文。离车通信演示的报文格式沿用其现有配置。
+
+2026-11-04 回收状态复用 CMD1008
+用户要求按已经成功接收的位置报文更新回收状态，并尽量少改动。
+保留 CMD/DATA/CHECK/RESERVED 及 DATA 全部原字段和类型，不增加 datatype、
+RECOVERY_FINISHED、missionId 或新的回收字段；继续通过 FOD_CAR_HEARTBEAT 上报。
+STATUS=1：回收已启用、接近、清扫、GPS 穿越接续、机构收尾或倒退观察等进行阶段。
+STATUS=6：本次相机回收的 verification.result=PASSED，且 sweep_cleanup_confirmed=true、
+sweep_cleanup_pending=false。含义为有效视觉复查未发现稳定 FOD，非入仓传感器证明。
+STATUS=7：回收中止/故障，或回收停车后结果为 FOD_REMAINS、INCONCLUSIVE、CANCELED、
+未执行复查/缺少有效结果、收尾未确认等；表示失败或尚未确认成功，不冒报 6。
+STATUS=9：无活动任务的空闲状态。普通 GPS 导航仍沿用原运行/到达/失败状态语义；
+因此平台须结合它下发的任务类型理解 6，不能把普通导航到点也当垃圾入仓。
+无平台 FOD id 的旧任务中，STATUS=7 不细分残留和无法判定，具体原因保留在原 Qt/ROS/日志；ERRORCODE 继续表示
+原设备状态，回收未成功时 ERRORCODE 仍可能为 0，不新增未经约定的错误位。
+
+只修改 scripts/fod_platform_link.py 的上报取值，复用已订阅 /fod_navigation_mode/status
+中的完整状态和复查结果；收到完整状态后它优先于单独 /state 字符串，避免跨话题错序
+把“停住”或旧结果误报成新任务结束。仅有停车字符串时等待完整结果，继续报 1。
+已开启回收时，GPS 到点不能抢先上报 6；清空回收模式后普通 GPS 状态仍正常更新。
+内部 recovery_status 仅用于防止旧远端任务结果覆盖失败判断，不进入 AMQP 正文。
+每次正常心跳使用当前状态，约 1Hz，不新建完成消息发布器或车辆控制接口。
+沿用原有效 GPS 上报条件；无有效 GPS 时不会伪造位置发送完成心跳。
+
+49 项平台相关离线检查通过，覆盖复查过程、通过/残留/无法判定/取消、机构未收尾、
+GPS 提前到点、跨话题先后顺序、新任务状态复位、原报文字段集合及普通 GPS 兼容。
+本次未对接真实车辆验证，也没有向平台发送虚假的成功回执。当前离车模拟继续报运行状态。
+正式导航/上报器下次启动加载新源码；本次没有重启正在联调的模拟位置发送进程。
+原车辆动作、默认 1.5m 倒退和清扫控制参数保留，本次只变更状态上报。
+
+以下旧说明/已发送样例保留供追溯。
+
+FOD-102 位置与路线已发送报文格式
+保存时间：2026-11-04T16:26:35+08:00
+
+本文从实际发送记录提取。以下 JSON 是完整消息正文，只调整缩进，字段和值未改。
+当前为主控离车通信模拟；坐标、速度、健康状态及电量均为模拟值。
+用户已反馈对方收到消息；两类报文均有服务器发布确认和本机独立订阅回读。
+对方是否已解析或显示完整路线，不能仅由服务器确认判断。
+
+一、接收配置
+服务器 IP：39.98.47.163
+端口：5672
+vhost：/
+本次实际发送 exchange：FOD_CAR_HEARTBEAT
+exchange 类型：fanout，durable=true
+routing key：空字符串
+正文编码：UTF-8；content_type：application/json
+账号沿用平台分配值，此文件不保存账号密码。
+对方应使用自己的接收队列绑定该 exchange，再启动消费者。
+位置和本次补发的完整路线共用此 exchange，通过正文结构区分。
+
+二、位置上报：完整实际正文
+{
+  "CMD": "1008",
+  "DATA": [
+    {
+      "timestamp": 1793780795119,
+      "localtimestamp": 1793780795119,
+      "DEVICE": "FOD-102",
+      "LON": 104.48168841457554,
+      "LAT": 30.32339596653916,
+      "COURSE_ANGLE": 0.0,
+      "ROLL": 0.0,
+      "PITCH": 0.0,
+      "STATUS": 1,
+      "ERRORCODE": 0,
+      "SPEED": 1.0,
+      "MODE": 1,
+      "SOC": 100.0
+    }
+  ],
+  "CHECK": "0",
+  "RESERVED": "0"
+}
+
+位置解析约定
+- CMD 是字符串 "1008"；DATA 是数组，当前包含本车一条状态。
+- DEVICE：车辆编号，本车为字符串 "FOD-102"。
+- LON / LAT：经度 / 纬度，WGS84 十进制度。
+- timestamp / localtimestamp：Unix 毫秒时间戳。实际发送时每条更新；本文件是固定留档样例。
+- COURSE_ANGLE：航向角，北为 0°、东为 90°，顺时针增加。
+- SPEED：速度，单位 m/s；当前模拟为 1.0。
+- ROLL / PITCH：姿态字段，本次模拟均为 0.0。
+- STATUS：1 运行、9 空闲、6 执行完毕、7 执行失败；本次模拟为 1。
+- ERRORCODE：本次模拟为 0；MODE：本次为 1，沿用原协议。
+- SOC：电量字段，本次模拟为 100.0，不是实测电量。
+- CHECK / RESERVED：当前均为字符串 "0"。
+位置约 1 Hz 持续上报。
+
+三、完整路线：完整实际正文
+{
+  "lines": [
+    {
+      "id": 102,
+      "points": [
+        {
+          "lat": 30.323198,
+          "lon": 104.481064,
+          "x": 0.0,
+          "y": 0.0,
+          "heading": 90.0
+        },
+        {
+          "lat": 30.323198,
+          "lon": 104.48168841457554,
+          "x": 60.0,
+          "y": 0.0,
+          "heading": 0.0
+        },
+        {
+          "lat": 30.323467494585238,
+          "lon": 104.48168841457554,
+          "x": 60.0,
+          "y": 30.0,
+          "heading": 270.0
+        },
+        {
+          "lat": 30.323467494585238,
+          "lon": 104.481064,
+          "x": 0.0,
+          "y": 30.0,
+          "heading": 180.0
+        },
+        {
+          "lat": 30.323198,
+          "lon": 104.481064,
+          "x": 0.0,
+          "y": 0.0,
+          "heading": 90.0
+        }
+      ]
+    }
+  ]
+}
+
+路线解析约定
+- 根对象包含 lines 数组；每条线路包含 id 和 points。
+- 本次 lines[0].id 为数字 102；本车 DEVICE=FOD-102 另在 AMQP headers 中携带。
+- points 按路径顺序排列，含 lat、lon、x、y、heading。
+- lat / lon：WGS84 纬度 / 经度，单位度，注意这里字段名为小写。
+- x / y：本次模拟局部平面坐标，单位米，起点为 (0,0)，x 向东、y 向北。
+- heading：角度，北为 0°、东为 90°。
+- 本次路线为 60×30 米矩形闭环，含重复起点共 5 个点，总长 180 米。
+- 起点：经度 104.481064，纬度 30.323198。
+- 该路线正文没有 CMD、missionId、datatype 或正文时间戳，不要自行补这些字段后称为原报文。
+
+四、同一 exchange 的接收分流
+1. 根对象 CMD == "1008" 且含 DATA：按车辆位置状态报文处理。
+2. 根对象含 lines 数组：按完整路线报文处理。
+3. 其他正文：记录原文，按双方另行约定的消息类型处理。
+这两份上报报文没有 datatype/data 包装。FOD_TARGETS、ROUTE_GUIDANCE 和
+RECOVERY_FINISHED 是另行讨论的协议提案，不能混写成当前已发送格式。
+
+五、AMQP 消息头
+JSON 正文之外，消息头保留模拟标记，不把这些字段追加到正文中。
+位置实际消息头：
+{
+  "simulation": true,
+  "test_only": true,
+  "SIMULATED": true,
+  "TEST_ONLY": true,
+  "NAME": "回收车",
+  "TEST_ID": "COMM-DEMO-FOD-102-20261104-155211",
+  "POSITION_SOURCE": "SIMULATED"
+}
+
+路线实际消息头：
+{
+  "simulation": true,
+  "test_only": true,
+  "SIMULATED": true,
+  "TEST_ONLY": true,
+  "NAME": "回收车",
+  "DEVICE": "FOD-102",
+  "TEST_ID": "COMM-DEMO-FOD-102-20261104-155211",
+  "POSITION_SOURCE": "SIMULATED"
+}
+
+六、当前运行状态与发送时机
+位置上报后台持续运行，目的地是 FOD_CAR_HEARTBEAT。
+本文件保存的路线已按用户要求单独补发一次到 FOD_CAR_HEARTBEAT。
+当前演示启动程序的自动路线默认目的地仍为 FOD_CAR_RESPONSE_TEST；
+此次补发没有重启进程或更改自动路线默认值。重启后不能据本文假设路线会自动发到心跳通道。
+本次工作仅保存已发送格式，不修改导航、接收解析或车辆控制逻辑。
+
+本次桌面完整归档：/home/slam/Desktop/FOD-102_位置与路线已发送格式_20261104_162635

@@ -30,6 +30,8 @@ class VerificationTest(unittest.TestCase):
         for i in range(12):
             t = 17.6+i*.05
             c.motion((-1.5, 0., 0., 'odom', t), 0., t, t)
+            if c.phase == 'OBSERVING':
+                break  # High-FPS samples must not precede the last odometry.
         self.assertEqual(c.phase, 'OBSERVING')
         return c
 
@@ -57,6 +59,54 @@ class VerificationTest(unittest.TestCase):
 
     def test_short_flicker_does_not_fail(self):
         self.assertEqual(self.feed_window(self.observing(), lambda i: [box()] if 2 <= i <= 6 else []), 'PASSED')
+
+    def test_one_second_window_ignores_up_to_four_distinct_false_frames(self):
+        # At 8 Hz, four false frames already span .375 seconds: the former
+        # time-only check rejected this exact case. High FPS must also work.
+        for fps in (4, 8, 10, 20, 30, 60):
+            for flicker in (1, 2, 3, 4):
+                with self.subTest(fps=fps, flicker=flicker):
+                    c=self.observing(); start=c.observe_started
+                    for i in range(1,fps+1):
+                        t=start+i/fps
+                        c.image(t,t)
+                        c.detections(t,t,[box()] if i<=flicker else [])
+                        c.motion((-1.5,0.,0.,'odom',t),0.,t,t)
+                        if i<fps:self.assertEqual(c.phase,'OBSERVING')
+                    t=start+1.+1e-7
+                    c.motion((-1.5,0.,0.,'odom',t),0.,t,t)
+                    self.assertEqual(c.phase,'PASSED')
+                    self.assertEqual(c.peak_consecutive_frames,flicker)
+                    self.assertFalse(c.residual_detected)
+                    self.assertEqual(c.status()['observe_sec'],1.)
+
+    def test_five_consecutive_frames_need_both_count_and_duration(self):
+        for fps,expected in ((10,'FOD_REMAINS'),(30,'PASSED')):
+            with self.subTest(fps=fps):
+                c=self.observing();start=c.observe_started
+                for i in range(1,fps+1):
+                    t=start+i/fps
+                    c.image(t,t);c.detections(t,t,[box()] if i<=5 else [])
+                    c.motion((-1.5,0.,0.,'odom',t),0.,t,t)
+                t=start+1.+1e-7;c.motion((-1.5,0.,0.,'odom',t),0.,t,t)
+                self.assertEqual(c.phase,expected)
+
+    def test_separate_flickers_do_not_add_up_to_one_residual_track(self):
+        c=self.observing()
+        self.assertEqual(self.feed_window(c,lambda i:[box()] if i%5 else []),'PASSED')
+        self.assertEqual(c.peak_consecutive_frames,4)
+
+    def test_duplicate_frame_does_not_reach_five_frames(self):
+        c=self.observing();start=c.observe_started
+        for i in range(1,21):
+            t=start+i*.05;c.image(t,t)
+            detections=[box()] if 2<=i<=5 else []
+            for _ in range(8):c.detections(t,t,detections)
+            c.motion((-1.5,0.,0.,'odom',t),0.,t,t)
+        t=start+1.+1e-7;c.motion((-1.5,0.,0.,'odom',t),0.,t,t)
+        self.assertEqual(c.phase,'PASSED')
+        self.assertEqual(c.peak_consecutive_frames,4)
+        self.assertEqual(c.frame_count,20)
 
     def test_unrelated_boxes_cannot_accumulate_stability(self):
         self.assertEqual(self.feed_window(self.observing(), lambda i: [box(100 if i%2 else 600, i)]), 'PASSED')

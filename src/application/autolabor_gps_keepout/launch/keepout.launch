@@ -1,8 +1,12 @@
 <launch>
-  <arg name="show_reference_map" default="true"/>
+  <!-- New flat site: start without historical boundaries or survey overlays.
+       Keep the node running for FOD targets and the existing Qt services. -->
+  <arg name="load_saved_map" default="false"/>
+  <arg name="show_reference_map" default="false"/>
   <include if="$(arg show_reference_map)" file="$(dirname)/reference_map.launch"/>
   <node pkg="autolabor_gps_keepout" type="gps_keepout_node.py" name="gps_keepout" output="screen">
     <param name="frame_id" value="camera_init"/>
+    <param name="load_saved_map" type="bool" value="$(arg load_saved_map)"/>
     <rosparam command="load" file="$(find robot_bringup)/config/vehicle_footprint.yaml"
               param="footprint"/>
   </node>

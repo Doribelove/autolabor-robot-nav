@@ -54,7 +54,7 @@ class GpsLossRecoveryTest(FakeWorldIntegrationTest):
         self.started = time.monotonic()
         self.sweeper = DeviceServer(port=int(rospy.get_param('~sweep_port')))
         super().setUp()
-        self.original_goal_x = 4.2  # FOD at x=4 is within the required 0.3 m.
+        self.original_goal_x = 4.2  # FOD at x=4 is inside the goal match radius.
         self.x = self.original_goal_x - 10.2
         self.tf_pub = tf2_ros.TransformBroadcaster()
         self.gps_pose_pub = rospy.Publisher('/gps/odom', Odometry, queue_size=10)
@@ -239,12 +239,12 @@ class GpsLossRecoveryTest(FakeWorldIntegrationTest):
             visible=int(stamp.to_sec()*10)%3==0
         objects=[(1,self.nearest_x,self.nearest_y)] if visible else []
         if self.case == 'outside_goal_only':
-            # Depth-valid side marking, about 4.9 m from the requested FOD.
-            objects = [(231,4.,-4.9)]
+            # Depth-valid side marking, about 5.14 m from the requested FOD.
+            objects = [(231,-.9,-.6)]
         if self.case in ('fuzzy_offset','three_targets','returning_boxes','invalid_depth','self_reflection','relaxed_tracking'):
             objects += [(2,5.3,1.2),(3,5.8,-1.1)]
         if self.case == 'three_targets':
-            objects += [(231,2.5,-.8)]  # Closer to camera, outside the goal circle.
+            objects += [(231,-.9,-.6)]  # Closer to camera, outside the goal circle.
         if self.case == 'self_reflection':
             # Fixed on the moving chassis, closer and more confident than FOD.
             objects += [(99,x+.5*math.cos(yaw),y+.5*math.sin(yaw))]

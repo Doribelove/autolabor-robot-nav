@@ -20,6 +20,7 @@
 
 #include <QFutureWatcher>
 #include <QImage>
+#include <QJsonObject>
 #include <QMainWindow>
 #include <QProcess>
 #include <QString>
@@ -33,6 +34,7 @@
 
 class QCloseEvent;
 class QCheckBox;
+class QComboBox;
 class QDoubleSpinBox;
 class QFrame;
 class QLabel;
@@ -52,6 +54,8 @@ namespace autolabor_operator_gui
 class ZedCameraPanel;
 class KeepoutPanel;
 class FodTargetsPanel;
+class PlatformMessagePanel;
+class PlatformTaskView;
 
 struct MasterProbeResult
 {
@@ -245,6 +249,8 @@ private:
   void callSetBoolService(const std::string& service_name, bool enabled,
                           QPushButton* button, const QString& action_name);
   void requestFodMode(bool enabled, bool direct = false);
+  void requestRouteTest(bool start);
+  void requestFodGroup(const QString& command, QJsonObject selection = {});
   void requestCameraControls(bool apply_changes);
   void applyCameraControlsResult(const CameraControlsResult& result);
   bool gpsGoalReady(const TelemetrySnapshot& data, QString* reason = nullptr) const;
@@ -267,6 +273,7 @@ private:
   void navigationCallback(const actionlib_msgs::GoalStatusArray::ConstPtr& msg);
   void rabbitStatusCallback(const autolabor_operator_msgs::RabbitMqStatus::ConstPtr& msg);
   void platformStatusCallback(const std_msgs::String::ConstPtr& msg);
+  void platformInboxCallback(const std_msgs::String::ConstPtr& msg);
   void remoteTargetCallback(const autolabor_operator_msgs::RemoteTarget::ConstPtr& msg);
   void cameraImageCallback(const sensor_msgs::Image::ConstPtr& msg);
   void debugImageCallback(const sensor_msgs::Image::ConstPtr& msg);
@@ -304,6 +311,7 @@ private:
   ros::Subscriber navigation_subscriber_;
   ros::Subscriber rabbit_status_subscriber_;
   ros::Subscriber platform_status_subscriber_;
+  ros::Subscriber platform_inbox_subscriber_;
   ros::Subscriber remote_target_subscriber_;
   ros::Subscriber camera_image_subscriber_;
   ros::Subscriber debug_image_subscriber_;
@@ -379,8 +387,28 @@ private:
   bool direct_stop_pending_ = false;
   bool direct_panel_only_ = false;
   bool platform_panel_only_ = false;
+  const double platform_session_start_ns_ = static_cast<double>(ros::WallTime::now().toNSec());
   QPlainTextEdit* platform_points_ = nullptr;
+  PlatformMessagePanel* platform_messages_ = nullptr;
+  PlatformTaskView* platform_work_ = nullptr;
+  PlatformTaskView* detector_reports_ = nullptr;
   QPushButton* platform_cancel_ = nullptr;
+  QComboBox* platform_groups_ = nullptr;
+  QPushButton* platform_group_start_ = nullptr;
+  QPushButton* platform_group_sync_start_ = nullptr;
+  QPushButton* platform_group_stop_ = nullptr;
+  QPushButton* platform_first_start_ = nullptr;
+  QPushButton* platform_queue_edit_ = nullptr;
+  QPushButton* platform_detector_toggle_ = nullptr;
+  QPlainTextEdit* platform_group_points_ = nullptr;
+  QString platform_groups_signature_;
+  bool platform_group_request_pending_ = false;
+  QComboBox* platform_routes_ = nullptr;
+  QPushButton* platform_route_start_ = nullptr;
+  QPushButton* platform_route_stop_ = nullptr;
+  QPlainTextEdit* platform_route_points_ = nullptr;
+  QString platform_routes_signature_;
+  bool platform_route_request_pending_ = false;
   bool camera_request_pending_ = false;
 
   QProcess recorder_;

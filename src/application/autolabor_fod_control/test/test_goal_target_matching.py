@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import threading
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
 
@@ -80,6 +81,9 @@ class GoalMatchingTest(unittest.TestCase):
         n.recovery_sweep_ready = True
         n.recovery_cancel_requested = threading.Event()
         n.gps_fallback_ack = threading.Event()
+        patcher = mock.patch.object(MODE.rospy, 'loginfo_throttle')
+        self.addCleanup(patcher.stop)
+        patcher.start()
 
     def feed(self, detections, stamp):
         msg = FodDetectionArray()
@@ -93,17 +97,18 @@ class GoalMatchingTest(unittest.TestCase):
             self.feed([observation()], 1+i*.04)
         self.assertIsNotNone(self.node.fod_gps_point)
 
-    def test_radius_is_2d_inclusive_and_uses_recorded_pt5_false_positive(self):
-        self.assertTrue(point_matches_recovery_goal((4.3, 0., 8.), (4., 0.)))
-        self.assertFalse(point_matches_recovery_goal((4.30001, 0., 0.), (4., 0.)))
-        self.assertFalse(point_matches_recovery_goal((4.25, .25, 0.), (4., 0.)))
+    def test_five_metre_radius_is_2d_and_inclusive(self):
+        self.assertTrue(point_matches_recovery_goal((7., 4., 8.), (4., 0.)))
+        self.assertFalse(point_matches_recovery_goal((9.00001, 0., 0.), (4., 0.)))
+        self.assertFalse(point_matches_recovery_goal((8., 4., 0.), (4., 0.)))
         self.assertFalse(point_matches_recovery_goal((math.nan, 0.), (4., 0.)))
-        # Exact world coordinates from pt5 attempt 9, 2026-10-17 10:40:19.
-        self.assertFalse(point_matches_recovery_goal(
+        # The detection from pt5 attempt 9 was about 4.91 m from its goal.
+        self.assertTrue(point_matches_recovery_goal(
             (42.66105072483355, 38.41302735503278),
             (42.847302776709846, 43.315861020721336)))
 
     def test_closer_side_target_never_locks_slows_gps_or_becomes_fallback(self):
+        self.node.gps_route['final_x'] = 7.2
         for i in range(12):
             self.feed([observation(231, 2., -1.)], 1+i*.04)
         self.assertIsNone(self.node.fod_gps_point)
@@ -114,11 +119,242 @@ class GoalMatchingTest(unittest.TestCase):
         self.assertEqual(self.node.mode, MODE.GPS_ACTIVE)
 
     def test_near_goal_target_wins_even_with_closer_side_target(self):
+        self.node.gps_route['final_x'] = 7.2
         for i in range(3):
             self.feed([observation(231, 2., -1.), observation()], 1+i*.04)
         self.assertEqual(self.node.fod_gps_point['track_id'], 1)
         self.assertTrue(self.node.fod_approach_started)
         self.assertAlmostEqual(self.node.fod_gps_point['fod_x'], 4.)
+
+    def test_multiple_in_radius_prefer_nearest_to_camera_then_keep_lock(self):
+        for i in range(3):
+            self.feed([observation(), observation(2, x=3.7, y=.3)], 1+i*.04)
+        self.assertEqual(self.node.fod_gps_point['track_id'], 2)
+        self.assertIn('圈内 2 个', self.node.fod_gps_reason)
+        self.feed([observation(), observation(3, x=3.4, y=-.3), observation(2, x=3.7, y=.3)], 1.2)
+        self.assertEqual(self.node.fod_gps_point['track_id'], 2)
+
+    def test_group_slows_gps_on_entry_without_detections_and_releases_for_new_goal(self):
+        n = self.node
+        n._new_verification(grouped=True)
+        del n._maybe_start_recovery  # Exercise the actual proximity callback.
+        n.shutdown_event = threading.Event()
+        n.proximity_worker_started = n.sweep_start_requested = False
+        n.arbiter = MODE.CommandArbiter(.5)
+        n.command_source, n.cmd_pub = MODE.GPS_SOURCE, mock.Mock()
+
+        def output(speed, turn):
+            n.arbiter.update(n.command_source, speed, turn, MODE.time.monotonic())
+            n._publish_command()
+            command = n.cmd_pub.publish.call_args.args[0]
+            return command.linear.x, command.angular.z
+
+        with mock.patch.object(MODE.threading, 'Thread') as sweep:
+            for distance in (4.51, 4.5):
+                n._recovery_distance_locked.return_value = distance
+                n._maybe_start_recovery()
+                self.assertEqual(output(1.2, .4), (1.2, .4))
+            sweep.assert_not_called()
+            n._recovery_distance_locked.return_value = 4.49
+            n._maybe_start_recovery()
+            sweep.assert_called_once()
+            self.assertFalse(n._has_fod_locked())
+            self.assertEqual(output(1.2, .4), (.6, .2))
+            self.assertEqual(output(.3, .1), (.3, .1))
+            self.assertEqual(output(0., 0.), (0., 0.))
+
+            n._recovery_distance_locked.return_value = 4.51
+            n._maybe_start_recovery()
+            self.assertEqual(output(1.2, .4), (.6, .2))
+            n._gps_route_cb(String(data=json.dumps(dict(n.gps_route, route_id='new'))))
+            self.assertEqual(output(1.2, .4), (1.2, .4))
+
+    def test_group_first_frame_holds_gps_and_hands_same_target_to_servo(self):
+        n = self.node
+        n._new_verification(grouped=True)
+        n.direct_recovery, n.retain_gps_route = False, True
+        n.target_loss_grace_sec = 1.
+        n._recovery_distance_locked.return_value = 4.49
+        n.sweep_start_requested, n.recovery_sweep_ready = False, False
+        n.proximity_worker_started = True
+        n.transition_lock, n.shutdown_event = threading.Lock(), threading.Event()
+        n.command_source, n.visual_state = MODE.GPS_SOURCE, 'DISABLED'
+        n.arbiter = MODE.CommandArbiter(.5)
+        n.cmd_pub, n._publish_status = mock.Mock(), mock.Mock()
+        del n._publish_zero_locked  # Exercise the actual command output, using a fake publisher.
+        n._output_route_error = mock.Mock(return_value='')
+        n._pause_navigation_route = mock.Mock(return_value=(True, 'paused'))
+        n._cancel_all_move_base_goals = mock.Mock()
+        n.visual_enable_service = '/fod_visual_servo/set_enabled'
+        n._call_set_bool = mock.Mock(return_value=(True, 'enabled'))
+
+        def start_sweeper(enabled):
+            self.assertTrue(enabled)
+            self.feed([observation(9, x=4.), observation(7, x=3.6)], 1.)
+            self.assertIsNone(n.fod_gps_point)  # The GPS memory still needs stable frames.
+            self.assertTrue(n._has_fod_locked())
+            n.arbiter.update(MODE.GPS_SOURCE, .6, .2, MODE.time.monotonic())
+            n._publish_command()
+            cmd = n.cmd_pub.publish.call_args.args[0]
+            self.assertEqual((cmd.linear.x, cmd.angular.z), (0., 0.))
+            self.feed([], 3.)  # Only one qualifying frame during the hydraulic operation.
+            return True, 'ready'
+
+        def while_braking():
+            self.feed([observation(99, x=3.0, y=.4)], 4.)
+            self.feed([], 5.2)
+            return True
+
+        n._set_sweep = mock.Mock(side_effect=start_sweeper)
+        n._wait_for_stopped_vehicle = mock.Mock(side_effect=while_braking)
+        params = {}
+        with mock.patch.object(MODE.rospy, 'set_param', side_effect=params.__setitem__):
+            n._proximity_recovery_worker()
+        self.assertEqual(n.mode, MODE.FOD_ACTIVE)
+        n.arbiter.update(MODE.FOD_SOURCE, .7, .2, MODE.time.monotonic())
+        n._publish_command()
+        camera_command = n.cmd_pub.publish.call_args.args[0]
+        self.assertEqual((camera_command.linear.x, camera_command.angular.z), (.7, .2))
+        n._pause_navigation_route.assert_called_once_with(True)
+        n._wait_for_stopped_vehicle.assert_called_once()
+        n._call_set_bool.assert_called_once_with(n.visual_enable_service, True)
+        self.assertEqual(params['/fod_visual_servo/preferred_track_id'], 7)
+        self.assertEqual(params['/fod_visual_servo/preferred_target']['track_id'], 7)
+        self.assertEqual(params['/fod_visual_servo/recovery_reference_goal']['route_id'], 'original')
+
+        vis = self.handoff_servo(params)
+        self.assertEqual(vis.machine.config.acquire_frames, 1)
+        self.assertEqual(vis.machine_config.acquire_frames, 3)
+        self.feed_servo(vis, 1, ())
+        self.feed_servo(vis, 4, ())
+        self.assertEqual(vis.phase, 'ACQUIRE')
+        nearer = replace(vis.preferred_target, track_id=99, depth_m=2.5, range_m=2.6)
+        self.feed_servo(vis, 12, (nearer, vis.preferred_target))
+        self.assertEqual(vis.phase, 'APPROACH')
+        self.assertEqual(vis.machine.locked.track_id, 7)
+        vis._start_approach_odometry.assert_called_once()
+
+    def handoff_servo(self, params):
+        n = self.node
+        vis = VISUAL.FodVisualServoNode.__new__(VISUAL.FodVisualServoNode)
+        vis.sensor_lock = threading.Lock()
+        vis.latest_camera = SimpleNamespace(frame_id='optical', projection=n.camera_info.P)
+        vis.steering_tf_buffer = n.tf_buffer
+        vis.expected_base_frame = 'base_link'
+        vis.normal_blind_distances = (.8, .9)
+        vis.association_config = VISUAL.AssociationConfig()
+        vis.machine_config = VISUAL.TargetMachineConfig(acquire_frames=3, select_nearest_by_depth=True)
+        with mock.patch.object(VISUAL.rospy, 'get_param',
+                               side_effect=lambda key, default: params.get('/fod_visual_servo/' + key[1:], default)):
+            vis._configure_recovery_profile()
+        vis.phase, vis.target_u_px, vis.approach_path_m = 'ACQUIRE', 640., 0.
+        vis.min_acquire_anchor_v_fraction, vis.max_acquire_anchor_v_fraction = 0., 1.
+        vis.acquire_max_abs_horizontal_error, vis.min_confidence = .85, .12
+        vis._start_approach_odometry = mock.Mock()
+        return vis
+
+    def feed_servo(self, vis, seq, observations):
+        candidates = tuple(d for d in observations if d.confidence >= vis.min_confidence)
+        stamp = 6. + .04 * seq
+        frame = VISUAL.DetectionFrame(seq, stamp, stamp, 1280, 720, observations, candidates)
+        vis._take_detection_events = mock.Mock(return_value=[frame])
+        vis._process_detection_events()
+
+    def test_group_can_replace_lost_handoff_only_with_a_qualified_current_goal_detection(self):
+        seed = PixelDetection(0, 'Soft', .15, 1066, 385, 100, 21, 1116, 405,
+                              track_id=130, depth_valid=True, depth_m=2.15, range_m=2.92)
+        reference = dict(route_id='original', frame_id='camera_init', x=5.82, y=0.,
+                         vehicle_footprint=self.node.vehicle_footprint)
+        params = {'/fod_visual_servo/group_profile': True, '/fod_visual_servo/preferred_track_id': 130,
+                  '/fod_visual_servo/preferred_target': vars(seed), '/fod_visual_servo/recovery_reference_goal': reference}
+        vis = self.handoff_servo(params)
+        target = PixelDetection(0, 'Metal', .7, 545, 424, 12, 12, 551, 436,
+                                track_id=142, depth_valid=True, depth_m=1.5, range_m=1.53)
+        bad_depth = replace(seed, depth_valid=False, depth_m=0., range_m=0.)
+        outside_goal = replace(seed, track_id=220, depth_m=.86, range_m=1.2)
+        self.feed_servo(vis, 1, (bad_depth, replace(target, confidence=.01), replace(target, track_id=0),
+                                 replace(target, range_m=6.1), outside_goal))
+        self.assertEqual(vis.phase, 'ACQUIRE')
+        # The camera and base transforms can put an in-goal candidate inside the chassis.
+        body = TransformStamped()
+        body.transform.rotation = self.node.tf_buffer.lookup_transform.return_value.transform.rotation
+        body.transform.translation.x = -1.1
+        world = self.node.tf_buffer.lookup_transform.return_value
+        vis.steering_tf_buffer.lookup_transform.side_effect = lambda dst, *_: body if dst == 'base_link' else world
+        self.feed_servo(vis, 4, (target,))
+        self.assertEqual(vis.phase, 'ACQUIRE')
+        vis.steering_tf_buffer.lookup_transform.side_effect = None
+        self.feed_servo(vis, 7, ())
+        farther = replace(target, track_id=143, depth_m=3., range_m=3.1)
+        self.feed_servo(vis, 14, (bad_depth, farther, target))
+        self.assertEqual(vis.phase, 'APPROACH')
+        self.assertEqual(vis.machine.locked.track_id, 142)
+        vis._start_approach_odometry.assert_called_once()
+        self.feed_servo(vis, 15, (target, replace(farther, range_m=1.2)))
+        self.assertEqual(vis.machine.locked.track_id, 142)
+
+        params['/fod_visual_servo/group_profile'] = False
+        single = self.handoff_servo(params)
+        self.assertEqual(single.machine.config.acquire_frames, 3)
+        for seq in range(5):
+            self.feed_servo(single, seq, (target,))
+        self.assertEqual(single.phase, 'ACQUIRE')
+        for seq, phase in ((5, 'ACQUIRE'), (6, 'ACQUIRE'), (7, 'APPROACH')):
+            self.feed_servo(single, seq, (seed,))
+            self.assertEqual(single.phase, phase)
+
+    def test_group_only_accepts_qualified_frame_in_current_goal_area_and_attempt(self):
+        n = self.node
+        n._new_verification(grouped=True)
+        n.gps_route['final_x'] = 7.2
+        for stamp, distance in ((.9, 4.51), (1., 4.5)):
+            n._recovery_distance_locked.return_value = distance
+            self.feed([observation()], stamp)
+            self.assertIsNone(n._group_handoff_target_locked())
+        n._recovery_distance_locked.return_value = 4.49
+        noisy = observation()
+        noisy.confidence = .01
+        self.feed([observation(0), observation(valid=False), observation(x=6.5),
+                   observation(x=2.), noisy], 1.1)
+        self.assertFalse(n._has_fod_locked())
+        self.feed([observation()], 1.2)
+        self.assertTrue(n._has_fod_locked())
+        n._gps_route_cb(String(data=json.dumps(dict(n.gps_route, route_id='new'))))
+        self.assertFalse(n._has_fod_locked())
+        n.group_goal_wait_started, n.group_goal_wait_route_id = 10., 'new'
+        n.gps_route.update(active=False, state='COMPLETE')
+        self.feed([observation(8)], 1.3)
+        self.assertEqual(n._group_handoff_target_locked().track_id, 8)
+        n._new_verification(True)
+        self.assertIsNone(n._group_handoff_target_locked())
+
+    def test_single_point_still_requires_stable_gps_match_before_handoff(self):
+        n = self.node
+        n.target_loss_grace_sec = 1.
+        self.feed([observation()], 1.)
+        self.assertFalse(n._has_fod_locked())
+        self.feed([observation()], 1.1)
+        self.feed([observation()], 1.2)
+        self.assertTrue(n._has_fod_locked())
+
+    def test_group_timeout_keeps_last_nonempty_rejection_in_verification(self):
+        n = self.node
+        n.group_profile, n.group_visual_engaged = True, False
+        n.verification = MODE.RecoveryVerification()
+        n.group_goal_wait_started, n.group_goal_wait_route_id = 100., 'original'
+        n.transition_timeout_sec, n.proximity_worker_started = 12., False
+        n.gps_route['final_x'] = 8.2
+        self.feed([observation(x=3.0)], 1.)
+        self.feed([], 2.)
+        with mock.patch.object(MODE.threading, 'Thread'), mock.patch.object(MODE.rospy, 'logwarn') as warn:
+            n._group_wait_tick(112.)
+        self.assertEqual(n.verification.phase, 'INCONCLUSIVE')
+        self.assertIn('相机未检出 FOD', n.verification.reason)
+        self.assertIn('候选均超出下发点匹配半径', n.verification.reason)
+        self.assertIn('匹配半径 5 米', n.verification.reason)
+        self.assertIn('5.200 米', n.verification.reason)
+        self.assertIn('清扫机构已就绪', n.verification.reason)
+        self.assertEqual(warn.call_args.args[1], 'original')
 
     def test_unknown_depth_never_acquires_but_keeps_verified_target_visible(self):
         for i in range(3):
@@ -131,10 +367,11 @@ class GoalMatchingTest(unittest.TestCase):
         self.assertEqual(self.node.fod_gps_point, old)
 
     def test_same_id_outside_goal_cannot_refresh_visibility_or_refine_memory(self):
+        self.node.gps_route['final_x'] = 8.2
         self.lock()
         old, seen = dict(self.node.fod_gps_point), self.node.fod_gps_memory.last_seen_stamp
         for i in range(4):
-            self.feed([observation(x=3.7)], 2+i*.04)
+            self.feed([observation(x=3.1)], 2+i*.04)
         self.assertEqual(self.node.fod_gps_point, old)
         self.assertEqual(self.node.fod_gps_memory.last_seen_stamp, seen)
 
@@ -171,7 +408,7 @@ class GoalMatchingTest(unittest.TestCase):
 
     def test_replacement_goal_clears_previous_fod_and_reference(self):
         self.lock()
-        route = dict(self.node.gps_route, route_id='next', final_x=8.)
+        route = dict(self.node.gps_route, route_id='next', final_x=10.)
         self.node._gps_route_cb(String(data=json.dumps(route)))
         self.assertIsNone(self.node.fod_gps_point)
         self.assertIsNone(self.node.fod_reference_goal)
@@ -205,11 +442,11 @@ class GoalMatchingTest(unittest.TestCase):
     def test_visual_tracking_rejects_same_id_at_wrong_location(self):
         node = VISUAL.FodVisualServoNode.__new__(VISUAL.FodVisualServoNode)
         node.sensor_lock = threading.Lock()
-        node.recovery_reference_goal = dict(frame_id='camera_init', x=4.2, y=0.)
+        node.recovery_reference_goal = dict(frame_id='camera_init', x=8.2, y=0.)
         node.latest_camera = SimpleNamespace(frame_id='optical', projection=self.node.camera_info.P)
         node.steering_tf_buffer = self.node.tf_buffer
         observations = []
-        for msg in (observation(), observation(x=3.7), observation(valid=False)):
+        for msg in (observation(x=3.7), observation(x=3.1), observation(valid=False)):
             observations.append(PixelDetection(msg.class_id, msg.class_name, msg.confidence,
                 msg.bbox.x_offset,msg.bbox.y_offset,msg.bbox.width,msg.bbox.height,
                 msg.anchor_px.x,msg.anchor_px.y,track_id=msg.track_id,

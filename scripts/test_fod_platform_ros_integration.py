@@ -54,7 +54,9 @@ def run_test(root):
 
     rospy.init_node('platform_integration')
     config = json.loads((Path(__file__).resolve().parents[1]/'config/fod_platform_link.json').read_text())
-    config.update(log_directory=str(root), mission_state_file=str(root/'missions.json'))
+    config.update(message_mode='legacy_auto', remote_execution=True, remote_control=False,
+                  log_directory=str(root), mission_state_file=str(root/'missions.json'),
+                  inbox_state_file=str(root/'inbox.json'))
     (root/'config.json').write_text(json.dumps(config))
     rospy.set_param('~config',str(root/'config.json'))
     mode = dict(state='GPS_ACTIVE', recovery_armed=False, sweep_cleanup_pending=False,
@@ -120,10 +122,10 @@ def run_test(root):
     channel = Obj(basic_ack=lambda **kw:acks.append(kw), basic_publish=lambda **kw:sent.append(kw))
     reporter.channel = channel
     reporter.connection = Obj(process_data_events=lambda:None)
-    def receive(identity, **extra):
+    def receive(identity, exchange='autopilot.mission.direct', **extra):
         doc = dict(missionId=identity,vehicleId='FOD-102',type='normal',waypoints=[{'lat':30,'lon':104}])
         doc.update(extra)
-        reporter.receive(channel,Obj(exchange='isolated-test',routing_key='',redelivered=False,delivery_tag=len(acks)+1),
+        reporter.receive(channel,Obj(exchange=exchange,routing_key='',redelivered=False,delivery_tag=len(acks)+1),
                          Obj(message_id=identity),json.dumps(doc).encode())
     def until(predicate):
         deadline=time.monotonic()+8
@@ -134,11 +136,11 @@ def run_test(root):
     def state(): return reporter.task_runner.snapshot()
     try:
         until(lambda:reporter.task_runner.backend.idle() and rp.get_num_connections()>0)
-        receive('COMM-TEST-FOD-102-ISOLATED')
         receive('OTHER',vehicleId='100')
+        receive('UPLINK',exchange='FOD_CAR_TARGET_CLIENT',type='recovery')
         time.sleep(.3)
         assert not goals and not calls
-        print('PASS communication-only/other vehicle cause no navigation calls', flush=True)
+        print('PASS other vehicle and detector uplink cause no navigation calls', flush=True)
         receive('ISOLATED-NORMAL',waypoints=[{'lat':30,'lon':104},{'lat':31,'lon':104}])
         until(lambda:state().get('state')=='COMPLETED' and not state()['active'])
         assert goals==[(30,104),(31,104)]

@@ -18,7 +18,7 @@ from autolabor_gps_keepout.msg import KeepoutPolygons
 from autolabor_gps_keepout.srv import KeepoutCommand, KeepoutCommandResponse
 from autolabor_gps_keepout.geometry import (KeepoutGeometry, validate_config, gps_to_xy,
                                            polygon_parts, rasterize)
-from autolabor_gps_keepout.targets import parse_targets, validate_targets, decode_file
+from autolabor_gps_keepout.targets import parse_targets, validate_targets, decode_file, merge_targets
 from autolabor_gps_keepout.airport import import_airport_zip, project
 
 
@@ -49,6 +49,9 @@ class KeepoutNode:
                                      rospy.get_param('~body_center_x', .35),
                                      rospy.get_param('~body_width', .8)/2)
         self.store = Path(rospy.get_param('~storage_file', '~/.config/autolabor/gps_keepout.json')).expanduser()
+        # Full navigation explicitly starts in free space. A directly launched
+        # backend retains its legacy saved-map behavior for existing tools.
+        self.load_saved_map = rospy.get_param('~load_saved_map', True)
         self.config = validate_config({})
         self.origin = None
         self.anchor = (0., 0.)
@@ -61,7 +64,12 @@ class KeepoutNode:
         if self.targets_store.exists():
             try: self.targets=validate_targets(json.loads(self.targets_store.read_text()))
             except (ValueError,TypeError,KeyError,OSError) as exc: rospy.logwarn('FOD target file: %s',exc)
-        if self.store.exists():
+        if not self.load_saved_map:
+            # Do not read or rewrite the historical file, even if it is enabled,
+            # missing or invalid. FOD points live in their independent store.
+            self.config = validate_config({'enabled': False, 'clearance_m': 0., 'polygons': []})
+            rospy.loginfo('全图可通行：不加载历史静态地图/禁入区，保留实时雷达避障和 FOD 目标点')
+        elif self.store.exists():
             try: self.config = validate_config(json.loads(self.store.read_text()))
             except (ValueError, TypeError, KeyError, OSError) as exc:
                 self.startup_error = '保存的禁入区未加载：'+str(exc)
@@ -132,6 +140,8 @@ class KeepoutNode:
         message = ('已应用 {} 个禁入区，车体外沿留 {:.1f} 米'.format(
             len(local), self.config['clearance_m']) if self.config['enabled'] and self.origin
             else '等待 GPS 原点' if self.config['enabled'] else 'GPS 通行范围 / 禁入区未启用')
+        if not self.load_saved_map and not self.config['enabled']:
+            message = '静态地图全图可通行；未启用通行边界/禁入区，实时雷达避障保留'
         if self.config.get('airport') and self.config['enabled'] and self.origin:
             message = '机场地图「{}」已启用，外部及内部障碍区禁止通行；车体外沿留 {:.1f} 米，附加 {} 个禁入区'.format(
                 self.config['airport']['name'], self.config['clearance_m'], len(local))
@@ -223,8 +233,9 @@ class KeepoutNode:
                     text=decode_file(Path(payload['path']).expanduser().read_bytes()) if 'path' in payload else payload['text']
                     points=parse_targets(text)
                     return KeepoutCommandResponse(True,'已解析 {} 个 FOD 点'.format(len(points)),json.dumps(points,ensure_ascii=False))
-                if request.command=='targets_set':
-                    points=validate_targets(payload)
+                if request.command in ('targets_set', 'targets_merge'):
+                    points=(merge_targets(self.targets, payload) if request.command == 'targets_merge'
+                            else validate_targets(payload))
                     atomic_write(self.targets_store,json.dumps(points,ensure_ascii=False,indent=2))
                     self.targets=points;self.publish_targets()
                     return KeepoutCommandResponse(True,'已保存并显示 {} 个 FOD 目标点'.format(len(points)),json.dumps(points,ensure_ascii=False))

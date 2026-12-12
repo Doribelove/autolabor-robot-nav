@@ -1,7 +1,8 @@
 """Optional reverse-and-look demonstration, independent of normal recovery.
 
 PASSED means no stable detection in the inspected image band, not a bin sensor.
-All times are monotonic or source image/odometry stamps, never loop counts.
+Time uses monotonic/source stamps; streak length counts distinct detector frames,
+never control-loop ticks or repeated messages.
 """
 import math
 
@@ -42,7 +43,8 @@ class RecoveryVerification:
     distance_m = 1.5
     speed_mps = .25
     stable_sec = .3
-    observe_sec = 2.0
+    min_stable_frames = 5
+    observe_sec = 1.0
     frame_gap_sec = .3
 
     def __init__(self):
@@ -50,6 +52,8 @@ class RecoveryVerification:
         self.reason = '垃圾回收判定演示未启动'
         self.progress_m = 0.
         self.peak_stable_sec = 0.
+        self.peak_consecutive_frames = 0
+        self.residual_detected = False
         self.stable_track_id = None
         self.frame_count = 0
         self.image_count = 0
@@ -113,7 +117,9 @@ class RecoveryVerification:
             elif self.stopped_since is None:
                 self.stopped_since = now
             elif now-self.stopped_since >= stop_confirm:
-                self.phase, self.reason = 'OBSERVING', '停车观察 2 秒：检查连续至少 0.3 秒的 FOD'
+                self.phase = 'OBSERVING'
+                self.reason = (f'停车观察 {self.observe_sec:g} 秒：同一 FOD 连续至少 '
+                               f'{self.min_stable_frames} 帧且持续 {self.stable_sec:g} 秒才计残留')
                 self.observe_started, self.observe_ros_started = now, ros_now
             return 0.
         if abs(speed) > stopped_threshold:
@@ -122,14 +128,18 @@ class RecoveryVerification:
         if elapsed < self.observe_sec:
             return 0.
         if (self.image_error or self.frame_count < 3 or self.image_count < 3
-                or self.first_frame is None or self.last_frame-self.first_frame < self.observe_sec
+                # Frames bracket a one-second window at their own cadence;
+                # do not demand an extra full frame interval after it ends.
+                or self.first_frame is None
+                or self.last_frame-self.first_frame+self.frame_gap_sec+1e-8 < self.observe_sec
                 or now-self.last_frame_receipt > self.frame_gap_sec
                 or now-self.last_image_receipt > self.frame_gap_sec):
             if elapsed < self.observe_sec+1. and not self.image_error:
                 return 0.
             return self.finish('INCONCLUSIVE', self.image_error or '有效相机/检测数据未覆盖完整观察窗口，无法判定')
-        if self.peak_stable_sec + 1e-8 >= self.stable_sec:
-            return self.finish('FOD_REMAINS', '发现稳定至少 0.3 秒的 FOD，演示判定存在残留')
+        if self.residual_detected:
+            return self.finish('FOD_REMAINS', f'同一 FOD 连续至少 {self.min_stable_frames} 帧且持续 '
+                               f'{self.stable_sec:g} 秒，判定存在残留')
         return self.finish('PASSED', f'倒退 {self.distance_m:g} 米后未再检出稳定 FOD，演示判定回收完成（非入仓证明）')
 
     def image(self, stamp, now, valid=True):
@@ -149,7 +159,7 @@ class RecoveryVerification:
         if self.phase != 'OBSERVING' or stamp <= self.observe_ros_started:
             return
         if self.last_frame is not None and stamp <= self.last_frame:
-            return  # Replayed/held frames cannot accumulate 0.3 seconds.
+            return  # Replayed/held frames cannot accumulate time or streaks.
         if self.last_frame is not None and stamp-self.last_frame > self.frame_gap_sec:
             self.image_error = '复查检测数据断流，无法判定'
             self.tracks = []
@@ -157,17 +167,23 @@ class RecoveryVerification:
             self.first_frame = stamp
         updated, used = [], set()
         for detection in detections:
-            candidates = [(overlap(detection, old), i, since) for i, (old, since) in enumerate(self.tracks)
+            candidates = [(overlap(detection, old), i, since, count)
+                          for i, (old, since, count) in enumerate(self.tracks)
                           if i not in used and old.class_name == detection.class_name]
-            matched = max(candidates, default=(0., -1, stamp))
+            matched = max(candidates, default=(0., -1, stamp, 0))
             if matched[0] >= .25:
-                used.add(matched[1]); since = matched[2]
+                used.add(matched[1]); since, count = matched[2], matched[3]+1
             else:
-                since = stamp
+                since, count = stamp, 1
             duration = stamp-since
+            self.peak_consecutive_frames = max(self.peak_consecutive_frames, count)
+            # Both requirements must belong to the SAME uninterrupted track.
+            # Four slow frames can exceed .3 s and still be ignored as flicker.
+            if count >= self.min_stable_frames and duration+1e-8 >= self.stable_sec:
+                self.residual_detected = True
             if duration >= self.peak_stable_sec:
                 self.peak_stable_sec, self.stable_track_id = duration, detection.track_id
-            updated.append((detection, since))
+            updated.append((detection, since, count))
         self.tracks = updated
         self.last_frame, self.last_frame_receipt = stamp, now
         self.frame_count += 1
@@ -176,6 +192,9 @@ class RecoveryVerification:
         return dict(phase=self.phase, reason=self.reason, reverse_distance_m=self.distance_m,
                     reverse_speed_mps=self.speed_mps, reverse_progress_m=self.progress_m,
                     observe_sec=self.observe_sec, stable_threshold_sec=self.stable_sec,
+                    min_stable_frames=self.min_stable_frames,
+                    max_consecutive_frames=self.peak_consecutive_frames,
+                    residual_detected=self.residual_detected,
                     max_stable_sec=self.peak_stable_sec, stable_track_id=self.stable_track_id,
                     detection_frames=self.frame_count, image_frames=self.image_count,
                     result=self.phase if self.phase in TERMINAL else None,

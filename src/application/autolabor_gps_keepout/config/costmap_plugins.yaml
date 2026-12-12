@@ -1,10 +1,10 @@
 global_costmap:
   plugins:
-    - {name: obstacles_layer, type: "costmap_2d::ObstacleLayer"}
+    - {name: obstacles_layer, type: "$(arg obstacle_layer_type)"}
     - {name: gps_keepout, type: "autolabor_gps_keepout/KeepoutLayer"}
     - {name: inflater_layer, type: "costmap_2d::InflationLayer"}
 local_costmap:
   plugins:
-    - {name: obstacles_layer, type: "costmap_2d::ObstacleLayer"}
+    - {name: obstacles_layer, type: "$(arg obstacle_layer_type)"}
     - {name: gps_keepout, type: "autolabor_gps_keepout/KeepoutLayer"}
     - {name: inflater_layer, type: "costmap_2d::InflationLayer"}

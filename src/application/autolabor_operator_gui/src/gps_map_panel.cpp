@@ -260,7 +260,7 @@ void KeepoutPanel::setOnline(bool online)
 FodTargetsPanel::FodTargetsPanel(QWidget* parent):QWidget(parent)
 {
   setObjectName("fodTargetsPanel");auto* root=new QVBoxLayout(this);
-  auto* note=new QLabel(QStringLiteral("FOD 位置点：每行“点名 经度 纬度”，支持空格、Tab、逗号，以及测量 CSV 的点名 / L / B 字段。导入只显示目标；选择后点击“发送所选 FOD 导航目标”才导航。"),this);note->setWordWrap(true);root->addWidget(note);
+  auto* note=new QLabel(QStringLiteral("每行输入“点名 经度 纬度”，用空格、Tab 或逗号分隔，也可导入测量 CSV。启动所选点回收后，距该点小于 4.5 米时，GPS 限速 0.6 m/s。看到一帧合格 FOD 即停车交接，由相机控制回收。"),this);note->setWordWrap(true);root->addWidget(note);
   input_=new QPlainTextEdit(this);input_->setObjectName("fodTargetInput");input_->setPlaceholderText("pt0\t104.3892865\t30.29387435");input_->setMaximumHeight(110);root->addWidget(input_);
   auto* imports=new QHBoxLayout();root->addLayout(imports);
   auto* parse=button(QStringLiteral("导入文本并显示"),"fodTargetsParse",imports,this);
@@ -268,12 +268,13 @@ FodTargetsPanel::FodTargetsPanel(QWidget* parent):QWidget(parent)
   auto* remove=button(QStringLiteral("删除所选 FOD 点"),"fodTargetsDelete",imports,this);
   auto* nearest=button(QStringLiteral("选择最近 FOD"),"fodTargetsNearest",imports,this);
   auto* middle=new QHBoxLayout();root->addLayout(middle,1);
-  table_=new QTableWidget(this);table_->setObjectName("fodTargetsTable");tableSetup(table_,{QStringLiteral("点名"),QStringLiteral("经度"),QStringLiteral("纬度"),QStringLiteral("直线距离 / 米")});middle->addWidget(table_,1);
+  table_=new QTableWidget(this);table_->setObjectName("fodTargetsTable");tableSetup(table_,{QStringLiteral("点名"),QStringLiteral("经度"),QStringLiteral("纬度"),QStringLiteral("直线距离 / 米"),QStringLiteral("FOD ID")});middle->addWidget(table_,1);
   preview_=new MapPreview(this);preview_->setScene(new QGraphicsScene(preview_));preview_->setMinimumSize(350,230);middle->addWidget(preview_,1);
   auto* actions=new QHBoxLayout();root->addLayout(actions);
   auto* map=button(QStringLiteral("查看导航地图"),"fodTargetsMap",actions,this);
-  auto* send=button(QStringLiteral("发送所选 FOD 导航目标"),"fodTargetsSend",actions,this);send->setStyleSheet(QStringLiteral("font-weight:bold;background:#19846b;color:white;"));
+  auto* send=button(QStringLiteral("启动所选 FOD 点相机回收"),"fodTargetsSend",actions,this);send->setStyleSheet(QStringLiteral("font-weight:bold;background:#19846b;color:white;"));
   status_=new QLabel(QStringLiteral("等待 GPS 地图模块"),this);status_->setObjectName("fodTargetsStatus");status_->setWordWrap(true);root->addWidget(status_);
+  recovery_status_=new QLabel(this);recovery_status_->setWordWrap(true);recovery_status_->hide();root->addWidget(recovery_status_);
   auto* map_timer=new QTimer(this);map_timer->setInterval(1000);
   connect(map_timer,&QTimer::timeout,this,[this](){if(isVisible()&&have_fix_)preview(preview_,{},targets_,true,fix_lat_,fix_lon_,airport_);});map_timer->start();
   connect(parse,&QPushButton::clicked,this,[this](){run("targets_parse",QJsonObject{{"text",input_->toPlainText()}},true);});
@@ -281,13 +282,24 @@ FodTargetsPanel::FodTargetsPanel(QWidget* parent):QWidget(parent)
   connect(remove,&QPushButton::clicked,this,[this](){int row=table_->currentRow();if(row<0)return;auto a=targets_;a.removeAt(row);run("targets_set",a);});
   connect(nearest,&QPushButton::clicked,this,[this](){if(!have_fix_||targets_.isEmpty())return;int best=0;double distance=1e100;for(int i=0;i<targets_.size();++i){auto p=targets_[i].toObject();auto xy=local(p["latitude"].toDouble(),p["longitude"].toDouble(),fix_lat_,fix_lon_);double d=std::hypot(xy.x(),xy.y());if(d<distance){distance=d;best=i;}}table_->selectRow(best);});
   connect(map,&QPushButton::clicked,this,&FodTargetsPanel::showNavigationMap);
-  connect(send,&QPushButton::clicked,this,[this](){int row=table_->currentRow();if(row<0||row>=targets_.size()){status_->setText(QStringLiteral("请先选择一个 FOD 点"));return;}auto p=targets_[row].toObject();Q_EMIT navigationRequested(p["name"].toString(),p["latitude"].toDouble(),p["longitude"].toDouble());});
+  connect(send,&QPushButton::clicked,this,[this](){int row=table_->currentRow();if(row<0||row>=targets_.size()){status_->setText(QStringLiteral("请先选择一个 FOD 点"));return;}auto p=targets_[row].toObject();Q_EMIT recoveryRequested(p["name"].toString(),p["latitude"].toDouble(),p["longitude"].toDouble());});
   connect(table_,&QTableWidget::itemSelectionChanged,this,[this](){int row=table_->currentRow();if(row<0||row>=targets_.size()||!online_)return;std_msgs::String m;m.data=targets_[row].toObject()["name"].toString().toStdString();selection_pub_.publish(m);});
+}
+void FodTargetsPanel::showRecoveryStatus(const QString& message)
+{
+  recovery_status_->setText(message);
+  recovery_status_->setVisible(!message.isEmpty());
 }
 void FodTargetsPanel::loadPoints(const QJsonArray& points)
 {
   targets_=points;QSignalBlocker block(table_);table_->setRowCount(points.size());
-  for(int i=0;i<points.size();++i){auto p=points[i].toObject();item(table_,i,0,p["name"].toString());item(table_,i,1,QString::number(p["longitude"].toDouble(),'f',8));item(table_,i,2,QString::number(p["latitude"].toDouble(),'f',8));}
+  for (int i = 0; i < points.size(); ++i) {
+    const auto p = points[i].toObject();
+    item(table_, i, 0, p["name"].toString());
+    item(table_, i, 1, QString::number(p["longitude"].toDouble(), 'f', 8));
+    item(table_, i, 2, QString::number(p["latitude"].toDouble(), 'f', 8));
+    item(table_, i, 4, p["fod_id"].isDouble() ? QString::number(p["fod_id"].toVariant().toLongLong()) : QStringLiteral("—"));
+  }
   loaded_=true;refreshDistances();preview(preview_,{},targets_,have_fix_,fix_lat_,fix_lon_,airport_);
 }
 void FodTargetsPanel::refreshDistances()
@@ -304,7 +316,7 @@ void FodTargetsPanel::setOnline(bool online)
   if(online==online_)return;online_=online;
   if(!online){state_sub_.shutdown();fix_sub_.shutdown();keepout_sub_.shutdown();selection_pub_.shutdown();node_.reset();loaded_=false;return;}
   node_.reset(new ros::NodeHandle());selection_pub_=node_->advertise<std_msgs::String>("/gps/targets/selection",1,true);
-  state_sub_=node_->subscribe<std_msgs::String>("/gps/targets/state",1,[this](const std_msgs::String::ConstPtr& msg){auto s=QJsonDocument::fromJson(QByteArray::fromStdString(msg->data)).object();QMetaObject::invokeMethod(this,[this,s](){if(!loaded_||targets_!=s["points"].toArray())loadPoints(s["points"].toArray());status_->setText(QStringLiteral("地图中已保存 %1 个 FOD 点；选择目标后发送。").arg(targets_.size()));},Qt::QueuedConnection);});
+  state_sub_=node_->subscribe<std_msgs::String>("/gps/targets/state",1,[this](const std_msgs::String::ConstPtr& msg){auto s=QJsonDocument::fromJson(QByteArray::fromStdString(msg->data)).object();QMetaObject::invokeMethod(this,[this,s](){if(!loaded_||targets_!=s["points"].toArray())loadPoints(s["points"].toArray());status_->setText(QStringLiteral("已保存 %1 个 FOD 点。").arg(targets_.size()));},Qt::QueuedConnection);});
   keepout_sub_=node_->subscribe<std_msgs::String>("/gps/keepout/state",1,[this](const std_msgs::String::ConstPtr& msg){auto s=QJsonDocument::fromJson(QByteArray::fromStdString(msg->data)).object();QMetaObject::invokeMethod(this,[this,s](){airport_=s["config"].toObject()["airport"].toObject();preview(preview_,{},targets_,have_fix_,fix_lat_,fix_lon_,airport_);},Qt::QueuedConnection);});
   fix_sub_=node_->subscribe<sensor_msgs::NavSatFix>("/gps/fix",1,[this](const sensor_msgs::NavSatFix::ConstPtr& msg){if(msg->status.status<0)return;double lat=msg->latitude,lon=msg->longitude;QMetaObject::invokeMethod(this,[this,lat,lon](){bool first=!have_fix_;have_fix_=true;fix_lat_=lat;fix_lon_=lon;refreshDistances();if(first)preview(preview_,{},targets_,true,lat,lon,airport_);},Qt::QueuedConnection);});
 }

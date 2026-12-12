@@ -56,6 +56,8 @@ include_directories(
 add_executable(${PROJECT_NAME}_node
   src/main.cpp
   src/main_window.cpp
+  src/platform_message_panel.cpp
+  src/platform_task_view.cpp
   src/sweep_panel.cpp
   src/zed_camera_panel.cpp
   src/gps_map_panel.cpp
@@ -78,6 +80,11 @@ target_link_libraries(${PROJECT_NAME}_node
 if(CATKIN_ENABLE_TESTING)
   catkin_add_nosetests(test/test_operator_gui_contract.py)
   find_package(Qt5 REQUIRED COMPONENTS Test)
+  add_executable(test_platform_message_panel test/test_platform_message_panel.cpp
+    src/platform_message_panel.cpp src/platform_task_view.cpp)
+  target_link_libraries(test_platform_message_panel Qt5::Widgets Qt5::Test)
+  add_test(NAME operator_platform_messages COMMAND test_platform_message_panel)
+  set_tests_properties(operator_platform_messages PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
   add_executable(test_gps_map_panel
     test/test_gps_map_panel.cpp
     src/gps_map_panel.cpp

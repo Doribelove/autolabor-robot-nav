@@ -5,19 +5,22 @@ expected_image_width: 1280
 expected_image_height: 720
 expected_camera_frame: zed2_left_camera_optical_frame
 select_nearest_by_depth: true
-# Acquisition uses the entire configured detection band (now the lower half).
-# Keep the pickup area at the same full-image position, y=50%..100%, central
-# 60% width. Its top is relative to the band, so use 0 instead of moving it
-# accidentally to y=75% when the upper-half detection mask is enabled.
+# Acquire throughout the ground band defined by fod_zed_ground_roi.yaml.
 min_acquire_anchor_v_fraction: 0.0
 max_acquire_anchor_v_fraction: 1.0
+# The pickup area starts at the top of the detection band and spans 66% of the image width.
 recovery_region_top_fraction: 0.0
+recovery_region_width_fraction: 0.66
+# Ordinary post-pickup inspection uses the lower half of the full frame.
+verification_roi_top_fraction: 0.5
 # Use actual low-confidence YOLO hits with registered depth. Keep the same
 # material classes and body exclusion; no preview-held boxes or stone class.
 min_confidence: 0.12
 acquire_frames: 3
 acquire_max_abs_horizontal_error: 0.85
 max_runtime_horizontal_error: 0.90
+# Increase the front-wheel angle progressively between 15% and 22.5% of image width from centre.
+off_center_steering_gain: 1.25
 # A short missed detection can reconnect before committing the GPS fallback.
 tracking_loss_grace_sec: 1.0
 recovery_loss_grace_sec: 1.0

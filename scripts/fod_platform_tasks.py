@@ -8,10 +8,10 @@ from pathlib import Path
 import threading
 import time
 
-from fod_platform_protocol import position
+from fod_platform_protocol import fod_assignment_rejection, position
 
 
-def mission_from_record(record, vehicle_id):
+def mission_from_record(record, vehicle_id, inbox_queue=None):
     """Only explicitly addressed tasks are executable; old broadcast data stays data."""
     doc = record.get('document')
     if not record.get('valid') or not isinstance(doc, dict):
@@ -22,12 +22,14 @@ def mission_from_record(record, vehicle_id):
     if not isinstance(identity, str) or not identity.strip():
         raise ValueError('自动任务需要 missionId')
     identity = identity.strip()
-    if identity.startswith(('COMM-TEST-', 'LOCAL-LINK-CHECK-')) or doc.get('testOnly') is True:
-        raise ValueError('通信测试消息：只接收，不执行车辆动作')
     task_type = doc.get('type', 'normal')
     if task_type not in ('normal', 'return', 'recovery'):
         raise ValueError('本轮未实现该业务类型：'+str(task_type))
     recovery = task_type == 'recovery' or 'TARGETS' in doc or doc.get('recovery') is True
+    if recovery or record.get('exchange') == 'FOD_CAR_TARGET_CLIENT':
+        rejection = fod_assignment_rejection(record, vehicle_id, inbox_queue)
+        if rejection:
+            raise ValueError(rejection)
     raw = doc.get('TARGETS') if 'TARGETS' in doc else doc.get('waypoints')
     if not isinstance(raw, list) or not raw:
         raise ValueError('任务必须提供非空 waypoints 或 TARGETS')
@@ -60,8 +62,9 @@ class TaskCanceled(Exception):
 
 class MissionRunner:
     """One worker per vehicle, with a small persisted task journal for redelivery."""
-    def __init__(self, backend, vehicle_id, journal_path, notify, enabled=True):
+    def __init__(self, backend, vehicle_id, journal_path, notify, enabled=True, inbox_queue=None):
         self.backend, self.vehicle_id, self.notify = backend, vehicle_id, notify
+        self.inbox_queue = inbox_queue
         self.path = Path(journal_path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
@@ -106,7 +109,7 @@ class MissionRunner:
             return '自动执行未启用，仅接收'
         if record.get('system_ns', 0) < self.started_ns:
             return '历史接收记录，不补执行'
-        task = mission_from_record(record, self.vehicle_id)
+        task = mission_from_record(record, self.vehicle_id, self.inbox_queue)
         with self.lock:
             known = self.records.get(task['mission_id'])
             if known:
@@ -264,13 +267,26 @@ class RosNavigationBackend:
         if not response.success:
             raise RuntimeError(name+': '+response.message)
 
-    def prepare(self, recovery, check_cancel=lambda:None):
+    def begin_task(self, check_cancel=lambda:None):
+        """An explicit start releases the previous remote pause once, before waiting."""
+        check_cancel()
+        with self.lock:
+            paused = self.mode.get('remote_paused', False)
+        if paused:
+            # Discard the retained route before resuming; only the selected new
+            # task may publish a goal. Later stop messages still pause this run.
+            RosNavigationBackend.prepare(self, False, check_cancel)
+            check_cancel()
+            self.call('/fod_navigation_mode/set_remote_paused', False)
+
+    def prepare(self, recovery, check_cancel=lambda:None, end_paused_recovery=False):
         with self.lock:
             self.point_mode_floor = self.mode_version
-        for name, value in (('/gps/long_range/clear_route', None),
-                            ('/fod_navigation_mode/prepare_gps_goal', None),
-                            ('/gps/long_range/set_paused', False),
-                            ('/fod_navigation_mode/set_fod_enabled', recovery)):
+        prepare_gps = (('/fod_navigation_mode/prepare_gps_goal', None),
+                       ('/gps/long_range/set_paused', False))
+        set_fod = (('/fod_navigation_mode/set_fod_enabled', recovery),)
+        services = set_fod + prepare_gps if end_paused_recovery else prepare_gps + set_fod
+        for name, value in (('/gps/long_range/clear_route', None),) + services:
             check_cancel()
             self.call(name, value)
 

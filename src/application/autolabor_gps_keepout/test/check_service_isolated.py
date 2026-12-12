@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import tempfile
 import time
@@ -12,7 +13,10 @@ import xmlrpc.client
 
 def main():
     work=Path(tempfile.mkdtemp(prefix='gps-keepout-test-'))
-    env=dict(os.environ,ROS_MASTER_URI='http://127.0.0.1:11531',ROS_HOME=str(work/'ros'))
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1',0))
+        port=listener.getsockname()[1]
+    env=dict(os.environ,ROS_MASTER_URI='http://127.0.0.1:'+str(port),ROS_HOME=str(work/'ros'))
     env.pop('ROS_IP',None);env.pop('ROS_HOSTNAME',None)
     os.environ.update(env)
     processes=[]
@@ -21,7 +25,7 @@ def main():
         p=subprocess.Popen(args,env=env,stdout=f,stderr=subprocess.STDOUT,start_new_session=True)
         f.close();processes.append(p);return p
     try:
-        start(['roscore','-p','11531'],'master.log')
+        start(['roscore','-p',str(port)],'master.log')
         for _ in range(100):
             try:
                 if xmlrpc.client.ServerProxy(env['ROS_MASTER_URI']).getPid('/test')[0]==1:break
@@ -30,10 +34,11 @@ def main():
         import rospy
         import yaml
         from sensor_msgs.msg import NavSatFix
+        from std_msgs.msg import String
         from visualization_msgs.msg import MarkerArray
         from autolabor_gps_keepout.msg import KeepoutPolygons
         from autolabor_gps_keepout.srv import KeepoutCommand
-        from autolabor_gps_keepout.geometry import xy_to_gps
+        from autolabor_gps_keepout.geometry import KeepoutGeometry, xy_to_gps
         rospy.init_node('keepout_service_test',anonymous=True,disable_signals=True)
         rospy.set_param('/gps/origin_lat',30.3);rospy.set_param('/gps/origin_lon',104.39)
         backend=Path(__file__).resolve().parents[1]/'scripts/gps_keepout_node.py'
@@ -83,7 +88,7 @@ def main():
         assert call('get',{})==applied
         # Restart the backend and verify both independent stores survive.
         node.send_signal(signal.SIGINT);node.wait(5)
-        start(args,'backend_restart.log');time.sleep(1)
+        node=start(args,'backend_restart.log');time.sleep(1)
         rospy.wait_for_service('/gps/keepout/command',10)
         assert call('get',{})==applied
         assert call('targets_get',{})==points
@@ -92,7 +97,67 @@ def main():
         message=rospy.wait_for_message('/gps/keepout/polygons',KeepoutPolygons,3)
         assert not message.keep_in_enabled and not message.keep_in_polygons
         assert not goals
-        print('PASS: apply/invalid input/save/load/raster/airport import/holes/markers/no-goal/restart/delete; '+str(work))
+        # The complete navigation includes this exact launch file. Even an
+        # enabled old airport + keepout must not restrict the new site on boot.
+        call('apply',applied)
+        saved=(work/'config.json').read_bytes()
+        node.send_signal(signal.SIGINT);node.wait(10)
+        launch=['roslaunch','autolabor_gps_keepout','keepout.launch']
+
+        def free_space_start(logname, expected_points):
+            process=start(launch,logname)
+            rospy.wait_for_service('/gps/keepout/command',15)
+            config=call('get',{})
+            assert not config['enabled'] and not config['polygons'] and not config.get('airport'),config
+            assert call('targets_get',{})==expected_points
+            state=json.loads(rospy.wait_for_message('/gps/keepout/state',String,5).data)
+            assert not state['enabled'] and not state['local_polygons'] and state['local_allowed'] is None
+            assert '全图可通行' in state['message'],state['message']
+            geometry=KeepoutGeometry.from_state(state)
+            # A route far outside the old airport and across its old boundary.
+            a,b=(-5000.,-3000.),(5000.,3000.)
+            assert geometry.clear_line(a,b) and geometry.path(a,b)==[a,b]
+            message=rospy.wait_for_message('/gps/keepout/polygons',KeepoutPolygons,5)
+            assert not message.polygons and not message.keep_in_enabled and not message.keep_in_polygons
+            markers=rospy.wait_for_message('/gps/keepout/markers',MarkerArray,5)
+            assert all(m.action==m.DELETEALL for m in markers.markers)
+            published={name for name,_ in rospy.get_published_topics()}
+            assert '/gps/reference_map/markers' not in published
+            assert '/cmd_vel' not in published and '/gps/goal_fix' not in published
+            return process
+
+        node=free_space_start('launch_free_space.log',points)
+        assert (work/'config.json').read_bytes()==saved
+        merged=call('targets_merge',[dict(points[0],name='remote_new',latitude=30.301)])
+        assert len(merged)==len(points)+1
+        # Applying a map remains explicit; it must not change the next boot's
+        # default. FOD targets, including remote merges, do survive that boot.
+        call('apply',applied)
+        saved=(work/'config.json').read_bytes()
+        node.send_signal(signal.SIGINT);node.wait(10)
+        node=free_space_start('launch_free_space_restart.log',merged)
+        assert (work/'config.json').read_bytes()==saved
+        node.send_signal(signal.SIGINT);node.wait(10)
+
+        # A deliberate saved-map launch still supports historical workflows.
+        node=start(launch+['load_saved_map:=true'],'launch_saved_map.log')
+        rospy.wait_for_service('/gps/keepout/command',15)
+        assert call('get',{})==applied
+        assert call('targets_get',{})==merged
+        node.send_signal(signal.SIGINT);node.wait(10)
+
+        # Missing/corrupt historical maps no longer affect free-space startup.
+        for kind in ('corrupt','missing'):
+            if kind=='corrupt': (work/'config.json').write_text('{invalid old map')
+            else: (work/'config.json').unlink()
+            node=free_space_start('launch_free_space_'+kind+'.log',merged)
+            if kind=='corrupt': assert (work/'config.json').read_text()=='{invalid old map'
+            else: assert not (work/'config.json').exists()
+            node.send_signal(signal.SIGINT);node.wait(10)
+        assert not goals
+        print('PASS: existing map/target services; free-space launch/restart; saved map retained; '
+              'remote targets retained; explicit saved-map opt-in; corrupt/missing map ignored; '
+              'no old map markers/reference overlay; no vehicle goals or velocities; '+str(work))
     finally:
         for p in reversed(processes):
             if p.poll() is None:

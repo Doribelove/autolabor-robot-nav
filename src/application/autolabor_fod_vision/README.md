@@ -18,10 +18,10 @@ CameraInfo，向每个真实检测框附加 `track_id`、`depth_valid`、`depth_
 ZED 相机回收每次只选择最近的一个有效目标，锁定后不因其他目标的距离或
 置信度变化而切换，完成后停车。启动和测距说明见工作区 `ZED_PERFORMANCE.md`。
 `FodDetection` 消息增加字段后需重新生成消息并重编译 Qt，本机已按此部署；
-模型类别保持不变。2026-11-03 按新相机安装位置改为 1280×720 全幅识别，
-不再裁掉上下区域；新 TensorRT 输入为 544×960，等比例缩放并填充，不拉伸图像。
-检测、深度取样和 CameraInfo 仍使用完整原图坐标。配置路径沿用
-`config/fod_zed_ground_roi.yaml`，其 top/bottom 当前为 0/1。
+当前 ZED 配置使用 1280×720 原图的第 338～719 行进行识别，
+覆盖全宽及底部 53%。裁剪图按比例缩放并填充到 544×960 的 TensorRT 输入。
+检测框、深度取样和 CameraInfo 使用完整原图坐标。范围由
+`config/fod_zed_ground_roi.yaml` 中的 top=0.47、bottom=1.0 指定。
 
 ## 重要边界
 
@@ -207,9 +207,9 @@ rostopic echo /fod/detections
 rostopic hz /fod/detections
 ```
 
-2026-09-28 按用户机场场景需求，生产相机 launch 默认采用
-`detector_profile:=airport_recall`：置信度 `0.10`、推理尺寸 `960`、NMS IoU
-`0.60`、跨类别 NMS。保留原 `Metal/Soft/Plastic/Wire/Tool/w` 六类和模型权重。
+生产相机 launch 默认采用 `detector_profile:=airport_recall`。ZED 和海康的 YOLO 检测阈值
+均为 `0.10`，推理尺寸为 `960`，跨类别 NMS 的 IoU 阈值为
+`0.60`，使用原 `Metal/Soft/Plastic/Wire/Tool/w` 六类和模型权重。
 `detector_profile:=original` 恢复检测阈值 `0.25`、尺寸 `640`、IoU `0.45`，
 并关闭预览稳定化；显式 `confidence:=...` 等参数仍优先。
 

@@ -1,5 +1,10 @@
 # Jetson AGX Orin 本机启动
 
+2026-11-05 当前串口：CAN 转接器为 `B400CG51`，GPS 转接器已更换为
+`FTENXUUR`（替代历史 `FTENXGO4`）。`bringup.sh` 默认按这两个固定 by-id
+路径选择设备，不依赖 `/dev/ttyUSB0` / `ttyUSB1` 的枚举顺序；显式环境变量仍优先。
+若终端曾 export 旧 GPS_PORT，须更新该变量或 unset 后使用当前默认值。
+
 本次源码位于 `/home/slam/robot_ws_agx`；来自 Doribelove 的
 `Autolabor_AGX_Orin_64GB_20260927_214253`，基线分支
 `gnss_0913_lianxinag`、提交 `eb2353ad`。原 `/home/slam/robot_ws`
@@ -52,13 +57,11 @@ OPERATOR_NAVIGATION_MODE=fast_lio_indoor OPERATOR_CAMERA_DRIVER=zed \
 室外 GNSS 模式保留原路线，完成回收后停车，点击“取消相机回收 / 恢复导航”后
 再恢复路线。只启动整套程序不会自动使能行驶或启动清扫器。
 
-2026-11-03 最新要求：只识别地面，忽略 ZED 上半画面。
-1280×720 图像中，第 0～359 行不送入 YOLO，第 360～719 行参与检测、视觉捕获及倒退复查。
-预览保留完整画面、压暗上半部分。检测框、锚点、相机内参和注册深度仍使用原图坐标。
-检测和视觉回收共同读取 `config/fod_zed_ground_roi.yaml`，top=0.5、bottom=1.0。
-复用本机 `fod_zed_full_544x960_fp16.engine`，下半图等比例缩放后填充到固定 544×960，
-不会因此把上半图重新送入识别；原模型及旧缓存保留。
-回收提示区为完整画面的下半部分、以 CameraInfo 主点为中心的 60% 宽度。
+当前 ZED 配置在 1280×720 图像上使用第 338～719 行进行检测和视觉捕获。
+Qt 显示完整画面，压暗识别区域上方。检测框、锚点、相机内参和注册深度使用原图坐标。
+检测和视觉回收共同读取 `config/fod_zed_ground_roi.yaml`，top=0.47、bottom=1.0。
+本机 `fod_zed_full_544x960_fp16.engine` 将地面识别区域等比例缩放并填充到固定 544×960。
+橙色回收提示框与蓝色识别框的上边缘齐平，以 CameraInfo 主点为中心，占全图宽度的 66%。
 框外仍参与识别和视觉靠近；进入提示区只用于锁存后续丢失时的穿越条件。
 预览黄框显示区域，最近目标进入后变绿；随后丢失即执行一次 0.80 m 回收，不因框
 闪回、其他 FOD 或已进入直行阶段后的相机断流而重置距离。2026-09-29 按用户要求
@@ -82,7 +85,7 @@ cd /home/slam/robot_ws_agx
 export ROS_MASTER_URI=http://127.0.0.1:11311
 unset ROS_IP ROS_HOSTNAME
 CAN_PORT=/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_B400CG51-if00-port0 \
-GPS_PORT=/dev/serial/by-id/usb-FTDI_USB_Serial_Converter_FTENXGO4-if00-port0 \
+GPS_PORT=/dev/serial/by-id/usb-FTDI_USB_Serial_Converter_FTENXUUR-if00-port0 \
 GPS_BAUD_RATE=115200 GPS_HEADING_SOURCE=dual_antenna \
 OPERATOR_CAMERA_DRIVER=zed ./scripts/operator_all_in_one.sh 1.8 cruise
 ```
@@ -212,7 +215,7 @@ cd /home/slam/robot_ws_agx
 export ROS_MASTER_URI=http://127.0.0.1:11311
 unset ROS_IP ROS_HOSTNAME
 CAN_PORT=/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_B400CG51-if00-port0 \
-GPS_PORT=/dev/serial/by-id/usb-FTDI_USB_Serial_Converter_FTENXGO4-if00-port0 \
+GPS_PORT=/dev/serial/by-id/usb-FTDI_USB_Serial_Converter_FTENXUUR-if00-port0 \
 GPS_BAUD_RATE=115200 \
   ./scripts/operator_all_in_one.sh 1.8 cruise
 ```
@@ -333,6 +336,8 @@ MID360 原始 CustomMsg 直接转换为当前 body 坐标，保留原雷达安�
 Qt 的 GPS 导航页显示 `/scan`，与实际避障使用同一数据。显示与障碍处理的水平半径
 为 **8 米**，高度为相对 `base_link` **0.25～1.5 米**；保留 1.6 × 0.8 米车体回波排除。
 全局、局部障碍层的标记和射线清除范围均设为 8 米，丢弃范围外点不用于清除更远空间。
+滚动障碍层随车移动时，移除已离开这 8 米观测范围的旧雷达标记，并更新其膨胀区域；
+重新进入范围后以当前扫描标记。8 米内的旧障碍仍由雷达清除射线更新，机场禁区由独立图层处理。
 LaserScan 的 `range_max` 元数据为 8.1 米，只为使无回波的 Inf 替代值落在障碍标记
 范围外；实际有效点仍限于 8 米。两者若同时设为 8 米会被 `inf_is_valid` 生成假障碍圆圈。
 这会同时排除 8 米外真实物体和杂点；物体进入范围后才参与本地雷达避障。
@@ -358,11 +363,12 @@ GPS 模式额外拟合本帧局部地面，去掉距该平面不超过正负 6 �
 备份和诊断依据见 `log/lidar_distance_fix_20261014_114036/`。
 
 
-2026-11-03：独立相机回收与下半画面识别
+独立相机回收与地面识别（识别范围更新于 2026-12-08）
 Qt 综合页和视觉页新增“独立相机回收”模块，点击“一键启动相机直接回收”。
 不需要 GPS 目标，也不等待距 GPS 点 10 米；暂停既有路线、确认停车后，
 升杆 3 秒并启动清扫，按现有稳定帧/深度规则锁定最近一个有效地面 FOD。
-只识别下半画面，上半 50% 不送入 YOLO；超过 10 米深度的目标及车体自身排除规则保留。
+YOLO 识别全宽的底部 53%（720 行图像的第 338～719 行）。目标捕获使用此范围，
+近车回收框覆盖同一高度内的中央 66% 宽度。筛选时排除深度超过 10 米以及位于车体内的目标。
 视觉速度 0.6 m/s；目标进入回收区并消失后用现有里程计执行一次 0.8 米穿越。
 随后停清扫、收杆 3 秒，默认倒退 1.5 米并停车复查 2 秒；稳定残留阈值 0.3 秒。
 若还有其他稳定 FOD 在复查区，会如实显示存在残留，不会因只回收一个就宣称全部清空。

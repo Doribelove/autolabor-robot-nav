@@ -57,17 +57,19 @@ private Q_SLOTS:
     QVERIFY(panel.configuration()["polygons"].toArray().isEmpty());
   }
 
-  void importingAndSelectingFodDoesNotStartNavigation()
+  void recoveryUsesOnlyExplicitlyStartedRow()
   {
     FodTargetsPanel panel;
-    QSignalSpy requests(&panel,&FodTargetsPanel::navigationRequested);
+    QSignalSpy requests(&panel,&FodTargetsPanel::recoveryRequested);
     QJsonArray points{
       QJsonObject{{"name","pt0"},{"longitude",104.3892865},{"latitude",30.29387435}},
       QJsonObject{{"name","pt1"},{"longitude",104.3898634},{"latitude",30.29726472}},
-      QJsonObject{{"name","pt2"},{"longitude",104.3904909},{"latitude",30.30145079}}};
+      QJsonObject{{"name","pt2"},{"longitude",104.3904909},{"latitude",30.30145079},{"fod_id",299900}}};
     panel.loadPoints(points);
     auto* table=panel.findChild<QTableWidget*>("fodTargetsTable");
     QCOMPARE(table->rowCount(),3);
+    QCOMPARE(table->item(0,4)->text(),QStringLiteral("—"));
+    QCOMPARE(table->item(2,4)->text(),QStringLiteral("299900"));
     QCOMPARE(requests.count(),0);
     table->selectRow(2);
     QCOMPARE(requests.count(),0);

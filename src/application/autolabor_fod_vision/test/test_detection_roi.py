@@ -11,23 +11,27 @@ from autolabor_fod_vision.detection_roi import DetectionRoi, mark_recovery_regio
 
 
 class GroundRoiTest(unittest.TestCase):
-    def test_production_lower_half_excludes_top_and_restores_depth_coordinates(self):
+    def test_production_ground_band_restores_full_image_coordinates(self):
         root = Path(__file__).resolve().parents[4]
         config = yaml.safe_load((root / 'config/fod_zed_ground_roi.yaml').read_text())
         roi = DetectionRoi(config['roi_top_fraction'], config['roi_bottom_fraction'])
         image = np.zeros((720, 1280, 3), dtype=np.uint8)
-        image[:360] = 81
+        image[:338] = 81
+        image[338:360] = 125
         image[360:] = 197
         boxes = [Detection(0, 'Metal', .8, 10, y, 40, y+20, 25, y+20)
-                 for y in (0, 160, 330)]
+                 for y in (0, 22, 361)]
         seen = []
         model = SimpleNamespace(predict=lambda frame: (
             seen.append(frame.copy()) or InferenceResult(boxes, 10.)))
         result = roi.predict(model, image)
-        np.testing.assert_array_equal(seen[0], image[360:])
-        self.assertEqual([d.ymin for d in result.detections], [360, 520, 690])
-        self.assertEqual([d.anchor_v for d in result.detections], [380, 540, 710])
+        np.testing.assert_array_equal(seen[0], image[338:])
+        self.assertEqual([d.ymin for d in result.detections], [338, 360, 699])
+        self.assertEqual([d.anchor_v for d in result.detections], [358, 380, 719])
         shown = roi.mark_preview(image.copy())
+        np.testing.assert_array_equal(shown[338, 640], [255, 220, 0])
+        np.testing.assert_array_equal(shown[350, 640], image[350, 640])
+        self.assertTrue(np.all(shown[324, 640] < image[324, 640]))
         np.testing.assert_array_equal(shown[600, 100], image[600, 100])
         self.assertTrue(np.all(shown[100, 100] < image[100, 100]))
 

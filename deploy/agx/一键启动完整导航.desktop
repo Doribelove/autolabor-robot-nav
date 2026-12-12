@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=一键启动完整导航
+Comment=双天线 GNSS、ZED 识别、Qt 与 FOD 消息收发
+Exec=/usr/bin/env -u ROS_IP -u ROS_HOSTNAME ROS_MASTER_URI=http://127.0.0.1:11311 CAN_PORT=/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_B400CG51-if00-port0 GPS_PORT=/dev/serial/by-id/usb-FTDI_USB_Serial_Converter_FTENXUUR-if00-port0 GPS_BAUD_RATE=115200 GPS_HEADING_SOURCE=dual_antenna OPERATOR_NAVIGATION_MODE=gps OPERATOR_CAMERA_DRIVER=zed /home/slam/robot_ws_agx/scripts/operator_all_in_one.sh 1.8 cruise
+Path=/home/slam/robot_ws_agx
+Icon=applications-science
+Terminal=true
+StartupNotify=true
+Categories=Utility;

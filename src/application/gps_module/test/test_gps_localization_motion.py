@@ -476,6 +476,73 @@ class PositionFilterMotionTest(unittest.TestCase):
         self.assertEqual(x, 0.0)
 
 
+class PositionRecoveryTest(unittest.TestCase):
+    def setUp(self):
+        logger = mock.patch.object(GPS_LOCALIZATION.rospy, 'logwarn_throttle')
+        logger.start()
+        self.addCleanup(logger.stop)
+        self.node = PositionFilterMotionTest.make_node()
+        self.node.origin_lat, self.node.origin_lon = 30.33437445, 104.44729217
+
+    def test_persistent_relocated_fix_recovers_without_changing_map_origin(self):
+        self.node.last_x, self.node.last_y, self.node.last_stamp = 0., 0., object()
+        for i in range(7):
+            result = self.node.filter_position(-744.4, 122.5, 0., 10. + i * .1)
+        self.assertEqual(result, (-744.4, 122.5))
+        self.assertEqual((self.node.origin_lat, self.node.origin_lon),
+                         (30.33437445, 104.44729217))
+        self.assertIsNone(self.node.last_stamp)
+
+    def test_moving_vehicle_recovers_then_keeps_tracking(self):
+        for i in range(100):
+            raw_x = 800. + 1.6 * i * .1
+            x, _ = self.node.filter_position(raw_x, 0., 1.6, 10. + i * .1)
+        self.assertLess(abs(x - raw_x), 1.)
+
+    def test_single_outlier_is_rejected_and_normal_fixes_clear_candidate(self):
+        self.assertEqual(self.node.filter_position(800., 0., 0., 10.), (0., 0.))
+        self.assertEqual(self.node.filter_position(.1, 0., 0., 10.1), (0., 0.))
+        self.assertIsNone(self.node.position_recovery)
+        self.assertEqual(self.node.filter_position(800., 0., 0., 11.), (0., 0.))
+
+    def test_short_burst_of_buffered_samples_does_not_reanchor(self):
+        for i in range(30):
+            result = self.node.filter_position(800., 0., 0., 10. + i * .001)
+        self.assertEqual(result, (0., 0.))
+
+    def test_repeated_timestamp_does_not_satisfy_recovery(self):
+        for _ in range(20):
+            result = self.node.filter_position(800., 0., 0., 10.)
+        self.assertEqual(result, (0., 0.))
+
+    def test_sparse_or_backwards_samples_restart_observation(self):
+        for stamp in [10., 10.1, 10.2, 10.3, 20., 20.1, 20.2, 20.3,
+                      5., 5.1, 5.2, 5.3]:
+            result = self.node.filter_position(800., 0., 0., stamp)
+        self.assertEqual(result, (0., 0.))
+
+    def test_discontinuous_far_fixes_do_not_reanchor(self):
+        for i in range(30):
+            result = self.node.filter_position(800. if i % 2 else -800.,
+                                               0., 0., 10. + i * .1)
+        self.assertEqual(result, (0., 0.))
+
+    def test_disabled_jump_filter_keeps_existing_alpha(self):
+        self.node.max_fix_jump = 0.
+        self.assertEqual(self.node.filter_position(800., 0., 1., 10.), (200., 0.))
+
+    def test_actual_test_target_distance_is_66m_after_recovery(self):
+        origin = (self.node.origin_lat, self.node.origin_lon)
+        start = GPS_LOCALIZATION.gps_to_xy(30.335474590833336, 104.43954459, *origin)
+        goal = GPS_LOCALIZATION.gps_to_xy(30.33548128441, 104.43885743005, *origin)
+        self.node.filtered_x, self.node.filtered_y = -9.253, 3.722
+        old_distance = math.hypot(goal[0] - self.node.filtered_x, goal[1] - self.node.filtered_y)
+        for i in range(7):
+            x, y = self.node.filter_position(*start, 0., 10. + i * .1)
+        self.assertGreater(old_distance, 800.)
+        self.assertAlmostEqual(math.hypot(goal[0] - x, goal[1] - y), 66.026, delta=.01)
+
+
 class NodeMotionSelectionTest(unittest.TestCase):
     @staticmethod
     def make_node():

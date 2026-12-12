@@ -109,12 +109,27 @@ def action_status_code(message):
     return STATUS_IDLE
 
 
-def fod_mode_status_code(state):
+def fod_mode_status_code(state, details=None):
+    """Map recovery feedback to the existing wire status, not just parked state."""
     state = str(state or "").strip().upper()
-    if state in ("ENTERING_FOD", "FOD_ACTIVE", "FOD_VERIFY", "RETURNING_GPS"):
+    has_details = isinstance(details, dict) and details.get('state') == state
+    details = details if has_details else {}
+    if state in ("ENTERING_FOD", "FOD_ACTIVE", "FOD_VERIFY", "RETURNING_GPS",
+                 "ENTERING_GPS_RECOVERY", "GPS_FOD_RECOVERY"):
+        return STATUS_RUNNING
+    if state == 'GPS_ACTIVE' and details.get('recovery_armed') is True:
         return STATUS_RUNNING
     if state == "FOD_COMPLETE_STOP":
-        return STATUS_COMPLETE
+        if not has_details:
+            return STATUS_RUNNING  # Wait for the matching result-bearing status.
+        verification = details.get('verification')
+        if (isinstance(verification, dict) and verification.get('result') == 'PASSED'
+                and details.get('sweep_cleanup_confirmed') is True
+                and details.get('sweep_cleanup_pending') is False):
+            return STATUS_COMPLETE
+        # This state also means FOD_REMAINS, INCONCLUSIVE, CANCELED or no check.
+        # The protocol has no separate unknown code; never label those success.
+        return STATUS_FAILED
     if state in ("FOD_ABORTED", "FAULT_STOP"):
         return STATUS_FAILED
     return None
@@ -122,7 +137,7 @@ def fod_mode_status_code(state):
 
 def make_heartbeat(data, command="1008"):
     """Build the compact JSON-compatible document shown in the field spec."""
-    return {
+    document = {
         "CMD": str(command),
         "DATA": [
             {
@@ -144,6 +159,14 @@ def make_heartbeat(data, command="1008"):
         "CHECK": "0",
         "RESERVED": "0",
     }
+    if 'brake' in data:
+        document['DATA'][0]['BRAKE'] = bool(data['brake'])
+    if data.get('simulated') and data.get('simulation_wire_profile') != 'legacy_20261103':
+        tags = dict(NAME=data['vehicle_name'], SIMULATED=True, TEST_ONLY=True,
+                    POSITION_SOURCE='SIMULATED', TEST_ID=data['test_id'])
+        document.update(tags)
+        document['DATA'][0].update(tags)
+    return document
 
 
 class VehicleState:
@@ -167,6 +190,7 @@ class VehicleState:
         self.route_status = None
         self.action_status = None
         self.fod_mode_state = None
+        self.fod_mode_details = None
 
     def fix_callback(self, message):
         with self.lock:
@@ -203,7 +227,17 @@ class VehicleState:
 
     def fod_mode_state_callback(self, message):
         with self.lock:
-            self.fod_mode_state = message.data
+            # The JSON topic contains state and result atomically. Once seen,
+            # a racing state-only message must not report premature completion.
+            if self.fod_mode_details is None:
+                self.fod_mode_state = message.data
+
+    def update_fod_mode_status(self, payload):
+        if not isinstance(payload, dict) or not isinstance(payload.get('state'), str):
+            return
+        with self.lock:
+            self.fod_mode_state = payload['state']
+            self.fod_mode_details = dict(payload)
 
     @staticmethod
     def _fresh(received, now, timeout):
@@ -257,7 +291,7 @@ class VehicleState:
 
             action_code = action_status_code(self.action_status)
             route_code = route_status_code(self.route_status)
-            fod_mode_code = fod_mode_status_code(self.fod_mode_state)
+            fod_mode_code = fod_mode_status_code(self.fod_mode_state, self.fod_mode_details)
             if fod_mode_code == STATUS_FAILED:
                 status = STATUS_FAILED
             elif fod_mode_code == STATUS_RUNNING:
@@ -285,6 +319,8 @@ class VehicleState:
                 "roll": roll,
                 "pitch": pitch,
                 "status": status,
+                "brake": (self.fod_mode_details or {}).get('remote_paused') is True,
+                "recovery_status": fod_mode_code,
                 "error_code": error_code,
                 "speed": speed,
                 "mode": self.mode,
@@ -330,6 +366,19 @@ class CloudPoseReporter:
         self.received_count, self.valid_count, self.rejected_count = 0, 0, 0
         self.last_received = None
         self.remote_execution = bool(rospy.get_param('~remote_execution', config.get('remote_execution', False)))
+        self.message_mode = config.get('message_mode', 'legacy_auto')
+        self.remote_control = bool(rospy.get_param('~remote_control', config.get('remote_control', False)))
+        self.remote_inbox = None
+        self.group_runner = None
+        self.detector_queue = None
+        self.group_sync_waypoint = config.get('group_sync_waypoint')
+        self.route_runner = None
+        self.task_start_lock = threading.RLock()
+        self.heartbeat_event = threading.Event()
+        self.link_status = {}
+        self.remote_navigation = {}
+        if self.message_mode == 'targets_and_control':
+            self.remote_execution = False
         self.task_status = {}
         self.task_pub = rospy.Publisher('/fod_platform/task_status', String, queue_size=10, latch=True)
         self.task_runner = None
@@ -353,6 +402,168 @@ class CloudPoseReporter:
         self.connection = None
         self.channel = None
 
+        if self.message_mode == 'targets_and_control':
+            from fod_platform_inbox import RemoteInbox, RosInboxBackend
+            def inbox_update(value):
+                self.link_status = value
+                self.task_pub.publish(String(data=json.dumps(value, ensure_ascii=False)))
+                with (self.log_directory/'inbox_actions.jsonl').open('a') as stream:
+                    stream.write(json.dumps(value, ensure_ascii=False)+'\n')
+            self.remote_inbox = RemoteInbox(RosInboxBackend(),
+                rospy.get_param('~inbox_state_file', config['inbox_state_file']),
+                inbox_update, self.remote_control, self.vehicle_id, self.inbox_queue)
+            self.remote_inbox.start()
+            self.link_status = self.remote_inbox.latest
+            rospy.on_shutdown(self.remote_inbox.close)
+            from autolabor_gps_keepout.srv import KeepoutCommand, KeepoutCommandResponse
+            if self.remote_control:
+                from fod_platform_groups import GroupRunner, RosGroupBackend
+                from fod_detector_queue import DetectorRecoveryQueue
+                self.detector_queue = DetectorRecoveryQueue(
+                    self.remote_inbox.path.with_suffix('.detector100.sqlite'), self.task_start_lock)
+                if rospy.get_param('~listen_for_assignments', rospy.get_param('~detector_auto_start', False)):
+                    self.detector_queue.set_enabled(True)
+                self.remote_inbox.detector_reports = self.detector_queue.receive
+                group_backend = RosGroupBackend()
+                def group_update(value):
+                    self.detector_queue.finished(value)
+                    marker = (value.get('status'), value.get('owns_status'), value.get('point_report'))
+                    if marker != getattr(self, '_last_group_report', None):
+                        self._last_group_report = marker
+                        self.heartbeat_event.set()
+                    self.task_pub.publish(String(data=json.dumps(value, ensure_ascii=False)))
+                self.group_runner = GroupRunner(group_backend,
+                    rospy.get_param('~group_state_file', str(Path.home()/'.config/autolabor/platform_group.json')),
+                    group_update, restore_result=self.detector_queue.remember_result)
+                group_backend.foreign_callback = lambda:self.group_runner.cancel('手动目标已接管', takeover=True)
+                group_backend.cancel_callback = lambda:self.group_runner.cancel('操作员取消导航')
+                rospy.on_shutdown(self.group_runner.close)
+                from fod_platform_routes import RouteRunner, RosRouteBackend
+                route_backend = RosRouteBackend()
+                def route_update(value):
+                    marker = (value.get('status'), value.get('owns_status'))
+                    if marker != getattr(self, '_last_route_report', None):
+                        self._last_route_report = marker
+                        self.heartbeat_event.set()
+                    self.task_pub.publish(String(data=json.dumps(value, ensure_ascii=False)))
+                self.route_runner = RouteRunner(route_backend,
+                    rospy.get_param('~route_state_file', str(Path.home()/'.config/autolabor/platform_route.json')),
+                    route_update)
+                route_backend.foreign_callback = lambda:self.route_runner.cancel('手动目标已接管', takeover=True)
+                route_backend.cancel_callback = lambda:self.route_runner.cancel('操作员取消导航')
+                rospy.on_shutdown(self.route_runner.close)
+                def guidance_takeover():
+                    runners = (self.group_runner, self.route_runner)
+                    for runner in runners:
+                        runner.cancel('新引导路线接管，保留旧任务记录', takeover=True)
+                    for runner in runners:
+                        worker = runner.thread
+                        if worker and worker.is_alive():
+                            worker.join(timeout=2.)
+                            if worker.is_alive():
+                                raise RuntimeError('旧任务尚未结束，未发送引导点')
+                self.remote_inbox.backend.guidance_backend = route_backend
+                self.remote_inbox.backend.guidance_runner = self.route_runner
+                self.remote_inbox.backend.guidance_route_start = (
+                    lambda route: self.route_runner.start(route, prepared=True))
+                self.remote_inbox.backend.guidance_takeover = guidance_takeover
+                self.remote_inbox.backend.guidance_lock = self.task_start_lock
+            def busy(runner):
+                return runner is not None and (runner.snapshot().get('active') or
+                    (runner.thread is not None and runner.thread.is_alive()))
+            if self.detector_queue is not None:
+                def detector_ready():
+                    return (not rospy.is_shutdown() and not self.remote_inbox.backend.remote_paused
+                            and not self.remote_inbox.brake_pending() and not group_backend.mode.get('remote_paused')
+                            and self.state.action_status is not None and bool(group_backend.route)
+                            and not busy(self.group_runner) and not busy(self.route_runner)
+                            and group_backend.idle())
+                def start_detector_point(group):
+                    self.route_runner.cancel('已开始平台派单回收', takeover=True)
+                    self.group_runner.start(group, return_to_origin=False)
+                self.detector_timer = rospy.Timer(rospy.Duration(.25), lambda _:
+                    self.detector_queue.dispatch(detector_ready, start_detector_point))
+                rospy.on_shutdown(self.detector_timer.shutdown)
+            def group_command(request):
+                try:
+                    if request.command == 'list':
+                        return KeepoutCommandResponse(True, '已解析的 FOD 组', json.dumps(self.remote_inbox.groups(), ensure_ascii=False))
+                    if self.group_runner is None:
+                        raise ValueError('当前为离车通信演示，分组回收按钮不执行车辆动作')
+                    if request.command in ('detector_on', 'detector_off'):
+                        message = self.detector_queue.set_enabled(request.command == 'detector_on')
+                    elif request.command == 'start_first':
+                        message = self.detector_queue.start_first(json.loads(request.payload)['report_id'])
+                    elif request.command == 'edit_pending':
+                        selection = json.loads(request.payload)
+                        message = self.detector_queue.edit_pending(selection['original_ids'], selection['ordered_ids'])
+                    elif request.command in ('start', 'start_sync', 'start_target'):
+                        selection = json.loads(request.payload)
+                        local_target = request.command == 'start_target'
+                        if local_target:
+                            point = self.group_runner.backend.saved_target(selection)
+                            selected = dict(key='qt:'+point['name'], identifier=point['name'],
+                                            source='qt_fod_target', points=[point])
+                        else:
+                            key = selection['key']
+                            selected = next((g for g in self.remote_inbox.groups() if g['key'] == key), None)
+                            if selected is None:
+                                raise ValueError('所选组不存在，请刷新已接收消息')
+                        sync_waypoint = self.group_sync_waypoint if request.command == 'start_sync' else None
+                        if request.command == 'start_sync' and not sync_waypoint:
+                            raise ValueError('尚未记录同步导航点')
+                        with self.task_start_lock:
+                            if not local_target and self.detector_queue.snapshot()['pending']:
+                                raise ValueError('已有待收的平台派单，请从联调队首启动。手动选组可先关闭联调。')
+                            if busy(self.route_runner):
+                                raise ValueError('路由测试正在执行，请先停止路由测试')
+                            self.group_runner.start(selected, sync_waypoint=sync_waypoint, return_to_origin=not local_target)
+                            if self.route_runner:
+                                self.route_runner.cancel('已开始分组回收', takeover=True)
+                        if local_target:
+                            message = '已启动 '+point['name']+' 的导航与相机回收'
+                        else:
+                            message = ('已启动同步回收，先前往记录的导航点' if sync_waypoint else
+                                       '已启动所选组；最多尝试两次，两次失败后继续下一点')
+                    elif request.command == 'cancel':
+                        with self.task_start_lock:
+                            self.group_runner.cancel()
+                        message = '已请求停止本组，保留执行记录'
+                    else:
+                        raise ValueError('未知分组操作')
+                    return KeepoutCommandResponse(True, message, json.dumps(self.group_runner.snapshot(), ensure_ascii=False))
+                except (ValueError, KeyError, TypeError, rospy.ROSException, rospy.ServiceException) as exc:
+                    return KeepoutCommandResponse(False, str(exc), '{}')
+            self.group_service = rospy.Service('/fod_platform/group_command', KeepoutCommand, group_command)
+            def route_command(request):
+                try:
+                    routes = self.remote_inbox.routes()
+                    if request.command == 'list':
+                        return KeepoutCommandResponse(True, '已接收路由；点击启动后只导航', json.dumps(routes, ensure_ascii=False))
+                    if self.route_runner is None:
+                        raise ValueError('当前为离车通信演示，不执行车辆路由')
+                    if request.command == 'start':
+                        key = json.loads(request.payload)['key']
+                        selected = next((r for r in routes if r['key'] == key), None)
+                        if selected is None:
+                            raise ValueError('所选路由不存在，请先接收有效路由消息')
+                        with self.task_start_lock:
+                            if busy(self.group_runner):
+                                raise ValueError('分组回收正在执行，请先停止本组')
+                            self.route_runner.start(selected)
+                            if self.group_runner:
+                                self.group_runner.cancel('已开始路由测试', takeover=True)
+                        message = '已启动路由测试；按接收顺序逐点行驶，不执行清扫回收'
+                    elif request.command == 'cancel':
+                        self.route_runner.cancel()
+                        message = '已请求停止路由测试'
+                    else:
+                        raise ValueError('未知路由操作')
+                    return KeepoutCommandResponse(True, message, json.dumps(self.route_runner.snapshot(), ensure_ascii=False))
+                except (ValueError, KeyError, TypeError) as exc:
+                    return KeepoutCommandResponse(False, str(exc), '{}')
+            self.route_service = rospy.Service('/fod_platform/route_command', KeepoutCommand, route_command)
+
         if self.remote_execution:
             from std_srvs.srv import Trigger, TriggerResponse
             backend = RosNavigationBackend()
@@ -363,7 +574,7 @@ class CloudPoseReporter:
                     stream.write(json.dumps(dict(system_ns=time.time_ns(), task=value), ensure_ascii=False)+'\n')
             self.task_runner = MissionRunner(backend, self.vehicle_id,
                 config.get('mission_state_file', str(Path.home()/'.config/autolabor/platform_tasks.json')),
-                task_update)
+                task_update, inbox_queue=self.inbox_queue)
             backend.foreign_callback = lambda:self.task_runner.cancel('本地发送了新的 GPS 目标', takeover=True)
             backend.cancel_callback = lambda:self.task_runner.cancel('操作员取消导航')
             def cancel_task(_request):
@@ -390,10 +601,43 @@ class CloudPoseReporter:
         rospy.Subscriber(rospy.get_param(
             "~fod_mode_state_topic", "/fod_navigation_mode/state"),
             String, self.state.fod_mode_state_callback, queue_size=10)
+        rospy.Subscriber('/fod_navigation_mode/status', String,
+                         self.remote_navigation_callback, queue_size=1)
         self.publish_status(False, "waiting for RabbitMQ connection")
 
+    def remote_navigation_callback(self, message):
+        try:
+            value = json.loads(message.data)
+            previous_pause = getattr(self, 'remote_navigation', {}).get('remote_paused')
+            self.remote_navigation = {k:value.get(k) for k in ('state','remote_paused','reason')}
+            update_recovery = getattr(self.state, 'update_fod_mode_status', None)
+            if update_recovery is not None:
+                update_recovery(value)
+            paused = value.get('remote_paused')
+            if isinstance(paused, bool):
+                inbox = getattr(self, 'remote_inbox', None)
+                if inbox is not None:
+                    inbox.backend.remote_paused = paused
+                if previous_pause != paused:
+                    self.heartbeat_event.set()
+            route_runner = getattr(self, 'route_runner', None)
+            if route_runner and (value.get('recovery_armed') or value.get('state') in
+                    ('ENTERING_FOD', 'FOD_ACTIVE', 'FOD_VERIFY', 'ENTERING_GPS_RECOVERY', 'GPS_FOD_RECOVERY')):
+                route_runner.cancel('已切入相机回收，退出路由测试', takeover=True)
+            runner = getattr(self, 'group_runner', None)
+            if runner:
+                group = runner.snapshot()
+                if (group.get('owns_status') and not group.get('active') and
+                        (value.get('recovery_armed') or value.get('state') in
+                         ('ENTERING_FOD', 'FOD_ACTIVE', 'FOD_VERIFY', 'ENTERING_GPS_RECOVERY', 'GPS_FOD_RECOVERY'))):
+                    runner.cancel('已开始新的单点回收，释放上一组上报状态', takeover=True)
+        except (ValueError, TypeError, AttributeError):
+            pass
+
     def publish_status(self, connected, message, last_payload=None):
-        gps_available = self.state.snapshot() is not None
+        position_available = self.state.snapshot() is not None
+        simulated = bool(getattr(self.state, 'simulated', False))
+        gps_available = position_available and not simulated
         last_confirmed_ms = getattr(self, 'last_confirmed_ms', 0)
         status = {
             "connected": bool(connected),
@@ -411,10 +655,28 @@ class CloudPoseReporter:
             "rejected_count": self.rejected_count,
             "last_received": self.last_received,
             "remote_execution": getattr(self, 'remote_execution', False),
+            "message_mode": getattr(self, 'message_mode', 'legacy_auto'),
+            "remote_control": getattr(self, 'remote_control', False),
+            "link": getattr(self, 'link_status', {}),
+            "navigation": getattr(self, 'remote_navigation', {}),
             "task": getattr(self, 'task_status', {}),
+            "groups": self.remote_inbox.groups() if getattr(self, 'remote_inbox', None) else [],
+            "latest_fod": self.remote_inbox.target_status() if getattr(self, 'remote_inbox', None) else {},
+            "group_task": self.group_runner.snapshot() if getattr(self, 'group_runner', None) else {},
+            "group_execution_available": getattr(self, 'group_runner', None) is not None,
+            "detector_queue": self.detector_queue.snapshot() if getattr(self, 'detector_queue', None) else {},
+            "group_sync_waypoint": getattr(self, 'group_sync_waypoint', None),
+            "routes": self.remote_inbox.routes() if getattr(self, 'remote_inbox', None) else [],
+            "route_task": self.route_runner.snapshot() if getattr(self, 'route_runner', None) else {},
+            "route_execution_available": getattr(self, 'route_runner', None) is not None,
             "gps_available": gps_available,
+            "simulation": simulated,
+            "vehicle_name": getattr(self.state, 'display_name', ''),
+            "simulation_test_id": getattr(self.state, 'test_id', ''),
             "last_confirmed_ms": last_confirmed_ms,
-            "position_publishing": bool(connected and gps_available and last_confirmed_ms
+            "confirmed_heartbeat": getattr(self, 'confirmed_heartbeat', {}),
+            "last_fod_result": getattr(self, 'last_fod_result', {}),
+            "position_publishing": bool(connected and position_available and last_confirmed_ms
                                          and 0 <= time.time()*1000-last_confirmed_ms < 3000),
             "delivery_meaning": "broker confirmation; platform application receipt unconfirmed",
         }
@@ -479,6 +741,33 @@ class CloudPoseReporter:
         elif (task.get('owns_task_status') and snapshot['status'] != STATUS_RUNNING
                 and task.get('state') in ('COMPLETED', 'FAILED', 'CANCELED')):
             snapshot['status'] = STATUS_COMPLETE if task['state'] == 'COMPLETED' else STATUS_FAILED
+        if snapshot.get('recovery_status') == STATUS_FAILED:
+            snapshot['status'] = STATUS_FAILED
+        runner = getattr(self, 'group_runner', None)
+        group = runner.snapshot() if runner else {}
+        if group.get('owns_status') and not snapshot.get('simulated'):
+            # Per-target result is held for one second, then 1 for the next
+            # recovery/return. A partial group can never be overwritten by
+            # the ordinary GPS return-arrival STATUS=6.
+            snapshot['status'] = group['status']
+        route_runner = getattr(self, 'route_runner', None)
+        route = route_runner.snapshot() if route_runner else {}
+        if route.get('owns_status') and not snapshot.get('simulated'):
+            # Same CMD1008 contract: 6 means ROUTE completion here, not pickup.
+            snapshot['status'] = route['status']
+        # A pending terminal result owns both wire fields for this heartbeat,
+        # even if the vehicle has already started another point during a link outage.
+        queue = getattr(self, 'detector_queue', None) if not snapshot.get('simulated') else None
+        pending = queue.pending_result() if queue is not None else None
+        device_error = snapshot['error_code']
+        if device_error and getattr(self, '_report_device_error_next', False):
+            pending = None
+        report = pending
+        if not report and not device_error and group.get('owns_status') and not route.get('owns_status') and not snapshot.get('simulated'):
+            report = group.get('point_report')
+        if report:
+            snapshot['status'] = report['status']
+            snapshot['error_code'] = report['fod_id'] * 100 + report['reason_code']
         document = make_heartbeat(snapshot, self.command)
         body = json.dumps(document, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
         message_id = str(uuid.uuid4())
@@ -489,43 +778,79 @@ class CloudPoseReporter:
             timestamp=int(time.time()),
             message_id=message_id,
             app_id='autolabor-'+self.device,
+            headers={'simulation': True, 'test_only': True,
+                     'SIMULATED': True, 'TEST_ONLY': True,
+                     'NAME': snapshot.get('vehicle_name', '回收车'),
+                     'TEST_ID': snapshot.get('test_id', ''),
+                     'POSITION_SOURCE': 'SIMULATED'} if snapshot.get('simulated') else None,
         )
-        self.channel.basic_publish(
+        accepted = self.channel.basic_publish(
             exchange=self.exchange,
             routing_key=self.routing_key,
             body=body,
             properties=properties,
             mandatory=True,
         )
-        self.outbox_log.write(json.dumps(dict(system_ns=time.time_ns(), message_id=message_id,
-            broker_confirmed=True, payload=document), ensure_ascii=False)+'\n')
+        if accepted is False:
+            raise RuntimeError('RabbitMQ 未确认本次心跳')
+        record = dict(system_ns=time.time_ns(), exchange=self.exchange, routing_key=self.routing_key,
+                      message_id=message_id, broker_confirmed=True, payload=document)
+        if snapshot.get('simulated'):
+            record.update(simulated=True, simulation_headers=properties.headers,
+                          simulation_wire_profile=snapshot.get('simulation_wire_profile', 'marked_json'))
+        self.outbox_log.write(json.dumps(record, ensure_ascii=False)+'\n')
         self.last_confirmed_ms = int(time.time()*1000)
+        self._report_device_error_next = bool(pending and device_error)
+        self.confirmed_heartbeat = dict(status=snapshot['status'], error_code=snapshot['error_code'],
+                                        confirmed_ms=self.last_confirmed_ms)
+        if report:
+            self.confirmed_heartbeat.update(fod_id=report['fod_id'], reason_code=report['reason_code'])
+        if pending:
+            queue.confirm_result(pending['seq'])
+            self.last_fod_result = dict(self.confirmed_heartbeat)
         self.connection.process_data_events()
         self.published_count += 1
         self.publish_status(True, "publishing", snapshot)
 
     def receive(self, channel, method, properties, body):
+        ignore_detector_100 = self.vehicle_id == 'FOD-102'
+        try:
+            # Fanout sends a private copy to our queue. Acknowledging it has no
+            # effect on delivery to the detector car's own queue.
+            if ignore_detector_100 and method.exchange == 'FOD_CAR_TARGET_CLIENT':
+                decoded = None
+            else:
+                decoded = decode_incoming(body, self.vehicle_id, ignore_detector_100=ignore_detector_100)
+            if decoded is None:
+                channel.basic_ack(delivery_tag=method.delivery_tag)
+                return
+            payload = dict(decoded, valid=True)
+            self.valid_count += 1
+        except (ValueError, TypeError, KeyError, UnicodeError) as exc:
+            payload = dict(valid=False, error=str(exc), executed=False,
+                           task_handling='消息不符合 FOD / 启停格式，已保存原文，未执行')
+            self.rejected_count += 1
         record = dict(system_ns=time.time_ns(), ros_ns=rospy.Time.now().to_nsec(),
                       exchange=method.exchange, routing_key=method.routing_key,
                       message_id=properties.message_id, redelivered=method.redelivered,
-                      raw_base64=base64.b64encode(body).decode('ascii'))
+                      published_at=getattr(properties, 'timestamp', None),
+                      amqp_headers=json.loads(json.dumps(getattr(properties, 'headers', None) or {}, default=str)),
+                      raw_base64=base64.b64encode(body).decode('ascii'), **payload)
         self.received_count += 1
-        try:
-            record.update(decode_incoming(body, self.vehicle_id), valid=True)
-            self.valid_count += 1
-        except (ValueError, TypeError, KeyError, UnicodeError) as exc:
-            record.update(valid=False, error=str(exc), executed=False)
-            self.rejected_count += 1
-        if record.get('valid') and getattr(self, 'task_runner', None) is not None:
+        if record.get('valid') and (getattr(self, 'task_runner', None) is not None
+                                   or getattr(self, 'remote_inbox', None) is not None):
             # Preserve the full request before the worker can issue a goal.
             with (self.log_directory/'received_raw.jsonl').open('a') as raw_stream:
                 raw_stream.write(json.dumps(record, ensure_ascii=False, allow_nan=False)+'\n')
                 raw_stream.flush()
                 os.fsync(raw_stream.fileno())
             try:
-                record['task_handling'] = self.task_runner.submit(record)
+                handler = getattr(self, 'remote_inbox', None) or self.task_runner
+                record['task_handling'] = handler.submit(record)
             except ValueError as error:
                 record['task_handling'] = str(error)
+        elif record.get('valid'):
+            record['task_handling'] = '通信模拟：已接收，不执行车辆动作' if getattr(self.state, 'simulated', False) else '只接收模式：已保存消息'
         # Acknowledge only this private copy after preserving the original body.
         text = json.dumps(record, ensure_ascii=False, allow_nan=False)
         self.inbox_log.write(text+'\n')
@@ -556,6 +881,9 @@ class CloudPoseReporter:
                     rospy.sleep(max(0.1, self.retry_delay))
                     continue
 
+            if self.heartbeat_event.is_set():
+                self.heartbeat_event.clear()
+                next_publish = 0.
             remaining = next_publish-time.monotonic()
             if remaining > 0:
                 try:

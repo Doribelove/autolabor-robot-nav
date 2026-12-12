@@ -7,8 +7,11 @@ from types import SimpleNamespace
 import unittest
 import io
 import time
+import tempfile
+import threading
 from unittest import mock
 from fod_platform_protocol import decode_incoming
+from fod_detector_queue import DetectorRecoveryQueue
 
 from actionlib_msgs.msg import GoalStatus, GoalStatusArray
 from autolabor_canbus_driver.msg import ChassisStatusInfo
@@ -24,6 +27,57 @@ SPEC.loader.exec_module(REPORTER)
 
 
 class FodCloudPoseReporterTest(unittest.TestCase):
+    def test_numbered_results_retry_in_order_and_preserve_raw_faults_and_schema(self):
+        reporter = REPORTER.CloudPoseReporter.__new__(REPORTER.CloudPoseReporter)
+        reporter.command, reporter.device = '1008', 'FOD-102'
+        reporter.exchange, reporter.routing_key = 'FOD_CAR_HEARTBEAT', ''
+        reporter.connection, reporter.channel = mock.Mock(), mock.Mock()
+        reporter.published_count, reporter.outbox_log = 0, io.StringIO()
+        reporter.publish_status = mock.Mock()
+        reporter.group_runner = mock.Mock()
+        reporter.group_runner.snapshot.return_value = dict(owns_status=True, status=1,
+                point_report=dict(fod_id=299900, status=1, reason_code=0))
+        snapshot = dict(timestamp_ms=1000, local_timestamp_ms=1010, device='FOD-102',
+                        longitude=104., latitude=30., course_angle=6., roll=0., pitch=0.,
+                        status=9, error_code=1003, speed=0., mode=1, soc=98., brake=True)
+        regular_keys = set(REPORTER.make_heartbeat(snapshot)['DATA'][0])
+        def send(error):
+            reporter.publish_once(dict(snapshot, error_code=error))
+            data = json.loads(reporter.channel.basic_publish.call_args[1]['body'])['DATA'][0]
+            self.assertEqual(set(data), regular_keys)
+            self.assertIs(data['BRAKE'], True)
+            return data['STATUS'], data['ERRORCODE']
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'assignments.sqlite'
+            queue = DetectorRecoveryQueue(path, threading.RLock())
+            for index, (fod_id, status, reason) in enumerate([(1,6,0),(299900,7,1),(5,7,0)]):
+                task = dict(run_id='R', original_index=index, owns_status=True,
+                            point_report=dict(fod_id=fod_id,status=status,reason_code=reason))
+                queue.remember_result(task)
+                queue.remember_result(task)
+            queue.db.close()
+            reporter.detector_queue = DetectorRecoveryQueue(path, threading.RLock())
+            self.addCleanup(reporter.detector_queue.db.close)
+            reporter.channel.basic_publish.return_value = False
+            with self.assertRaises(RuntimeError):
+                send(1003)
+            self.assertEqual(reporter.detector_queue.pending_result()['fod_id'], 1)
+            reporter.channel.basic_publish.return_value = None
+            self.assertEqual(send(1003), (6,100))
+            self.assertEqual(send(1003), (1,1003))
+            self.assertEqual(send(1003), (7,29990001))
+            self.assertEqual(send(1003), (1,1003))
+            self.assertEqual(send(0), (7,500))
+            self.assertIsNone(reporter.detector_queue.pending_result())
+            self.assertEqual(send(0), (1,29990000))
+            self.assertEqual(reporter.confirmed_heartbeat['fod_id'], 299900)
+            self.assertEqual(send(1003), (1,1003))
+            self.assertNotIn('fod_id', reporter.confirmed_heartbeat)
+            self.assertEqual(reporter.last_fod_result['fod_id'], 5)
+            reporter.route_runner = mock.Mock()
+            reporter.route_runner.snapshot.return_value = dict(owns_status=True, status=6)
+            self.assertEqual(send(0), (6,0))
+
     def test_heartbeat_matches_cmd_1008_field_contract(self):
         heartbeat = REPORTER.make_heartbeat(
             {
@@ -68,12 +122,99 @@ class FodCloudPoseReporterTest(unittest.TestCase):
         self.assertEqual(REPORTER.action_status_code(message), 1)
 
     def test_fod_mode_keeps_whole_recovery_running_and_reports_fault(self):
-        for state in ("ENTERING_FOD", "FOD_ACTIVE", "FOD_VERIFY", "RETURNING_GPS"):
+        for state in ("ENTERING_FOD", "FOD_ACTIVE", "FOD_VERIFY", "RETURNING_GPS",
+                      "ENTERING_GPS_RECOVERY", "GPS_FOD_RECOVERY"):
             self.assertEqual(REPORTER.fod_mode_status_code(state), 1)
         self.assertEqual(REPORTER.fod_mode_status_code("FOD_ABORTED"), 7)
         self.assertEqual(REPORTER.fod_mode_status_code("FAULT_STOP"), 7)
-        self.assertEqual(REPORTER.fod_mode_status_code("FOD_COMPLETE_STOP"), 6)
+        self.assertEqual(REPORTER.fod_mode_status_code("FOD_COMPLETE_STOP"), 1)
         self.assertIsNone(REPORTER.fod_mode_status_code("GPS_ACTIVE"))
+
+    def test_parked_recovery_only_reports_success_after_passed_verification(self):
+        details = dict(state='FOD_COMPLETE_STOP', verification={'result': 'PASSED'},
+                       sweep_cleanup_pending=False, sweep_cleanup_confirmed=True)
+        self.assertEqual(REPORTER.fod_mode_status_code(details['state'], details), 6)
+        for result in ('FOD_REMAINS', 'INCONCLUSIVE', 'CANCELED', None):
+            with self.subTest(result=result):
+                value = dict(details, verification={'result': result})
+                self.assertEqual(REPORTER.fod_mode_status_code(value['state'], value), 7)
+        for updates in ({'sweep_cleanup_pending': True}, {'sweep_cleanup_confirmed': False},
+                        {'verification': None}, {'verification': {}}):
+            value = dict(details, **updates)
+            self.assertEqual(REPORTER.fod_mode_status_code(value['state'], value), 7)
+
+    def test_short_false_detections_report_status_six_after_one_second(self):
+        from autolabor_fod_control.recovery_verification import RecoveryVerification
+        from autolabor_fod_control.visual_servo import PixelDetection
+        detection=PixelDetection(0,'Metal',.8,500,300,30,30,515,330,track_id=1)
+        for count,expected in ((3,6),(4,6),(8,7)):
+            with self.subTest(count=count):
+                c=RecoveryVerification()
+                c.begin_reverse((0.,0.,0.,'odom',100.),100.)
+                c.phase='OBSERVING';c.observe_started=c.observe_ros_started=100.
+                for i in range(1,9):
+                    t=100.+i/8
+                    c.image(t,t);c.detections(t,t,[detection] if i<=count else [])
+                    c.motion((0.,0.,0.,'odom',t),0.,t,t)
+                state=REPORTER.VehicleState('FOD-102',1,2.,2.,2.,5.)
+                fix=NavSatFix(latitude=30.3,longitude=104.4)
+                fix.header.stamp=REPORTER.rospy.Time.from_sec(time.time())
+                fix.status.status=NavSatStatus.STATUS_FIX
+                state.fix_callback(fix)
+                details=dict(state='FOD_COMPLETE_STOP',verification=c.status(),
+                             sweep_cleanup_pending=False,sweep_cleanup_confirmed=True)
+                state.update_fod_mode_status(details)
+                body=REPORTER.make_heartbeat(state.snapshot())
+                self.assertEqual(body['DATA'][0]['STATUS'],expected)
+                if expected==6:
+                    details['sweep_cleanup_confirmed']=False
+                    self.assertEqual(REPORTER.fod_mode_status_code(details['state'],details),7)
+
+    def test_recovery_lifecycle_overrides_gps_arrival_until_reinspection_ends(self):
+        state = REPORTER.VehicleState('FOD-102', 1, 2., 2., 2., 5.)
+        fix = NavSatFix(latitude=30.3, longitude=104.4)
+        fix.header.stamp = REPORTER.rospy.Time.from_sec(time.time())
+        fix.status.status = NavSatStatus.STATUS_FIX
+        state.fix_callback(fix)
+        state.route_status_callback(String(data='{"state":"COMPLETE","active":false}'))
+        state.update_fod_mode_status(dict(state='GPS_ACTIVE', recovery_armed=True))
+        self.assertEqual(state.snapshot()['status'], 1)
+        for phase in ('PREPARING', 'REVERSING', 'STOPPING', 'OBSERVING'):
+            state.update_fod_mode_status(dict(state='FOD_VERIFY', verification={'phase':phase,'result':None}))
+            self.assertEqual(state.snapshot()['status'], 1)
+        # /state is published just before the matching JSON. It is not a result.
+        state.fod_mode_state_callback(String(data='FOD_COMPLETE_STOP'))
+        self.assertEqual(state.snapshot()['status'], 1)
+        terminal = dict(state='FOD_COMPLETE_STOP', sweep_cleanup_pending=False,
+                        sweep_cleanup_confirmed=True)
+        for result, expected in [('PASSED', 6), ('FOD_REMAINS', 7), ('INCONCLUSIVE', 7), ('CANCELED', 7)]:
+            state.update_fod_mode_status(dict(terminal, verification={'result':result}))
+            snapshot = state.snapshot()
+            body = REPORTER.make_heartbeat(snapshot)
+            self.assertEqual(body['DATA'][0]['STATUS'], expected)
+            self.assertEqual(set(body), {'CMD','DATA','CHECK','RESERVED'})
+            self.assertEqual(set(body['DATA'][0]), {'timestamp','localtimestamp','DEVICE','LON','LAT',
+                'COURSE_ANGLE','ROLL','PITCH','STATUS','ERRORCODE','SPEED','MODE','SOC','BRAKE'})
+        # A subsequent ordinary GPS task does not inherit an old camera result.
+        state.update_fod_mode_status(dict(state='GPS_ACTIVE', recovery_armed=False,
+                                          verification={'result':'FOD_REMAINS'}))
+        state.route_status_callback(String(data='{"state":"ACTIVE_FINAL","active":true}'))
+        self.assertEqual(state.snapshot()['status'], 1)
+        state.route_status_callback(String(data='{"state":"COMPLETE","active":false}'))
+        self.assertEqual(state.snapshot()['status'], 6)
+        state.update_fod_mode_status(dict(state='GPS_ACTIVE', recovery_armed=False))
+        state.route_status_callback(String(data='{"state":"IDLE","active":false}'))
+        self.assertEqual(state.snapshot()['status'], 9)
+
+    def test_existing_full_status_callback_updates_heartbeat_without_new_topic(self):
+        reporter = REPORTER.CloudPoseReporter.__new__(REPORTER.CloudPoseReporter)
+        reporter.state = REPORTER.VehicleState('FOD-102', 1, 2., 2., 2., 5.)
+        payload = dict(state='FOD_COMPLETE_STOP', verification={'result':'PASSED'},
+                       sweep_cleanup_confirmed=True, sweep_cleanup_pending=False)
+        reporter.remote_navigation_callback(String(data=json.dumps(payload)))
+        self.assertEqual(reporter.state.fod_mode_details, payload)
+        self.assertEqual(REPORTER.fod_mode_status_code(reporter.state.fod_mode_state,
+                                                      reporter.state.fod_mode_details), 6)
 
     def test_heading_and_level_orientation_are_normalized(self):
         self.assertAlmostEqual(REPORTER.normalize_heading_degrees(-10.0), 350.0)
@@ -155,6 +296,33 @@ class FodCloudPoseReporterTest(unittest.TestCase):
         self.assertEqual(reporter.published_count, 1)
         self.assertTrue(reporter.channel.call['mandatory'])
         self.assertTrue(json.loads(reporter.outbox_log.getvalue())['broker_confirmed'])
+
+        # Legacy mission completion cannot overwrite a failed/unknown reinspection.
+        reporter.task_status = dict(owns_task_status=True, state='COMPLETED', active=False)
+        reporter.publish_once(dict(snapshot, status=7, recovery_status=7))
+        body = json.loads(reporter.channel.call['body'].decode('utf-8'))
+        self.assertEqual(body['DATA'][0]['STATUS'], 7)
+        self.assertNotIn('recovery_status', body['DATA'][0])
+        # Group outcome owns the one-second result window and a partial group's
+        # summary; the GPS return-arrival cannot turn failed FODs into success.
+        reporter.group_runner = mock.Mock()
+        for group_status in (1, 6, 7):
+            reporter.group_runner.snapshot.return_value = dict(owns_status=True, status=group_status)
+            reporter.publish_once(dict(snapshot, status=6, recovery_status=7))
+            payload = json.loads(reporter.channel.call['body'].decode('utf-8'))
+            self.assertEqual(payload['DATA'][0]['STATUS'], group_status)
+            self.assertEqual(set(payload['DATA'][0]), set(body['DATA'][0]))
+        reporter.group_runner.snapshot.return_value = dict(owns_status=False, status=7)
+        reporter.task_status = {}
+        reporter.publish_once(dict(snapshot, status=9))
+        self.assertEqual(json.loads(reporter.channel.call['body'])['DATA'][0]['STATUS'], 9)
+
+        for brake in (True, True, False):
+            reporter.publish_once(dict(snapshot, status=1, brake=brake))
+            packet = json.loads(reporter.channel.call['body'])
+            self.assertEqual(packet['CMD'], '1008')
+            self.assertEqual(packet['DATA'][0]['STATUS'], 1)
+            self.assertIs(packet['DATA'][0]['BRAKE'], brake)
 
     def test_invalid_or_stale_fix_is_not_reported_as_live_position(self):
         state = REPORTER.VehicleState('FOD-102', 1, 2., 2., 2., 5.)

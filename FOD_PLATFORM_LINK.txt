@@ -1,3 +1,317 @@
+2026-12-09　FOD-102 编号派单和逐点结果
+
+平台将 UTF-8 JSON 发至 autopilot.mission.direct，接收车为 FOD-102。每个坐标的 id 是
+平台的 FOD 编号。missionId 标识任务批次。经纬度使用 WGS84 十进制度。
+单点报文示例
+{"datatype":"FOD_TARGETS","vehicleId":"FOD-102","missionId":"FOD-102-001","data":[{"id":1,"lat":30.332382188796693,"lon":104.43571952459453}]}
+多点报文示例
+{"datatype":"FOD_TARGETS","vehicleId":"FOD-102","missionId":"FOD-102-001","data":[{"id":299900,"lat":30.33241,"lon":104.43572},{"id":3,"lat":30.33245,"lon":104.43575}]}
+平台可以每发现一件发一条，也可以一次发送多个点或多组点。102 按消息先后、组序和点序排队。
+完整导航重启后，首点由操作员在 Qt「远程」点击「启动首个回收任务」。后续点在前一点复查收尾后接续。
+同车同 missionId 内重复的 FOD id 保留首次排队的坐标和位置。不同编号即使同坐标也分别执行。
+未提供 missionId 的编号派单使用同一个去重范围。无 id 的旧点继续沿用原流程及设备错误码。
+id 为正整数，车端也接受十进制数字字符串。编号和拼接后的码需能用 JSON 整数精确传递。
+
+102 在原 FOD_CAR_HEARTBEAT 的 CMD="1008"、DATA[0] 中复用 STATUS 和 ERRORCODE。
+平台按已派发的 FOD 编号 N 核对。车端统一发送长写法 ERRORCODE = N × 100 + 两位原因码。
+同一已知 N 的短写 N 与 N × 100 均表示原因 00。平台读取本版车端时优先用长写法匹配。
+心跳只带数字，不带 missionId。跨批次尚有待确认结果时，为不同物体分配不同 id 才能唯一对应。
+原因 00 表示无详细原因。原因 01 表示相机最终复查仍发现 FOD。STATUS=1 执行中、6 成功、7 失败或未确认成功。
+例如 id=299900 的成功心跳为 STATUS=6、ERRORCODE=29990000。无细分原因的失败为 7、29990000。
+最终复查仍有 FOD 时为 7、29990001。id=1 成功为 6、100。首次失败且还有一次重试时继续报执行中。
+原始设备错误码（例如 1003）在设备心跳中原样上报。若某次结果与设备错误同时待报，分别通过原有
+1008 心跳上报。编号结果按完成顺序保存在本机，收到 RabbitMQ 发布确认后才移出待上报队列。
+GPS 无效或断线时先保留结果，恢复后补报。平台应可重复接收同一终态，发布确认指消息代理接收。
+上报正文保留原字段。Qt「远程」单独显示平台 FOD ID、本地队列号、已上报 STATUS、ERRORCODE 和最近结果。
+
+2026-12-03 CMD1002 停车保留任务
+
+发给 FOD-102 的 CMD1002 立即下发零速，保留当前目标、已完成进度和所有后续引导点。
+CMD1001 继续当前任务。同一 missionId 的追加路线保留在队列中，继续后按顺序执行。
+制动期间另一个 missionId 的有效完整引导可直接接管，包括全 go，不必等 CMD1001。
+接管会把旧任务进度和未走路线保存到执行记录，从当前位置执行新路线及其后续点。
+本车通过 FOD_CAR_HEARTBEAT 的 CMD1008 持续上报 DATA[0].BRAKE。布尔值 true 表示
+远端制动有效，false 表示已释放。STATUS 保留原任务含义，制动本身不生成完成回执。
+
+2026-11-27 路线内 stop 与 next
+
+- `ROUTE_GUIDANCE` 中的 `waypoints` 是一条有序路线。含 `stop` 的有效路线明确发给
+  FOD-102 并携带 `missionId`，收到后按序导航。`go`（默认）到点自动继续，`stop`
+  可出现在中间或末尾。中间 stop 到点后停车并置为 WAITING_NEXT，末点 stop 到点后
+  此条路线完成。
+- `P1(go) → P2(stop) → P3(go) → P4(stop)`：先去 P1，再自动去 P2；收到对应的
+  `type=next` 后继续去 P3，再自动去 P4 停车。`next` 无需坐标，只放行当前已到达且
+  同编号的中间 stop。同一 missionId 的新路线只追加到队列，不能放行中间 stop。
+  提前的或错编号的 next 不放行。后续中间 stop 的 next 使用新的 commandId
+  或 AMQP message_id；没有编号时，程序按本次任务的路线和点序号处理放行。
+- 末点 stop 到达后，已排队的下一条路线直接接续。没有排队时，停车等下一条有效的
+  路线指令，收到后直接启动（包括全 go），无需 next。取消、手动接管或重启结束此次等待。
+  中间 stop WAITING_NEXT 时，CMD1008 的 STATUS 保持 1，整段路线结束时为 6。
+  无坐标 `stop` 或 `CMD1002` 立即暂停并保留任务进度。
+- 同编号更新保留整条当前路线，按接收顺序排队；不同编号更新按既有规则切换。全 `go`
+  或末点 `park` 的路线在没有活动引导、没有在末点等待新路线且没有远端制动时，由 Qt 点击启动。
+- Qt 远程页只展示本次打开后收到的最新路线、FOD 点组和消息。进行中或到点等待的任务
+  继续显示实时进度。历史记录保留在磁盘，界面启动不会重新开始旧路线。
+
+以下为历史说明，关于 stop/next、路线列表和旧点恢复的行为以上文为准。
+
+2026-11-27 远端接收与执行规则（历史）
+
+当前配置：vehicle_id=FOD-102，message_mode=targets_and_control，remote_control=true。
+1. 接收、校验并保存原始消息。missionId 和 missionid 均支持；字段冲突、坐标非法、
+   不支持的 action 不执行。发给其他车辆的任务不控制本车。
+2. 没有活动引导：普通 go/末点 park 路由只保存，点击“启动路由测试”后执行；
+   单点 stop 或 go…stop 路线先暂停并保存，等待相同 missionId 的 next，或点击多点路由。
+   next 不匹配最新 stop 时拒绝，不恢复旧目标。首次放行依次执行全部坐标，末点停车。
+3. 已有活动引导：新完整路线须明确 vehicleId=FOD-102、missionId。
+   - 相同 missionId：按接收顺序加入队列，不暂停、不清除当前路线；先完成当前路线全部
+     轨迹点，再依次执行第二条、第三条。这里末点 stop 是该路线终点，不阻断后续排队路线。
+   - 不同 missionId：终止当前路线及其所有待执行路线，清除旧保留目标，再从车辆当前
+     定位规划到新路线第一点，并按序执行剩余点；不返回旧路线起点，不等待旧路线完成。
+   - 上述运行中更新接收即处理，不另等 next；对已放行或排队的路线再收 next 只确认，
+     不重新发点。单点 stop 引导和多点路线共用本规则；普通 FOD 数据不作为引导更新。
+4. 无坐标 stop / controlPoints / CMD1002：立即暂停并保留当前进度。
+   CMD1001 / resume：继续当前任务。暂停期间同编号新增路线只排队，不擅自解除暂停；
+   新编号完整路线是新任务切换，沿用新任务自动解除远端暂停的流程。底盘急停不会被清除。
+5. 取消、手动目标接管、导航失败或进程重启：不继续旧待执行队列；历史记录保留。
+   完全重复的路线、重复 next 不重复执行。队列和当前路线只在本次进程中自动接续，
+   重启不重放旧命令，之前未成功暂停的 stop 不被 next 直接执行。
+6. 每次完整导航启动后先接收平台派单。平台在 autopilot.mission.direct 下发 FOD_TARGETS，
+   通过 vehicleId="FOD-102" 指定本车。操作员在 Qt「远程」点击一次「启动首个回收任务」，
+   102 执行队首。后续派单自动接续，当前点复查收尾后再接下一点。
+   102 不订阅检测车上报。广播中的 100 号车指令、应答在 102 专用队列入口过滤。
+   联调操作及重复派单规则见 FOD_GROUP_RECOVERY.txt。
+7. COMM-TEST-/LOCAL-LINK-CHECK- 和 testOnly 等测试标记不阻止执行；离车演示
+   remote_control=false 仍不会控制车辆。导航引导不启动清扫、液压、视觉回收或倒退复查。
+
+例：A1=[p1,p2,p3] 正在执行 p1，收到同 missionId 的 A2=[q1,q2]，顺序为
+p1→p2→p3→q1→q2；若途中收到另一 missionId 的 B=[r1,r2]，丢弃 A 剩余点和队列，
+从当前位置→r1→r2。每点仍经现有 GPS 规划和到点确认，未确认到达不跳过继续。
+状态：route_task.route 为当前完整路线，pending_routes 为待执行路线，completed_routes
+为本次已完成路线；丢弃的队列保存在 discarded_routes 及历史 jsonl。
+QUEUED 表示等待前序完整路线，GUIDANCE_SENT 表示已交给引导执行器，均不代表已到达；
+实际接受、到达、失败看 route_task 和 /gps/long_range/status。
+验证：scripts/test_fod_platform_route_queue.py，scripts/test_fod_platform_routes_ros.py。
+
+2026-11-26 多点引导更新（首次引导仍适用，运行中行为以上文为准）：
+normal 的 waypoints 支持 go → go → stop / go → stop。
+收到后在当前位置暂停并保存完整路线；同一 missionId、FOD-102 的 next
+自动结束旧任务、清除旧保留路线、解除暂停，依次前往各点，在末尾 stop 点停车。
+不启用清扫或相机回收。也可以从路由列表点击启动这条路线。
+单点 stop → next 仍只前往该单点；普通 go/park 路由仍等待点击。
+stop/park 只允许作为末点，末点 speed=0 表示停车，不把行驶段速度设置为零。
+重复消息不重复执行，完整路线更新后使用最新路线；重启不补执行旧消息。
+刚才因旧版本不支持而拒绝的消息，需要平台重新发送，不能用旧 FOD 组替代。
+
+2026-11-26 现场更新：启动新目标不再需要命令行手动解除远端暂停。
+点击启动路由/分组任务，或在 Qt 发送新 GPS 目标，会先清除旧保留路线，
+自动解除已有远端暂停，再执行本次选择的目标。执行中新的 stop 可暂停；
+CMD1001 继续暂停的任务。CMD1002 按上文制动保留任务规则执行。
+普通 go/FOD 消息仍等待点击，底盘硬件急停不在本项自动解除范围内。
+
+2026-11-26：桌面《FOD现场验证流程（1118）(2).docx》及用户现场明确的 stop/next 引导方式
+本车是 102 回收车，协议标识 FOD-102；不把 DEVICE=100 或 DEVICE=1 视为本车。
+ROUTE_GUIDANCE 的单点 waypoints action="stop"：当前位置暂停，同时保存该消息中的
+lat/lon 为待引导点（不以当前车位或旧导航目标替代）。只保存，不立即驶向该点。
+随后同一 missionId、vehicleId="FOD-102" 的 type="next" 无需 waypoints：
+选择本车最新 stop 引导点，先清除旧保留路线，再解除远端暂停并经原 /gps/goal_fix
+发送保存坐标。原导航负责规划、避障及到点停车；不启动清扫或相机回收。
+没有匹配的最新 stop、stop 执行失败或已被更新时，明确报告原因，不恢复旧目标凑数。
+旧 stop/next 不因节点重启自动执行；已收到且持久保存的新 stop 可供之后明确的 next 使用。
+无坐标的 type="controlPoints" / action="stop" 仍仅暂停；
+原 CMD1001、command/action="resume" 仍继续原任务，不解释成引导返回。
+例：{"datatype":"ROUTE_GUIDANCE","data":{"vehicleId":"FOD-102","missionId":"FIELD-001","type":"next"}}
+同一 missionId 的 stop 与 next 分别去重；同一任务更新 stop 坐标时保存最新点，
+next 按最新 stop 分别去重。相同坐标再次独立启停用新的 commandId（或 AMQP
+message_id），重投同一命令保持原编号；重投旧 stop 不覆盖后收到的新点。
+用户随后明确取消测试消息不执行规则：COMM-TEST-/LOCAL-LINK-CHECK- 前缀，以及
+正文、外层和 AMQP 头中的 testOnly/TEST_ONLY/test_only 不再影响是否执行。
+这些消息与普通消息一致：stop/next 立即处理，go 路由与 FOD 点仍保存后由用户点击启动。
+该规则替代下文历史测试编号限制，不补执行已经消费的历史消息。
+离车演示自身的 remote_control=false 保留，不因消息标记改变运行环境。
+此项仅适配已接入的路由引导和启停，不表示文档中的 autoguide、按坐标管制、紧急撤离、充电等
+全部业务已实现；普通路由仍沿用保存后由操作员点击启动的现有方式。
+离线解析与隔离 ROS 验证不向现场发送指令，也不自动解除现场已有暂停。
+GUIDANCE_SENT 仅表示已交给引导执行器，实际接受、到达或失败以原 GPS 导航状态为准。
+
+2026-11-05 新增 Qt 路由测试（最新）
+普通 waypoints / ROUTE_GUIDANCE 消息现保存为路由，等待操作员点击“启动路由测试”。
+按接收顺序导航，不执行清扫、液压、相机回收或倒退复查；最后一点完成即停车。
+本节替代下文“普通路线暂不执行”的旧说明，原 FOD 分组回收与远端启停保持。
+路由的 STATUS=6 表示路线完成；仍使用原 CMD1008 字段。使用及消息约定见 ROUTE_TEST.txt。
+
+2026-11-04 新增：Qt 远程页可选择收到的一个 FOD 组，点击“启动本组相机回收”。
+收到消息仍只保存；每点最多尝试两次，两次失败继续下一点；整组处理后返航等待。
+分组在距当前 FOD 导航点小于 4.5 米时启动清扫，GPS 以最高 0.6 m/s 接近。见到首帧合格 FOD 即停车交接，随后按视觉回收流程执行。穿越及倒退复查距离见 FOD_GROUP_RECOVERY.txt。
+完整说明见 FOD_GROUP_RECOVERY.txt，以下通信协议和原接口继续适用。
+
+2026-11-04 回收状态复用 CMD1008（最新）
+用户要求按已经成功接收的位置报文更新回收状态，并尽量少改动。
+保留 CMD/DATA/CHECK/RESERVED 及 DATA 全部原字段和类型，不增加 datatype、
+RECOVERY_FINISHED、missionId 或新的回收字段；继续通过 FOD_CAR_HEARTBEAT 上报。
+STATUS=1：回收已启用、接近、清扫、GPS 穿越接续、机构收尾或倒退观察等进行阶段。
+STATUS=6：本次相机回收的 verification.result=PASSED，且 sweep_cleanup_confirmed=true、
+sweep_cleanup_pending=false。当前停车观察 1 秒，同一 FOD 至少连续 5 个不同帧且
+持续至少 0.3 秒才计残留；偶发 1～4 帧闪检可以通过复查并上报 STATUS=6。
+相机断流、黑屏或机构收尾未确认仍不报成功；这是视觉复查结果，非入仓传感器证明。
+STATUS=7：回收中止/故障，或回收停车后结果为 FOD_REMAINS、INCONCLUSIVE、CANCELED、
+未执行复查/缺少有效结果、收尾未确认等；表示失败或尚未确认成功，不冒报 6。
+STATUS=9：无活动任务的空闲状态。普通 GPS 导航仍沿用原运行/到达/失败状态语义；
+因此平台须结合它下发的任务类型理解 6，不能把普通导航到点也当垃圾入仓。
+无平台 FOD id 的旧任务中，STATUS=7 不细分残留和无法判定，具体原因保留在原 Qt/ROS/日志；ERRORCODE 继续表示
+原设备状态，回收未成功时 ERRORCODE 仍可能为 0，不新增未经约定的错误位。
+
+只修改 scripts/fod_platform_link.py 的上报取值，复用已订阅 /fod_navigation_mode/status
+中的完整状态和复查结果；收到完整状态后它优先于单独 /state 字符串，避免跨话题错序
+把“停住”或旧结果误报成新任务结束。仅有停车字符串时等待完整结果，继续报 1。
+已开启回收时，GPS 到点不能抢先上报 6；清空回收模式后普通 GPS 状态仍正常更新。
+内部 recovery_status 仅用于防止旧远端任务结果覆盖失败判断，不进入 AMQP 正文。
+每次正常心跳使用当前状态，约 1Hz，不新建完成消息发布器或车辆控制接口。
+沿用原有效 GPS 上报条件；无有效 GPS 时不会伪造位置发送完成心跳。
+
+49 项平台相关离线检查通过，覆盖复查过程、通过/残留/无法判定/取消、机构未收尾、
+GPS 提前到点、跨话题先后顺序、新任务状态复位、原报文字段集合及普通 GPS 兼容。
+本次未对接真实车辆验证，也没有向平台发送虚假的成功回执。当前离车模拟继续报运行状态。
+正式导航/上报器下次启动加载新源码；本次没有重启正在联调的模拟位置发送进程。
+原车辆动作、默认 1.5m 倒退和清扫控制参数保留，本次只变更状态上报。
+
+以下旧说明/已发送样例保留供追溯。
+
+
+2026-11-04 模拟位置上报恢复原 exchange（最新）
+用户明确要求“改回 FOD_CAR_HEARTBEAT”。模拟心跳默认已恢复 FOD_CAR_HEARTBEAT，
+替代之前 FOD_CAR_HEARTBEAT_TEST 的默认值；不再向 TEST 心跳 exchange 发送本次位置。
+路线仍发 FOD_CAR_RESPONSE_TEST；远端接收通道保持原配置。
+车辆编号 FOD-102、原报文格式、实时毫秒时间戳及 AMQP headers 中的模拟标记保留。
+当前是主控离车模拟，位置不是实测 GPS；恢复共用心跳通道是本次用户明确要求。
+对方接收位置应监听 FOD_CAR_HEARTBEAT，类型 fanout、vhost=/、routing key 为空。
+
+下方历史说明保留；心跳 exchange 以本节为准。
+
+2026-11-04 模拟通信独立 exchange（最新，替代模拟上报共用正式交换机）
+用户转达对方要求：避免明天测试的模拟消息与实车 heartbeat 混用。
+当前 scripts/communication_demo.sh 默认将模拟位置发往 FOD_CAR_HEARTBEAT_TEST，
+完整模拟路线发往 FOD_CAR_RESPONSE_TEST。两者均为 fanout、durable=true、routing_key=""。
+正式导航 config/fod_platform_link.json 的 FOD_CAR_HEARTBEAT 保持原值；
+现有远端任务/启停接收 exchange 不变。车辆编号仍为 DEVICE=FOD-102。
+报文正文保持昨天兼容格式，实时时间戳；AMQP headers 保留 SIMULATED/TEST_ONLY 等标记。
+起点仍为 LON=104.481064、LAT=30.323198，60×30 米矩形，模拟速度 1m/s。
+对方需把自己的接收队列绑定到新 exchange；不能只改 routing key 或仍监听旧心跳交换机。
+本机不改动或删除对方队列，不给新交换机添加任何通往正式交换机的绑定。
+演示进程建立临时独占回读队列，退出自动删除；回读写 simulation_readback.jsonl，
+只证明消息到达 broker/本机订阅，不能称为对方应用收到。模拟路线每次连接发送一次。
+如对方另指定名称，可用 FOD_DEMO_HEARTBEAT_EXCHANGE / FOD_DEMO_ROUTE_EXCHANGE
+环境变量覆盖演示发送目的地；原正式 FOD_HEARTBEAT_EXCHANGE 不替代演示专用配置。
+当前运行目录仍由 /tmp/agx_platform_demo_current 指向；退出方式沿用 communication_demo_stop.sh。
+
+此前说明保留供追溯；模拟发送 exchange 以本节为准。
+
+
+2026-11-04 位置显示兼容修正（最新）
+按用户要求参考昨日成功报文，通信演示默认 simulation_wire_profile=legacy_20261103。
+心跳 JSON 正文严格保持 CMD/DATA/CHECK/RESERVED 及昨日 DATA 字段/类型；
+路线 JSON 正文保持文档的 lines -> id/points，不追加 NAME/SIMULATED 等正文键。
+NAME=回收车、SIMULATED/TEST_ONLY/TEST_ID/POSITION_SOURCE 保留在 AMQP headers、
+本地日志和 Qt 模拟界面。ERRORCODE=0、SOC=100 是正常模拟状态，不是实测设备状态。
+模拟起点仍为 LON=104.481064、LAT=30.323198。正式实测上报格式和硬件控制不改。
+实际完整报文已保存桌面 FOD-102_当前上报完整报文.json 与 FOD-102_当前模拟路线完整报文.json。
+46 项相关检查通过，发送确认及独立订阅已验证；对方页面是否恢复仍待其确认。
+审计目录 log/platform_display_diagnosis_20261104_152139/，当前运行指针仍为 /tmp/agx_platform_demo_current。
+
+
+模拟起点再次更新（2026-11-04，用户明确指定）：LON=104.481064、LAT=30.323198。
+此坐标替代上一模拟起点；保留 60×30 米矩形、回收车 / FOD-102 和所有模拟标记。
+
+
+最新通信演示更新（2026-11-04）
+用户指定新地图点 2 为模拟起点：经度 104.43863056824，纬度 30.3350946276。
+NAME=回收车，DEVICE/vehicleId=FOD-102；仍按 60×30 米矩形、1 m/s、约 1 Hz 上报位置。
+每次演示连接成功，先向 FOD_CAR_RESPONSE 上报完整 5 点闭环路线，再上报精确起点，
+随后持续上报沿该路线变化的位置。位置与路线均有 SIMULATED/TEST_ONLY 标记。
+此前通信示例坐标 104.38693507 / 30.29981182 已不再作为当前模拟起点。
+autopilot.mission.direct 是任务下行交换机名称，不是消息内容；实际配置类型为 fanout。
+目前对方持续发来的正文为 hello，属于通信测试文本，无 FOD 坐标/启停指令。
+Qt“远程”页已增加消息原文窗口，显示接收时间、交换机、正文和处理结果，保留最近 300 行；
+完整原文继续落盘，不因画面截断而删除。JSON 正文格式化显示，单条窗口最多展示 8000 字符。
+模拟路线 broker 确认与回读记录：当前通信目录 route_published.jsonl；
+本轮精确新起点确认：new_point_verification.json。当前目录仍由 /tmp/agx_platform_demo_current 指向。
+
+FOD-102 远端 FOD 目标与暂停/继续（2026-11-04 最新规则）
+
+本节替代后方历史版本的“收到任务自动执行”。
+本轮仅接入两项：远端 FOD 点入库；当前任务暂停和继续。
+
+使用方法
+1. 收到有效 FOD 消息后，自动拆成多个点，追加到 Qt 的“FOD 目标点”页。
+   选择某一点，点击“发送所选 FOD 导航目标”。接收/导入本身不发车、不启动清扫。
+   原本地目标不覆盖；点名含远端编号、批次标识和序号，分组消息保留组号。
+   点位保存到 ~/.config/autolabor/agx_gps_map_targets.json，重启可读。
+2. 收到发给 FOD-102 的 stop / pause / CMD1002，立即由原速度仲裁器输出零速度，
+   再暂停 GPS 路线或视觉控制器，保留当前目标、所锁定 FOD 和已完成的穿越距离。
+3. 收到 resume / continue / start / go / CMD1001，继续被暂停的当前任务，
+   不重新发布目标、不从头重跑。没有远端暂停时，不新建任务。
+   视觉暂停不累计任务运行超时；已走过的 0.8 米穿越和 1.5 米复查距离保留。
+   复查观察阶段暂停后，重新取得 1 秒观察证据，清除暂停前的残留计数。
+4. 暂停只暂停车辆任务运动，清扫电机/液压保持原任务状态；不额外重复升降脉冲。
+   完成或故障后的机构收尾仍沿用原逻辑。软件停车不解除物理急停或原有故障。
+   “已暂停”表示软件零速及暂停接口已响应，实车制动效果须在接车后验证。
+5. 原导航不依赖平台在线；通信退出、断线不自动取消本地导航，不自动恢复暂停任务。
+   失败的继续命令会显示原因；纠正原因后用新的命令编号重试。
+
+给平台开发人员的发送约定
+服务器/账号沿用《FOD现场验证流程.docx》及本机配置，账号不在此文档明文列出。
+交换机均为 fanout，routing key 为空，正文为 UTF-8 JSON。
+
+平台通过 autopilot.mission.direct 派发回收点，vehicleId 指定接收车。
+下面坐标仅为格式示例，不代表实际垃圾位置，不会因阅读本文件自动发送。
+{"vehicleId":"FOD-102","missionId":"FOD-BATCH-001","TARGETS":[
+  {"LAT":30.0000,"LON":104.0000},
+  {"LAT":30.0001,"LON":104.0001}
+]}
+
+也接收文档中的分组数组 [[{"lat":...,"lon":...}], [...]]、单个 type=FOD 告警，
+以及 type=recovery 或 recovery=true 的 waypoints。只将这些明确的 FOD 坐标导入。
+普通 normal/return 路线、lines 航线、管制、充电等本轮只留原文，不执行、不当作 FOD。
+现网 FOD_CAR_TARGET_CLIENT 上的 CMD1007 是探测车给平台的上报。102 保存原文。
+任务下行未填写接收车或指向其他车辆时也只留档。
+纬度 LAT/lat、经度 LON/lon，WGS84 十进制度；不自动对调错误经纬度。
+
+启停发 FOD_CAR_COMMAND（或 autopilot.mission.direct）：
+暂停：{"vehicleId":"FOD-102","commandId":"STOP-001","command":"stop"}
+继续：{"vehicleId":"FOD-102","commandId":"RESUME-001","command":"resume"}
+紧急制动 {"CMD":"1002","DEVICE":"FOD-102","commandId":"BRAKE-001"}
+兼容：{"CMD":"1001","DEVICE":"FOD-102","commandId":"RESUME-002"}
+
+command/commandId 以及本车将 CMD1001 映射为“继续当前任务”是本次项目约定；
+原文件仅定义 CMD1002 紧急制动，并提到巡检车 CMD1001 启动，未定义回收车专用继续码。
+请对方按以上约定发送，不把收到 hello 当成收到导航任务。
+每次新的启停操作用新 commandId；同一命令重投保持原编号，避免重复执行。
+missionId 或 AMQP message_id 也可作为唯一编号。CMD1001 支持仅填 CMD 与 DEVICE，
+无编号的 AMQP 重投不执行。其他 resume 写法仍需要编号。
+启停必须明确 vehicleId 或 DEVICE=FOD-102；两者同时存在时均须匹配。
+未指明车辆的广播启停不会控制本车。testOnly=true、TEST_ONLY=true、
+COMM-TEST-/LOCAL-LINK-CHECK- 编号只通信，不导入正式目标也不执行启停。
+
+查看结果
+Qt“远程”页显示收取、保存或控制结果；“查看已保存 FOD 目标点”进入点位列表。
+收到但地图模块尚未启动时保存为待导入，地图模块就绪后再追加。
+重复 FOD 批次不重复添加；超过 500 点或无效坐标整批拒绝，原点不变。
+启停请求先留原文再排队处理，不能把 AMQP ACK 当作车辆动作已完成。
+原文/解析：当前通信日志目录的 received_raw.jsonl、received.jsonl。
+处理结果：inbox_actions.jsonl；持久索引 ~/.config/autolabor/platform_inbox.json。
+原索引和失败记录保留。进程重启只重试未完成的数据导入，不重放启停命令。
+
+部署范围
+完整导航下次启动自动使用新逻辑，原配置 message_mode=targets_and_control，
+remote_execution=false、remote_control=true。旧自动执行模块代码保留但不启用。
+主控离车的 scripts/communication_demo.sh 强制 remote_control=false：可以接收并
+保存真实 FOD 点，启停只记录，不启动硬件或车辆动作；上报坐标仍带 SIMULATED 标记。
+本机已通过隔离 ROS 的实际目标存储与仲裁器串联测试，Qt 已构建。
+真实车辆与清扫装置未参与本轮测试，接车后的实车启停仍待验证。
+
+以下为历史版本说明，保留溯源；行为冲突以上方最新规则为准。
+============================================================
+
 FOD-102 完整导航平台任务接入（2026-11-04）
 
 首次在新机器配置通信账号
@@ -44,7 +358,15 @@ FOD-102 完整导航平台任务接入（2026-11-04）
   ./scripts/platform_task_panel.sh                 单独打开同一 Qt 远程页，不启动导航
   rosservice call /fod_platform/cancel_task "{}"    取消远端任务及其等待队列，原控制器负责收尾
 
-完整 Qt 的“远程”页上部为新平台任务，下部保留原 RabbitMQ 缓存及手动发送方式。
+完整 Qt 的“远程”默认打开“102 回收任务”。每次平台派单单列为一批，同一 missionId
+分次派发时分别显示。展开可看每个点的 FOD ID（如有）、待收顺位、状态以及距 102 当前
+GPS 的直线距离。运行中的手动回收和已排队的引导路线也在这里显示。
+点击“调整待收队列”，可跨派单对单个待收点上移、下移、置顶或移出。按“应用”保存，
+按“取消”放弃。当前点继续回收，新到的点追加到队尾。移出的点保留接收记录，
+同一派单重投仍会去重。如果已确认的首点尚未出发就被换下，新队首需要重新点击启动。
+现场已关闭检测车订阅，“100 检测上报”页不会新增记录。
+“分组与路线操作”提供手动分组、同步回收和路由测试。“通信详情”可查看报文原文、
+心跳及 RabbitMQ 缓存和手动发送操作。
 独立通信仍可用 fod_platform_link.sh start|stop，但不要同时启动两个同名通信节点。
 独立 stop 关闭本模块，并取消它正在执行的任务；没有本模块任务时不停止本地导航。
 完整入口关停时先结束本模块，再按原流程关闭导航。
@@ -114,8 +436,8 @@ OPERATOR_START_PLATFORM_LINK=false 可关闭完整入口的自动启动；不影
     autopilot.mission.direct
     FOD_CAR_COMMAND
     FOD_CAR_RESPONSE
-    FOD_CAR_TARGET_CLIENT
-  不抢用 collection_vehicle 或其他车辆队列。
+  102 从自己的广播副本中过滤收件人为 100 或 FOD-100 的报文。平台转派给 FOD-102 的目标按原流程接单。
+  完整导航和通信演示默认关闭 collection_vehicle 旧桥接，让其他接收端使用该队列。
   本次服务器原先没有 autopilot.mission.direct，已按文档创建 fanout、durable=true；
   持久化是本次实现选择，文档写“待定”。未改动既有交换机定义。
   支持标准 JSON 的 waypoints、TARGETS、lines 及合法点组数组，保留原始报文。

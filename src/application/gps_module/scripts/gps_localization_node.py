@@ -3,6 +3,7 @@
 
 import math
 import threading
+import time
 
 import rospy
 import serial
@@ -708,6 +709,7 @@ class GpsLocalizationNode:
         self.filtered_heading_rate_stamp = None
         self.filtered_x = None
         self.filtered_y = None
+        self.position_recovery = None
         self.latest_wheel_odom = None
         self.latest_wheel_odom_stamp = None
         self.last_wheel_x = None
@@ -1045,10 +1047,11 @@ class GpsLocalizationNode:
 
         return self.local_x, self.local_y, self.local_yaw
 
-    def filter_position(self, raw_x, raw_y, speed_mps):
+    def filter_position(self, raw_x, raw_y, speed_mps, sample_sec=None):
         if self.filtered_x is None or self.filtered_y is None:
             self.filtered_x = raw_x
             self.filtered_y = raw_y
+            self.position_recovery = None
             return self.filtered_x, self.filtered_y
 
         dx = raw_x - self.filtered_x
@@ -1056,6 +1059,34 @@ class GpsLocalizationNode:
         distance = math.hypot(dx, dy)
 
         if self.max_fix_jump > 0.0 and distance > self.max_fix_jump:
+            # Comparing every fix only with the held position used to reject
+            # ALL later fixes after a relocation or accumulated filter lag.
+            # Keep rejecting isolated jumps, but recover from a coherent new
+            # stream. This changes the filter anchor, never the ENU/map origin.
+            # Monotonic receipt time prevents a wall-clock adjustment or a
+            # burst of queued samples from satisfying the observation period.
+            now = time.monotonic() if sample_sec is None else sample_sec
+            candidate = getattr(self, "position_recovery", None)
+            if (candidate is None
+                    or not 0.0 < now - candidate["last_sec"] <= 1.0
+                    or math.hypot(raw_x - candidate["x"], raw_y - candidate["y"])
+                    > self.max_fix_jump):
+                candidate = {"first_sec": now, "count": 0}
+            candidate.update(x=raw_x, y=raw_y, last_sec=now,
+                             count=candidate["count"] + 1)
+            self.position_recovery = candidate
+            if candidate["count"] >= 5 and now - candidate["first_sec"] >= 0.5:
+                rospy.logwarn(
+                    "GPS position filter recovered after %d coherent fixes over %.2f s: "
+                    "old=(%.3f, %.3f) current=(%.3f, %.3f) correction=%.3f m; map origin unchanged",
+                    candidate["count"], now - candidate["first_sec"],
+                    self.filtered_x, self.filtered_y, raw_x, raw_y, distance,
+                )
+                self.filtered_x, self.filtered_y = raw_x, raw_y
+                self.position_recovery = None
+                # A position correction is not measured vehicle motion.
+                self.last_x = self.last_y = self.last_stamp = None
+                return self.filtered_x, self.filtered_y
             rospy.logwarn_throttle(
                 2.0,
                 "GPS fix jump rejected: raw=(%.3f, %.3f) filtered=(%.3f, %.3f) jump=%.3f m",
@@ -1067,6 +1098,7 @@ class GpsLocalizationNode:
             )
             return self.filtered_x, self.filtered_y
 
+        self.position_recovery = None
         is_stationary = (
             speed_mps is not None
             and abs(speed_mps) < self.stationary_speed_threshold

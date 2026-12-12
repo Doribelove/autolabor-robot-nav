@@ -4,6 +4,7 @@
   <arg name="model" default="dingo"/>
   <arg name="start_rviz" default="true"/>
   <arg name="gps_keepout_support" default="false"/>
+  <arg name="obstacle_layer_type" default="$(eval 'autolabor_gps_keepout/RangeLimitedObstacleLayer' if arg('localization_source') == 'gps' else 'costmap_2d::ObstacleLayer')"/>
   <arg name="planner_frequency" default="1.0"/>
   <arg name="goal_slowdown_enabled" default="$(eval arg('localization_source') == 'gps')"/>
   <arg name="goal_speed_cap_enabled" default="false"/>
@@ -66,9 +67,17 @@
 
   <!-- Optional GPS polygon editing; empty layers never wait for a publisher. -->
   <group if="$(arg gps_keepout_support)">
-    <rosparam command="load" file="$(find autolabor_gps_keepout)/config/costmap_plugins.yaml" ns="/move_base"/>
+    <rosparam command="load" file="$(find autolabor_gps_keepout)/config/costmap_plugins.yaml" ns="/move_base" subst_value="true"/>
     <include file="$(find autolabor_gps_keepout)/launch/keepout.launch"/>
   </group>
+  <rosparam if="$(eval arg('localization_source') == 'gps' and not arg('gps_keepout_support'))" ns="/move_base" subst_value="true">
+    global_costmap:
+      plugins: &amp;gps_layers
+        - {name: obstacles_layer, type: "$(arg obstacle_layer_type)"}
+        - {name: inflater_layer, type: "costmap_2d::InflationLayer"}
+    local_costmap:
+      plugins: *gps_layers
+  </rosparam>
 
   <!-- Explicit low-speed collection keeps its existing acceleration tune.
        This overlay does not override the requested speed, footprint, or

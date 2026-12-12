@@ -8,14 +8,15 @@ from gps_module.long_range import EARTH_RADIUS_M, rotate_xy, validate_latitude_l
 from .visual_servo import same_target_observations
 
 
-FOD_GOAL_RADIUS_M = 0.3
+FOD_GOAL_RADIUS_M = 5.0
+FOD_ACQUIRE_MAX_RANGE_M = 6.0
 
 
 def point_matches_recovery_goal(point, goal_xy):
     """Compare the FOD position with the original final GPS goal, in metres.
 
     This applies to the object, not the separate 0.8 m crossing endpoint.
-    The tiny epsilon only absorbs floating-point error at the 0.3 m edge.
+    The tiny epsilon only absorbs floating-point error at the radius boundary.
     """
     return (all(math.isfinite(v) for v in (*point[:2], *goal_xy))
             and math.dist(point[:2], goal_xy) <= FOD_GOAL_RADIUS_M + 1e-8)
@@ -64,6 +65,12 @@ def inside_vehicle_footprint(point, footprint):
             and min(p[1] for p in footprint) <= point[1] <= max(p[1] for p in footprint))
 
 
+def detection_outside_vehicle(detection, projection, camera_to_base, footprint):
+    t, q = camera_to_base.translation, camera_to_base.rotation
+    point = depth_point_in_world(detection, projection, (t.x, t.y, t.z), (q.x, q.y, q.z, q.w))
+    return not inside_vehicle_footprint(point, footprint)
+
+
 class FodGpsMemory:
     """Confirm the nearest identity, then retain only that object's world point.
 
@@ -73,7 +80,7 @@ class FodGpsMemory:
     original lock; slowly drifting depth cannot move it without bound.
     """
 
-    def __init__(self, frames=6, max_range=6.0, stability_radius=0.25, crossing=0.8):
+    def __init__(self, frames=6, max_range=FOD_ACQUIRE_MAX_RANGE_M, stability_radius=0.25, crossing=0.8):
         self.frames = frames
         self.max_range = max_range
         self.stability_radius = stability_radius

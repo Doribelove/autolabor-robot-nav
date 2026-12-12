@@ -18,7 +18,8 @@ def packet(identity='MISSION-1', **extra):
     doc = dict(missionId=identity, vehicleId='FOD-102', type='normal',
                waypoints=[dict(lat=30.1, lon=104.1, action='go')])
     doc.update(extra)
-    return dict(valid=True, system_ns=time.time_ns(), document=doc)
+    return dict(valid=True, system_ns=time.time_ns(), document=doc, vehicle_id=doc.get('vehicleId'),
+                exchange='autopilot.mission.direct')
 
 
 class FakeBackend:
@@ -52,8 +53,7 @@ class TaskTest(unittest.TestCase):
 
     def test_only_addressed_supported_tasks_execute(self):
         for changes in ({'vehicleId':'100'}, {'vehicleId':None}, {'type':'emergency'},
-                        {'testOnly':True}, {'missionId':'COMM-TEST-FOD-102-001'},
-                        {'missionId':'LOCAL-LINK-CHECK-123'}, {'missionId':''},
+                        {'missionId':''},
                         {'waypoints':[]}, {'waypoints':[dict(lat=104, lon=30)]},
                         {'waypoints':[dict(lat=30, lon=104, speed=-1)]},
                         {'waypoints':[dict(lat=30, lon=104, speed=0)]},
@@ -62,6 +62,11 @@ class TaskTest(unittest.TestCase):
                 mission_from_record(packet(**changes), 'FOD-102')
         self.assertFalse(mission_from_record(packet(), 'FOD-102')['recovery'])
         self.assertTrue(mission_from_record(packet(TARGETS=[dict(LAT=30, LON=104)]), 'FOD-102')['recovery'])
+
+    def test_test_labeled_tasks_are_valid_tasks(self):
+        for identity in ('COMM-TEST-FOD-102-001','LOCAL-LINK-CHECK-123'):
+            task=mission_from_record(packet(missionId=identity,testOnly=True,TEST_ONLY=True),'FOD-102')
+            self.assertEqual(task['mission_id'],identity)
 
     def test_points_run_in_order_once(self):
         record = packet(waypoints=[dict(lat=30+i*.01, lon=104) for i in range(3)])

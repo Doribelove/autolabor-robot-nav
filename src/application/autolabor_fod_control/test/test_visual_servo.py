@@ -20,6 +20,7 @@ from autolabor_fod_control.visual_servo import (
     BLIND_ADVANCE,
     AssociationConfig,
     BlindDistanceTracker,
+    EdgeTurnCarry,
     MotionLease,
     PixelDetection,
     TerminalSensorFence,
@@ -33,6 +34,7 @@ from autolabor_fod_control.visual_servo import (
     horizontal_error,
     interpolate_planar_pose,
     matching_detections,
+    off_center_steering_curvature,
     renew_motion_lease_now,
     terminal_feedback_is_fresh,
     terminal_sensor_fence_unchanged,
@@ -87,7 +89,94 @@ def detection(
     )
 
 
+class EdgeTurnTest(unittest.TestCase):
+    def test_only_a_large_pixel_and_depth_offset_with_an_established_turn_qualifies(self):
+        for filtered, raw, lateral, previous in (
+                (.69, .80, -.60, -.30), (.8, .69, -.60, -.30), (.8, .8, -.49, -.30),
+                (.8, -.8, -.60, -.30), (.8, .8, None, -.30), (.8, .8, -.60, .30)):
+            with self.subTest(filtered=filtered, raw=raw, lateral=lateral, previous=previous):
+                turn = EdgeTurnCarry()
+                turn.observe(filtered, raw, lateral, -.30, previous, 11.0)
+                self.assertEqual(turn.apply(0.0, previous, (0., 0.), 10.), 0.)
+                self.assertEqual(turn.state, "ready")
+
+    def test_left_and_right_release_smoothly_once_by_odometry(self):
+        for side in (-1., 1.):
+            with self.subTest(side=side):
+                turn = EdgeTurnCarry()
+                turn.observe(-side*.75, -side*.80, side*.55, side*.32, side*.26, 11.3)
+                self.assertEqual(turn.apply(side*.32, side*.26, (0., 0.), 10.), side*.32)
+                self.assertEqual(turn.apply(side*.24, side*.32, (.1, 0.), 10.2), side*.24)
+                self.assertEqual(turn.state, "armed")
+                self.assertAlmostEqual(turn.apply(0., side*.24, (1., 0.), 11.), side*.24)
+                self.assertAlmostEqual(turn.apply(0., side*.24, (1.125, 0.), 11.2), side*.12)
+                self.assertEqual(turn.apply(0., side*.12, (1.25, 0.), 11.5), 0.)
+                turn.observe(-side*.8, -side*.8, side*.7, side*.32, side*.32, 15.)
+                self.assertEqual(turn.apply(0., side*.32, (1.4, 0.), 12.), 0.)
+                self.assertEqual(turn.state, "spent")
+
+    def test_opposed_steer_expired_sighting_and_stationary_deadline(self):
+        for condition in ("opposite", "deadline", "lost_odom", "stale"):
+            with self.subTest(condition=condition):
+                turn = EdgeTurnCarry()
+                turn.observe(-.8, -.8, .7, .3, .25, 11.)
+                if condition == "stale":
+                    self.assertEqual(turn.apply(0., .25, (0., 0.), 11.1), 0.)
+                    continue
+                self.assertEqual(turn.apply(0., .25, (0., 0.), 10.), .25)
+                command, xy, now = {
+                    "opposite": (-.05, (0., 0.), 10.1),
+                    "deadline": (0., (0., 0.), 11.21),
+                    "lost_odom": (0., None, 10.1),
+                }[condition]
+                self.assertEqual(turn.apply(command, .25, xy, now), command)
+                self.assertEqual(turn.state, "spent")
+
+    def test_same_budget_across_approach_blind_crossing_and_group_retry(self):
+        node = FOD_NODE.FodVisualServoNode.__new__(FOD_NODE.FodVisualServoNode)
+        node.group_pickup_key, node.last_carried_pickup_key = "run/0", None
+        node.approach_progress_step_m = node.blind_progress_step_m = .02
+        node._clear_run_metrics()
+        node.target_u_px, node.expected_image_width = 640., 1280
+        node.machine = SimpleNamespace(locked=SimpleNamespace(anchor_u=1152., track_id=18))
+        node.machine_config = TargetMachineConfig(recovery_loss_grace_sec=1.)
+        node.phase, node.target_visible = APPROACH, True
+        node.last_locked_frame = SimpleNamespace(receipt_monotonic=10.)
+        node.horizontal_error_value, node.target_lateral_m = .8, -.55
+        pose = SimpleNamespace(x=0., y=0.)
+        with mock.patch.object(FOD_NODE.rospy, "loginfo") as log:
+            self.assertEqual(node._pickup_curvature(-.32, -.30, pose, 10.), -.32)
+            node.machine.locked.anchor_u, node.horizontal_error_value = 640., 0.
+            node.target_lateral_m = -.03
+            self.assertEqual(node._pickup_curvature(.00011, -.32, pose, 10.2), -.30)
+            node.phase = BLIND_ADVANCE
+            pose.x = .125
+            self.assertAlmostEqual(node._pickup_curvature(0., -.30, pose, 10.6), -.15)
+            pose.x = .26
+            self.assertEqual(node._pickup_curvature(0., -.15, pose, 10.8), 0.)
+            log.assert_called_once()
+        self.assertEqual(node.last_carried_pickup_key, "run/0")
+        node._clear_run_metrics()
+        self.assertEqual(node.edge_turn.state, "spent")
+        node.group_pickup_key = "run/1"
+        node._clear_run_metrics()
+        self.assertEqual(node.edge_turn.state, "ready")
+
+
 class PixelControllerTest(unittest.TestCase):
+    def test_off_center_gain_scales_wheel_angle_symmetrically_and_respects_limit(self):
+        wheelbase = 0.65
+        limit = math.tan(math.radians(12.0)) / wheelbase
+        for direction in (-1, 1):
+            for error, old_deg, expected_deg in (
+                    (0.29, 6.0, 6.0), (0.30, 8.0, 8.0), (0.375, 8.0, 9.0),
+                    (0.45, 8.0, 10.0), (0.497, 9.75, 12.0), (0.85, 12.0, 12.0)):
+                with self.subTest(direction=direction, error=error):
+                    demand = direction * math.tan(math.radians(old_deg)) / wheelbase
+                    changed = off_center_steering_curvature(demand, -direction * error, wheelbase, limit, 1.25)
+                    self.assertAlmostEqual(math.degrees(math.atan(wheelbase * changed)), direction * expected_deg)
+                    self.assertEqual(off_center_steering_curvature(demand, error, wheelbase, limit, 1.0), demand)
+
     def test_image_right_commands_negative_ros_yaw_curvature(self):
         error = horizontal_error(TARGET_U + 128.0, TARGET_U, WIDTH)
         curvature = curvature_from_pixel_error(
@@ -125,7 +214,7 @@ class PixelControllerTest(unittest.TestCase):
 
 
 class AcquisitionCaptureRangeTest(unittest.TestCase):
-    def test_zed_lower_half_acquires_ground_targets_and_excludes_upper_half(self):
+    def test_zed_pickup_and_detection_share_top_edge(self):
         from roslaunch.config import ROSLaunchConfig
         from roslaunch.xmlloader import XmlLoader
         config = ROSLaunchConfig()
@@ -138,8 +227,9 @@ class AcquisitionCaptureRangeTest(unittest.TestCase):
             roi_top_fraction=param('roi_top_fraction'),
             roi_bottom_fraction=param('roi_bottom_fraction'),
             recovery_region_top_fraction=param('recovery_region_top_fraction'),
+            recovery_region_width_fraction=param('recovery_region_width_fraction'),
             select_nearest_by_depth=True)
-        for fraction in (.05, .15, .49, .51, .75, .98):
+        for fraction in (.05, .45, .469, .47, .49, .50, .75, 1.0):
             with self.subTest(fraction=fraction):
                 v = fraction * 719
                 d = PixelDetection(0, 'Metal', .8, 610, v-20, 20, 20,
@@ -147,15 +237,20 @@ class AcquisitionCaptureRangeTest(unittest.TestCase):
                                    depth_m=1., range_m=1.1)
                 frame = SimpleNamespace(candidates=(d,), width=1280, height=720)
                 candidates, reason = node._acquisition_candidates(frame)
-                if fraction >= .5:
+                if fraction >= .47:
                     self.assertEqual(candidates, (d,))
                     self.assertEqual(reason, '')
                 else:
                     self.assertEqual(candidates, ())
                     self.assertTrue(reason)
-        _, top, _, bottom = node.machine_config.recovery_region(1280, 720, TARGET_U)
-        self.assertAlmostEqual(top, 359.5)
+                self.assertEqual(node.machine_config.in_recovery_region(d, 1280, 720, TARGET_U),
+                                 fraction >= .47)
+        left, top, right, bottom = node.machine_config.recovery_region(1280, 720, TARGET_U)
+        self.assertAlmostEqual(top, 337.93)
         self.assertAlmostEqual(bottom, 719.)
+        self.assertAlmostEqual(left, TARGET_U - 422.4)
+        self.assertAlmostEqual(right, TARGET_U + 422.4)
+        self.assertEqual(param('verification_roi_top_fraction'), .5)
 
     @staticmethod
     def make_node():

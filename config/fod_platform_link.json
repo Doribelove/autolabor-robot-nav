@@ -6,11 +6,22 @@
   "receive_exchanges": [
     "autopilot.mission.direct",
     "FOD_CAR_COMMAND",
-    "FOD_CAR_RESPONSE",
-    "FOD_CAR_TARGET_CLIENT"
+    "FOD_CAR_RESPONSE"
   ],
   "inbox_queue": "autolabor.FOD-102.inbox",
   "log_directory": "/home/slam/robot_ws_agx/log/platform_link",
-  "remote_execution": true,
+  "message_mode": "targets_and_control",
+  "remote_execution": false,
+  "remote_control": true,
+  "group_sync_waypoint": {
+    "name": "同步回收导航点",
+    "latitude": 30.335156737166667,
+    "longitude": 104.43872063599999,
+    "recorded_at": "2026-12-04T10:55:45.598733+08:00",
+    "ros_stamp_ns": 1796352945574449777,
+    "source": "/gps/fix",
+    "coordinate_system": "WGS84"
+  },
+  "inbox_state_file": "/home/slam/.config/autolabor/platform_inbox.json",
   "mission_state_file": "/home/slam/.config/autolabor/platform_tasks.json"
 }

@@ -350,6 +350,85 @@ def horizontal_error(anchor_u: float, target_u: float, image_width: int) -> floa
     return (anchor_u - target_u) / (0.5 * float(image_width))
 
 
+def off_center_steering_curvature(curvature, error, wheelbase_m, max_curvature, gain):
+    """Scale the requested front-wheel angle as the locked target moves off centre."""
+    start_error, full_error = 0.30, 0.45  # fractions of half the image width
+    if abs(error) <= start_error or gain == 1.0:
+        return curvature
+    weight = min(1.0, (abs(error) - start_error) / (full_error - start_error))
+    angle = math.atan(abs(curvature) * wheelbase_m) * (1.0 + weight * (gain - 1.0))
+    if angle >= math.atan(max_curvature * wheelbase_m):
+        return math.copysign(max_curvature, curvature)
+    return math.copysign(math.tan(angle) / wheelbase_m, curvature)
+
+
+class EdgeTurnCarry:
+    """Ease out of one established turn for a far-off-centre pickup."""
+
+    MIN_IMAGE_ERROR = 0.70  # fraction of half the image width
+    MIN_LATERAL_M = 0.50
+    DISTANCE_M = 0.25
+    MAX_SECONDS = 1.20
+
+    def __init__(self, used=False):
+        self.state = "spent" if used else "ready"
+        self.curvature = 0.0
+        self.valid_until = 0.0
+        self.started_at = 0.0
+        self.distance_m = 0.0
+        self.previous_xy = None
+
+    def observe(self, filtered_error, raw_error, lateral_m, requested, previous_command, valid_until):
+        if self.state not in ("ready", "armed") or lateral_m is None:
+            return
+        if (min(abs(filtered_error), abs(raw_error)) < self.MIN_IMAGE_ERROR
+                or filtered_error * raw_error <= 0.0 or abs(lateral_m) < self.MIN_LATERAL_M
+                or requested * lateral_m <= 0.0 or requested * previous_command <= 0.0):
+            return
+        # Carry only a turn the controller has already sent in this direction.
+        self.curvature = math.copysign(min(abs(requested), abs(previous_command)), requested)
+        self.valid_until = valid_until
+        self.state = "armed"
+
+    def cancel(self):
+        if self.state == "carrying":
+            self.state = "spent"
+        elif self.state == "armed":
+            self.state = "ready"
+
+    def apply(self, requested, previous_command, xy, now):
+        if self.state not in ("armed", "carrying"):
+            return requested
+        # Stereo projection can change sign by a fraction of a pixel at centre.
+        opposite_turn = requested * self.curvature < 0.0 and abs(requested) >= 0.10 * abs(self.curvature)
+        if xy is None or opposite_turn:
+            self.cancel()
+            return requested
+        if self.state == "armed":
+            if now > self.valid_until:
+                self.state = "ready"
+                return requested
+            # A small fluctuation while still turning is not a release.
+            if abs(requested) >= 0.75 * abs(self.curvature):
+                return requested
+            if previous_command * self.curvature <= 0.0:
+                self.cancel()
+                return requested
+            self.curvature = math.copysign(min(abs(self.curvature), abs(previous_command)), self.curvature)
+            if abs(requested) >= abs(self.curvature):
+                return requested
+            self.state = "carrying"
+            self.started_at = now
+        else:
+            self.distance_m += math.dist(self.previous_xy, xy)
+        self.previous_xy = xy
+        if self.distance_m >= self.DISTANCE_M or now - self.started_at >= self.MAX_SECONDS:
+            self.state = "spent"
+            return requested
+        remaining = self.curvature * (1.0 - self.distance_m / self.DISTANCE_M)
+        return remaining if abs(remaining) > abs(requested) else requested
+
+
 def curvature_from_pixel_error(
     error: float,
     gain: float,
