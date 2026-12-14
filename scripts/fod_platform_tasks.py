@@ -60,6 +60,13 @@ class TaskCanceled(Exception):
     pass
 
 
+class PickupReviewRequired(RuntimeError):
+    """A stopped recovery requiring operator review must never enter retry logic."""
+    def __init__(self, hint, verification=None):
+        super().__init__(hint or '现场复核后再启动回收')
+        self.verification = verification
+
+
 class MissionRunner:
     """One worker per vehicle, with a small persisted task journal for redelivery."""
     def __init__(self, backend, vehicle_id, journal_path, notify, enabled=True, inbox_queue=None):
@@ -265,6 +272,9 @@ class RosNavigationBackend:
         client = self.ros.ServiceProxy(name, service_type)
         response = client() if enabled is None else client(enabled)
         if not response.success:
+            if (name == '/fod_navigation_mode/set_fod_enabled' and enabled
+                    and response.message.startswith('现场复核')):
+                raise PickupReviewRequired(response.message)
             raise RuntimeError(name+': '+response.message)
 
     def begin_task(self, check_cancel=lambda:None):
@@ -293,7 +303,11 @@ class RosNavigationBackend:
     def dispatch(self, point):
         from sensor_msgs.msg import NavSatFix, NavSatStatus
         with self.lock:
-            receipt = dict(route_version=self.route_version, mode_version=self.point_mode_floor,
+            key = getattr(self, 'point_pickup_key', '')
+            if (key and self.mode.get('pickup_key') == key and self.mode.get('pickup_review_required') is True
+                    and self.mode_version > self.point_mode_floor):
+                raise PickupReviewRequired(self.mode.get('pickup_hint'), self.mode.get('verification'))
+            receipt = dict(route_version=self.route_version, mode_version=self.point_mode_floor, pickup_key=key,
                            old_route_id=self.route.get('route_id'), sent_at=time.monotonic())
         message = NavSatFix()
         message.header.stamp = self.ros.Time.now()
@@ -320,6 +334,15 @@ class RosNavigationBackend:
                     'ENTERING_FOD', 'FOD_ACTIVE', 'ENTERING_GPS_RECOVERY', 'GPS_FOD_RECOVERY', 'FOD_VERIFY'))
                     for v, s, armed in self.mode_events)
             state, ms = route.get('state'), mode.get('state')
+            # Stops can arrive before a canceled GPS route is acknowledged. A
+            # previous point's latched stop is not evidence of this arm.
+            review = recovery and mode.get('pickup_review_required') is True
+            key = receipt.get('pickup_key')
+            this_arm = (mode.get('pickup_key') == key if key and mode.get('pickup_key')
+                        else (began_recovery or recovering))
+            if (fresh_mode and this_arm and review
+                    and ms in ('FOD_COMPLETE_STOP', 'FOD_ABORTED', 'FAULT_STOP')):
+                raise PickupReviewRequired(mode.get('pickup_hint') or mode.get('reason'), mode.get('verification'))
             if fresh_route and state == 'REJECTED_NEW_GOAL':
                 raise RuntimeError('GPS 拒绝目标：'+route.get('reason', ''))
             if not accepted:

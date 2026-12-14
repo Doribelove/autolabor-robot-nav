@@ -116,6 +116,8 @@ class ModePauseTest(unittest.TestCase):
         c.peak_stable_sec=.8;c.peak_consecutive_frames=12;c.residual_detected=True
         c.stable_track_id=7;c.tracks=[('previous',50.,12)]
         c.frame_count=c.image_count=20;c.image_error='old gap'
+        c.side=Obj(residual_detected=True)
+        c.uncertain=Obj(residual_detected=True)
         with mock.patch.object(MODE.time,'monotonic',return_value=60.):
             n._set_remote_paused_cb(Obj(data=True))
         with mock.patch.object(MODE.time,'monotonic',return_value=360.), \
@@ -125,6 +127,7 @@ class ModePauseTest(unittest.TestCase):
         self.assertEqual(c.observe_started,360.)
         self.assertEqual(c.peak_consecutive_frames,0)
         self.assertFalse(c.residual_detected)
+        self.assertFalse(c.review_required)
         self.assertIsNone(c.stable_track_id)
         self.assertFalse(c.tracks)
         self.assertIsNone(c.image_error)

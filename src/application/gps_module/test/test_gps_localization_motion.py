@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import importlib.util
+import json
 import math
 import pathlib
 from types import SimpleNamespace
@@ -595,6 +596,13 @@ class SerialStreamCadenceTest(unittest.TestCase):
     RMC = "$GNRMC,120000.0,A,3000.0000,N,10400.0000,E,1.0,90.0,010126,,,A*00"
     HEADING = "#UNIHEADINGA,COM1;SOL_COMPUTED,NARROW_INT,0.6,90.0,0.0,0.0,0.1,0.1*00"
 
+    @staticmethod
+    def gga(body):
+        checksum = 0
+        for byte in body.encode("ascii"):
+            checksum ^= byte
+        return "${}*{:02X}".format(body, checksum)
+
     def run_stream(self, events, heading_yaw=0.0):
         node = GPS_LOCALIZATION.GpsLocalizationNode.__new__(
             GPS_LOCALIZATION.GpsLocalizationNode
@@ -607,6 +615,7 @@ class SerialStreamCadenceTest(unittest.TestCase):
         node.heading_source = "dual_antenna"
         node.handle_heading = mock.Mock()
         node.publish_fix = mock.Mock()
+        node.gga_quality_pub = mock.Mock()
         node.publish_pose_and_tf = mock.Mock()
         node.latest_wheel_twist = lambda _stamp: (0.5, 0.0)
         node.filter_position = lambda x, y, _speed: (x, y)
@@ -634,6 +643,54 @@ class SerialStreamCadenceTest(unittest.TestCase):
             )
             node.spin()
         return node, clock
+
+    def test_gga_quality_is_per_sentence_and_independent_of_position_output(self):
+        fixed = "$GNGGA,093942.70,3017.99534273,N,10423.19500868,E,4,33,0.5,436.5047,M,-42.9176,M,1.7,1943*7C"
+        floating = self.gga("GPGGA,120001,3000.0,N,10400.0,E,5,,0.7,420,M,0,M,,")
+        lost = self.gga("GNGGA,120002,,,,,0,00,99.9,,,,,,")
+        node, _ = self.run_stream([
+            (1.0, fixed), (1.01, self.RMC), (1.02, floating),
+            (1.03, self.HEADING), (1.04, lost)
+        ], heading_yaw=None)
+        reports = [json.loads(call.args[0].data)
+                   for call in node.gga_quality_pub.publish.call_args_list]
+        self.assertEqual(reports, [
+            dict(stamp=1.0, fix_quality=4, satellites=33, differential_age_s=1.7),
+            dict(stamp=1.02, fix_quality=5, satellites=None, differential_age_s=None),
+            dict(stamp=1.04, fix_quality=0, satellites=0, differential_age_s=None),
+        ])
+        self.assertEqual(node.publish_fix.call_count, 1)
+        node.publish_pose_and_tf.assert_not_called()
+        node.handle_heading.assert_called_once()
+
+    def test_bad_checksum_clears_display_without_changing_fix_parser(self):
+        fixed = self.gga("GNGGA,120000,3000.0,N,10400.0,E,4,31,0.7,420,M,0,M,0,")
+        broken = fixed.replace(",31,", ",30,")
+        node, _ = self.run_stream([(1.0, fixed), (1.1, broken)])
+        first, second = [json.loads(call.args[0].data)
+                         for call in node.gga_quality_pub.publish.call_args_list]
+        self.assertEqual(first["fix_quality"], 4)
+        self.assertEqual(first["differential_age_s"], 0.0)
+        self.assertEqual(second, dict(stamp=1.1, fix_quality=None, satellites=None,
+                                      differential_age_s=None))
+        self.assertEqual(node.publish_pose_and_tf.call_count, 2)
+
+    def test_damaged_gga_does_not_advertise_rtk(self):
+        body = "GNGGA,120000,3000.0,N,10400.0,E,4,31,0.7,420,M,0,M,1.0,"
+        valid = self.gga(body).encode("ascii")
+        damaged = [
+            valid.split(b"*")[0], valid[:-1], valid + b"0",
+            valid.replace(b",31,", b",3\xff1,"),
+            self.gga(body[:-1]).encode("ascii"),
+        ]
+        for old, new in (("3000.0", ""), ("3000.0", "3060.0"), ("10400.0", "19000.0"),
+                         (",4,", ",?,"), (",31,", ",-1,"), (",1.0,", ",-1.0,"),
+                         (",1.0,", ",NaN,"), (",1.0,", ",inf,"), ("420", "invalid")):
+            damaged.append(self.gga(body.replace(old, new)).encode("ascii"))
+        for sentence in damaged:
+            with self.subTest(sentence=sentence):
+                self.assertEqual(GPS_LOCALIZATION.parse_gga_quality(sentence),
+                                 dict(fix_quality=None, satellites=None, differential_age_s=None))
 
     def test_gga_and_rmc_at_ten_hz_do_not_backlog_heading(self):
         events = []

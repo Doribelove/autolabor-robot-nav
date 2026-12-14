@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import json
 import math
+import re
 import threading
 import time
 
@@ -11,7 +13,7 @@ import tf2_ros
 from geometry_msgs.msg import PoseStamped, TransformStamped
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import NavSatFix, NavSatStatus
-from std_msgs.msg import Float64
+from std_msgs.msg import Float64, String
 from tf.transformations import euler_from_quaternion, quaternion_from_euler
 
 
@@ -30,6 +32,59 @@ def parse_nmea_lat_lon(lat_value, lat_dir, lon_value, lon_dir):
         lon = -lon
 
     return lat, lon
+
+
+def parse_gga_quality(sentence):
+    """Read display-only GGA diagnostics from the original bytes, including no-fix rows."""
+    unknown = {"fix_quality": None, "satellites": None, "differential_age_s": None}
+    # Never accept checksum damage masked by the navigation reader's UTF-8 decoding.
+    body, _, checksum = sentence.rstrip(b"\r\n").partition(b"*")
+    if not re.fullmatch(rb"[0-9A-Fa-f]{2}", checksum) or not body.isascii():
+        return unknown
+    actual = 0
+    for byte in body[1:]:
+        actual ^= byte
+    if actual != int(checksum, 16):
+        return unknown
+
+    fields = body.split(b",")
+    if len(fields) != 15 or fields[0] not in (b"$GNGGA", b"$GPGGA"):
+        return unknown
+    quality, satellites, age = fields[6], fields[7], fields[13]
+    if len(quality) != 1 or not quality.isdigit():
+        return unknown
+    if satellites and not re.fullmatch(rb"\d{1,3}", satellites):
+        return unknown
+    if fields[1] and not re.fullmatch(rb"\d{6}(?:\.\d+)?", fields[1]):
+        return unknown
+    for value in (fields[8], age):
+        if value and not re.fullmatch(rb"\d+(?:\.\d+)?", value):
+            return unknown
+    for value in (fields[9], fields[11]):
+        if value and not re.fullmatch(rb"[+-]?\d+(?:\.\d+)?", value):
+            return unknown
+    age_s = float(age) if age else None
+    if age_s is not None and not math.isfinite(age_s):
+        return unknown
+
+    # A receiver may legitimately send empty position fields with quality zero.
+    if quality != b"0":
+        if fields[3] not in (b"N", b"S") or fields[5] not in (b"E", b"W"):
+            return unknown
+        for value, pattern, limit in (
+            (fields[2], rb"\d{4}(?:\.\d+)?", 9000),
+            (fields[4], rb"\d{5}(?:\.\d+)?", 18000),
+        ):
+            if not re.fullmatch(pattern, value):
+                return unknown
+            coord = float(value)
+            if coord > limit or coord % 100 >= 60:
+                return unknown
+    return {
+        "fix_quality": int(quality),
+        "satellites": int(satellites) if satellites else None,
+        "differential_age_s": age_s,
+    }
 
 
 def parse_gga(line):
@@ -688,6 +743,7 @@ class GpsLocalizationNode:
         self.pose_pub = rospy.Publisher(self.pose_topic, PoseStamped, queue_size=10)
         self.odom_pub = rospy.Publisher(self.odom_topic, Odometry, queue_size=10)
         self.fix_pub = rospy.Publisher(self.fix_topic, NavSatFix, queue_size=10)
+        self.gga_quality_pub = rospy.Publisher("/gps/gga_quality", String, queue_size=1, latch=False)
         self.heading_pub = rospy.Publisher(self.heading_topic, Float64, queue_size=10)
         self.tf_broadcaster = tf2_ros.TransformBroadcaster()
 
@@ -1243,7 +1299,16 @@ class GpsLocalizationNode:
         next_publish_sec = None
         previous_sample_sec = None
         while not rospy.is_shutdown():
-            raw = self.ser.readline().decode("utf-8", errors="ignore").strip()
+            sentence = self.ser.readline()
+            raw = sentence.decode("utf-8", errors="ignore").strip()
+            # Independent of fix validity, position throttling and heading quality.
+            if raw.startswith(("$GNGGA", "$GPGGA")):
+                quality = parse_gga_quality(sentence)
+                quality["stamp"] = rospy.Time.now().to_sec()
+                try:
+                    self.gga_quality_pub.publish(String(data=json.dumps(quality, allow_nan=False)))
+                except rospy.ROSException as exc:
+                    rospy.logwarn_throttle(5.0, "GGA diagnostics unavailable: %s", exc)
             heading = parse_uniheadinga(raw)
             if heading is not None:
                 self.handle_heading(heading, rospy.Time.now())

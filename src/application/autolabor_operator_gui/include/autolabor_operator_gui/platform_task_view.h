@@ -5,10 +5,38 @@
 #include <QWidget>
 
 class QLabel;
+class QPushButton;
 class QTreeWidget;
 
 namespace autolabor_operator_gui
 {
+class CancelFodRow : public QWidget
+{
+public:
+  explicit CancelFodRow(QWidget* parent = nullptr);
+  QPushButton* button() const { return button_; }
+  void refresh(const QJsonObject& platform, bool fresh, bool request_pending, double session_start_ns);
+  QJsonObject takeSelection();
+  void requestFailed() { submitted_ = {}; }
+
+private:
+  QPushButton* button_;
+  QLabel* status_;
+  QJsonObject current_, pressed_, submitted_;
+};
+
+class ReturnHomeRow : public QWidget
+{
+public:
+  explicit ReturnHomeRow(QWidget* parent = nullptr);
+  QPushButton* button() const { return button_; }
+  void refresh(const QJsonObject& platform, bool fresh, bool request_pending, const QString& distance);
+
+private:
+  QPushButton* button_;
+  QLabel* status_;
+};
+
 class PlatformTaskView : public QWidget
 {
 public:

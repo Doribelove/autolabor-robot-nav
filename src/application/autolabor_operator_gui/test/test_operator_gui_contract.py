@@ -20,6 +20,42 @@ ALL_IN_ONE_TEXT = ALL_IN_ONE.read_text(encoding="utf-8")
 
 
 class OperatorGuiContractTest(unittest.TestCase):
+    def test_remote_return_is_only_a_manual_group_command(self):
+        page = GUI_SOURCE.split("QWidget* MainWindow::buildRabbitPage()", 1)[1].split(
+            "QWidget* MainWindow::buildTestPage()", 1
+        )[0]
+        self.assertIn("new ReturnHomeRow(recovery)", page)
+        self.assertIn("recovery_layout->addWidget(platform_return_home_)", page)
+        self.assertEqual(GUI_SOURCE.count('requestFodGroup(QStringLiteral("return_home")'), 1)
+        self.assertRegex(
+            page, r'connect\(platform_return_home_->button\(\), &QPushButton::clicked, this, '
+                  r'\[this\]\(\) \{\s*requestFodGroup\(QStringLiteral\("return_home"\)\);\s*\}\);'
+        )
+        self.assertIn('requestFodGroup(QStringLiteral("cancel"))', page)
+        self.assertIn("platform_first_start_->setEnabled(can_request && !manual_return", GUI_SOURCE)
+
+    def test_fod102_recording_profile(self):
+        topics = (PACKAGE_ROOT / "config" / "fod102_recovery_topics.txt").read_text(
+            encoding="utf-8"
+        ).splitlines()
+        self.assertEqual(len(topics), len(set(topics)))
+        for topic in topics:
+            self.assertRegex(topic, r"^/[A-Za-z0-9_/]+$")
+        expected = {
+            "/fod_camera/image_raw/compressed", "/fod_camera/camera_info",
+            "/fod/detections", "/fod_vision/person_risk", "/fod_overview/markers",
+            "/fod_visual_servo/status", "/fod_navigation_mode/verification/status",
+            "/gps/fix", "/gps/heading", "/gps/gga_quality", "/gps/long_range/status",
+            "/fod_platform/inbox", "/fod_platform/task_status", "/fod_platform/status",
+            "/cmd_vel", "/m2_driver/chassis_info", "/tf", "/tf_static", "/scan",
+        }
+        self.assertFalse(expected.difference(topics))
+        self.assertFalse({"/fod_camera/image_raw", "/fod/debug/image", "/livox/lidar"}
+                         .intersection(topics))
+        self.assertTrue(os.access(str(WORKSPACE_ROOT / "scripts" / "record_rosbag.sh"), os.X_OK))
+        root = ElementTree.parse(str(PACKAGE_ROOT / "package.xml")).getroot()
+        self.assertIn("rosbag", {item.text for item in root.findall("exec_depend")})
+
     def test_embedded_rviz_has_2d_navigation_goal_tool(self):
         tools = RVIZ_CONFIG[RVIZ_CONFIG.index("  Tools:") :]
         self.assertIn("- Class: rviz/SetGoal", tools)

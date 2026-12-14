@@ -60,6 +60,9 @@ class GoalMatchingTest(unittest.TestCase):
         n.fod_gps_point, n.fod_reference_goal = None, None
         n.fod_approach_started = False
         n.gps_pose, n.gps_origin = (0., 0., 'camera_init'), (30.3, 104.3, 0.)
+        n.gps_pose_yaw, n.latest_linear_x = 0., 0.
+        n.latest_odom_receipt, n.odom_timeout_sec = MODE.time.monotonic(), .6
+        n.arbiter = MODE.CommandArbiter(.5)
         n.gps_route = dict(active=True, paused=False, route_id='original',
                            frame_id='camera_init', final_x=4.2, final_y=0.)
         n.recovery_generation, n.recovery_radius_m = 0, 10.
@@ -169,6 +172,38 @@ class GoalMatchingTest(unittest.TestCase):
             n._gps_route_cb(String(data=json.dumps(dict(n.gps_route, route_id='new'))))
             self.assertEqual(output(1.2, .4), (1.2, .4))
 
+    def test_airpot_main_first_frame_uses_range_not_heading_or_image_centre(self):
+        n = self.node
+        n._new_verification(grouped=True)
+        n._recovery_distance_locked.return_value = 4.49
+        n.gps_pose_yaw = math.radians(110.)
+        n.latest_linear_x = -.15
+        n.arbiter.update(MODE.GPS_SOURCE, -.25, 0., MODE.time.monotonic())
+        self.feed([observation(11, x=3.), observation(12, x=2., y=1.)], 1.)
+        self.assertEqual(n._group_handoff_target_locked().track_id, 12)
+        self.assertIsNone(n.fod_gps_point)
+        n.gps_pose_yaw = math.pi
+        self.feed([], 1.1)
+        self.assertEqual(n._group_handoff_target_locked().track_id, 12)
+        self.assertTrue(n.fod_approach_started)
+
+    def test_airpot_main_prepares_sweep_on_entry_without_a_frontal_box(self):
+        n = self.node
+        n._new_verification(grouped=True)
+        del n._maybe_start_recovery
+        n.gps_pose_yaw = math.pi
+        n.shutdown_event = threading.Event()
+        n.sweep_start_requested = n.proximity_worker_started = False
+        with mock.patch.object(MODE.threading, 'Thread') as worker:
+            n._recovery_distance_locked.return_value = 4.51
+            n._maybe_start_recovery()
+            worker.assert_not_called()
+            n._recovery_distance_locked.return_value = 4.49
+            n._maybe_start_recovery()
+            worker.assert_called_once()
+            self.assertTrue(n.fod_approach_started)
+            self.assertFalse(n._has_fod_locked())
+
     def test_group_first_frame_holds_gps_and_hands_same_target_to_servo(self):
         n = self.node
         n._new_verification(grouped=True)
@@ -221,8 +256,13 @@ class GoalMatchingTest(unittest.TestCase):
         self.assertEqual(params['/fod_visual_servo/preferred_track_id'], 7)
         self.assertEqual(params['/fod_visual_servo/preferred_target']['track_id'], 7)
         self.assertEqual(params['/fod_visual_servo/recovery_reference_goal']['route_id'], 'original')
+        reference = params['/fod_visual_servo/recovery_reference_goal']
+        self.assertTrue(reference['airpot_main_handoff'])
+        self.assertNotIn('central_only', reference)
+        self.assertNotIn('allow_group_search', reference)
 
         vis = self.handoff_servo(params)
+        vis._group_candidates = mock.Mock(side_effect=AssertionError('unexpected extra pickup screen'))
         self.assertEqual(vis.machine.config.acquire_frames, 1)
         self.assertEqual(vis.machine_config.acquire_frames, 3)
         self.feed_servo(vis, 1, ())
@@ -339,8 +379,7 @@ class GoalMatchingTest(unittest.TestCase):
 
     def test_group_timeout_keeps_last_nonempty_rejection_in_verification(self):
         n = self.node
-        n.group_profile, n.group_visual_engaged = True, False
-        n.verification = MODE.RecoveryVerification()
+        n.verification = n._new_verification(grouped=True)
         n.group_goal_wait_started, n.group_goal_wait_route_id = 100., 'original'
         n.transition_timeout_sec, n.proximity_worker_started = 12., False
         n.gps_route['final_x'] = 8.2

@@ -1,4 +1,6 @@
 #include <autolabor_operator_gui/main_window.h>
+#include <autolabor_operator_gui/full_bag_panel.h>
+#include <autolabor_operator_gui/pickup_notice.h>
 #include <autolabor_operator_gui/platform_message_panel.h>
 #include <autolabor_operator_gui/platform_task_view.h>
 #include <autolabor_operator_gui/sweep_panel.h>
@@ -7,9 +9,13 @@
 #include <hikrobot_mvs_camera/GetImagingControls.h>
 #include <hikrobot_mvs_camera/SetImagingControls.h>
 #include <rviz/visualization_frame.h>
+#include <rviz/visualization_manager.h>
+#include <tf2_ros/buffer.h>
+#include <autolabor_operator_gui/overview_map.h>
 #include <autolabor_operator_gui/gps_map_panel.h>
 #include <autolabor_gps_keepout/KeepoutCommand.h>
 
+#include <geometry_msgs/Twist.h>
 #include <ros/master.h>
 #include <ros/package.h>
 #include <sensor_msgs/image_encodings.h>
@@ -79,6 +85,7 @@ const char* const kDirectFodModeService =
 
 struct ModeStatusView
 {
+  QJsonObject details;
   bool valid = false;
   bool gps_paused = false;
   bool remote_paused = false;
@@ -117,6 +124,8 @@ QString statusColor(MainWindow::Health health)
       return QStringLiteral("#20b47a");
     case MainWindow::Health::Warning:
       return QStringLiteral("#e5a93d");
+    case MainWindow::Health::Limited:
+      return QStringLiteral("#ff9248");
     case MainWindow::Health::Bad:
       return QStringLiteral("#e45b61");
     case MainWindow::Health::Idle:
@@ -133,6 +142,8 @@ QString statusBackground(MainWindow::Health health)
       return QStringLiteral("#173e36");
     case MainWindow::Health::Warning:
       return QStringLiteral("#473c27");
+    case MainWindow::Health::Limited:
+      return QStringLiteral("#4b3124");
     case MainWindow::Health::Bad:
       return QStringLiteral("#4a2d34");
     case MainWindow::Health::Idle:
@@ -175,6 +186,7 @@ ModeStatusView parseModeStatus(const std::string& json)
   if (error.error != QJsonParseError::NoError || !document.isObject())
     return result;
   const QJsonObject object = document.object();
+  result.details = object;
   result.valid = true;
   result.gps_paused = object.value(QStringLiteral("gps_paused")).toBool(false);
   result.remote_paused = object.value(QStringLiteral("remote_paused")).toBool(false);
@@ -276,6 +288,14 @@ MainWindow::~MainWindow()
 
 void MainWindow::closeEvent(QCloseEvent* event)
 {
+  if (full_bag_->busy())
+  {
+    // Keep the event loop alive while the recorder drains its buffer and closes the index.
+    event->ignore();
+    close_after_recording_ = true;
+    full_bag_->stop();
+    return;
+  }
   if (recorder_.state() != QProcess::NotRunning)
   {
     recorder_.terminate();
@@ -316,6 +336,8 @@ void MainWindow::buildUi()
     QPushButton:pressed { background: #1d4d71; }
     QPushButton:disabled { background: #293442; color: #6f7b8a; border-color: #3a4655; }
     QPushButton#dangerButton { background: #813a42; border-color: #b34d57; }
+    QPushButton#cancelCurrentFod:enabled { background: #813a42; border-color: #b34d57; }
+    QPushButton#cancelCurrentFod:pressed { background: #67262f; }
     QPushButton#visionButton { background: #94621f; border-color: #c98a32; }
     QPushButton#recordButton { background: #74425d; border-color: #a25b80; }
     QDoubleSpinBox, QLineEdit { background: #0d141d; color: #edf3fa; border: 1px solid #405067; border-radius: 5px; min-height: 38px; padding: 2px 8px; font-size: 12pt; }
@@ -343,11 +365,23 @@ void MainWindow::buildUi()
   title_layout->setSpacing(20);
   auto* title = new QLabel(QStringLiteral("AUTOLABOR  操作与诊断台"), title_box);
   title->setObjectName(QStringLiteral("appTitle"));
-  auto* subtitle = new QLabel(QStringLiteral("GPS NAVIGATION · FIELD TEST CONSOLE"), title_box);
-  subtitle->setObjectName(QStringLiteral("appSubtitle"));
   title_layout->addWidget(title);
-  title_layout->addWidget(subtitle);
-  title_layout->addStretch();
+  // Reuse the existing title row so live diagnostics do not shrink the camera preview.
+  auto* pickup = new QLabel(title_box);
+  values_["pickup_notice"] = pickup;
+  pickup->setObjectName(QStringLiteral("appSubtitle"));
+  pickup->setTextFormat(Qt::PlainText);
+  pickup->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+  pickup->setAccessibleName(QStringLiteral("相机回收提示"));
+  if (!platform_panel_only_ && !direct_panel_only_)
+    title_layout->addWidget(pickup, 1);
+  else
+    title_layout->addStretch();
+  auto* steering = new QLabel(QStringLiteral("转向自检 · 等待数据"), title_box);
+  steering->setTextFormat(Qt::PlainText);
+  steering->setAccessibleName(QStringLiteral("转向自检"));
+  values_["steering_check"] = steering;
+  title_layout->addWidget(steering);
   top_layout->addWidget(title_box);
 
   auto* cards_layout = new QHBoxLayout();
@@ -365,6 +399,11 @@ void MainWindow::buildUi()
   top_layout->addLayout(cards_layout);
 
   root->addWidget(top_bar);
+  if (platform_panel_only_ || direct_panel_only_)
+  {
+    root->addWidget(pickup);
+    pickup->hide();
+  }
 
   tabs_ = new QTabWidget(central);
   tabs_->setTabPosition(QTabWidget::North);
@@ -438,6 +477,19 @@ QFrame* MainWindow::createStatusCard(const QString& key, const QString& title)
   layout->addWidget(detail);
   status_cards_[key] = { frame, state, detail };
   setStatus(key, Health::Idle, QStringLiteral("未连接"), QStringLiteral("等待数据"));
+  // Reserve space for both lines before the first message, so a change of fix
+  // quality or link state never truncates the unit or shifts adjacent cards.
+  if (key == "gnss" || key == "rabbit")
+  {
+    state->ensurePolished();
+    detail->ensurePolished();
+    const bool gnss = key == "gnss";
+    const int labelWidth = state->fontMetrics().horizontalAdvance(
+        gnss ? QStringLiteral("RTK 浮点解") : QStringLiteral("状态过期"));
+    const int detailWidth = detail->fontMetrics().horizontalAdvance(
+        gnss ? QStringLiteral("99星 · 差分999.9 s") : QStringLiteral("102 · 上报中"));
+    frame->setMinimumWidth(std::max(labelWidth, detailWidth) + 32);
+  }
   return frame;
 }
 
@@ -494,7 +546,25 @@ QWidget* MainWindow::buildOverviewPage()
   rviz_placeholder_->setStyleSheet(
       QStringLiteral("background:#0b1119;border:1px solid #2b3a4e;border-radius:8px;"
                      "color:#718096;font-size:14pt;"));
-  rviz_layout_->addWidget(rviz_placeholder_);
+  rviz_layout_->addWidget(rviz_placeholder_,1);
+  map_key_=new QWidget(rviz_host_);
+  auto* key_layout=new QHBoxLayout(map_key_);
+  key_layout->setContentsMargins(10,5,10,5);
+  map_key_->setStyleSheet(QStringLiteral(
+      "QWidget {background:#111e2c;color:#c9d6e4;font-size:11pt;}"
+      "QCheckBox::indicator {width:14px;height:14px;border:1px solid #7291ad;border-radius:3px;}"
+      "QCheckBox::indicator:checked {background:#36dfc6;border-color:#8cffef;}"));
+  map_caption_=new QLabel(map_key_);
+  map_caption_->setTextFormat(Qt::RichText);
+  map_caption_->setWordWrap(true);
+  map_caption_->setMinimumWidth(0);
+  map_caption_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+  key_layout->addWidget(map_caption_,1);
+  show_library_=new QCheckBox(QStringLiteral("点库"),map_key_);
+  show_library_->setToolTip(QStringLiteral("叠加已保存的 FOD 坐标，灰色小点仅供参考"));
+  key_layout->addWidget(show_library_);
+  rviz_layout_->addWidget(map_key_);
+  map_key_->hide();
   rviz_host_->setMinimumWidth(600);
   splitter->addWidget(rviz_host_);
 
@@ -661,6 +731,8 @@ QWidget* MainWindow::buildGpsPage()
   position_layout->addWidget(createMetricRow(QStringLiteral("海拔"), &values_["gps_alt"],
                                              QStringLiteral("m")));
   position_layout->addWidget(createMetricRow(QStringLiteral("定位状态"), &values_["gps_fix_status"]));
+  position_layout->addWidget(createMetricRow(QStringLiteral("参与解算卫星"), &values_["gps_satellites"]));
+  position_layout->addWidget(createMetricRow(QStringLiteral("差分龄期"), &values_["gps_correction_age"]));
   position_layout->addWidget(createMetricRow(QStringLiteral("协方差水平 σ"), &values_["gps_sigma"],
                                              QStringLiteral("m")));
   position_layout->addWidget(createMetricRow(QStringLiteral("消息年龄"), &values_["gps_age"]));
@@ -827,7 +899,7 @@ QWidget* MainWindow::buildRabbitPage()
   grid->setHorizontalSpacing(16);
   grid->setVerticalSpacing(16);
 
-  auto* connection = new QGroupBox(QStringLiteral("RabbitMQ 连接"), diagnostics);
+  auto* connection = new QGroupBox(QStringLiteral("旧版 RabbitMQ 目标桥接（可选）"), diagnostics);
   auto* connection_layout = new QVBoxLayout(connection);
   connection_layout->addWidget(createMetricRow(QStringLiteral("连接状态"), &values_["rabbit_state"]));
   connection_layout->addWidget(createMetricRow(QStringLiteral("Broker"), &values_["rabbit_broker"]));
@@ -903,6 +975,17 @@ QWidget* MainWindow::buildRabbitPage()
   detector_controls->addWidget(platform_detector_toggle_);
   detector_controls->addWidget(createMetricRow(QStringLiteral("平台 → FOD-102"), &values_["platform_detector_queue"]), 1);
   recovery_layout->addLayout(detector_controls);
+  platform_cancel_fod_ = new CancelFodRow(recovery);
+  connect(platform_cancel_fod_->button(), &QPushButton::clicked, this, [this]() {
+    const auto selection = platform_cancel_fod_->takeSelection();
+    if (!selection.isEmpty()) requestFodGroup(QStringLiteral("cancel_fod"), selection);
+  });
+  recovery_layout->addWidget(platform_cancel_fod_);
+  platform_return_home_ = new ReturnHomeRow(recovery);
+  connect(platform_return_home_->button(), &QPushButton::clicked, this, [this]() {
+    requestFodGroup(QStringLiteral("return_home"));
+  });
+  recovery_layout->addWidget(platform_return_home_);
   platform_work_ = new PlatformTaskView(QStringLiteral("等待 102 的任务队列"), recovery);
   recovery_layout->addWidget(platform_work_, 1);
   diagnostic_layout->addWidget(createMetricRow(QStringLiteral("目标距当前位置（直线）"), &values_["platform_target_distance"]));
@@ -1140,12 +1223,11 @@ QWidget* MainWindow::buildVisionPage()
       createMetricRow(QStringLiteral("本次单个目标"), &values_["vision_selected_target"]));
   mode_layout->addWidget(
       createMetricRow(QStringLiteral("状态原因"), &values_["vision_mode_reason"]));
-  auto* verification_note = new QLabel(QStringLiteral("回收完成后自动倒退 1.5 m，并停车复查 1 秒"), mode);
+  auto* verification_note = new QLabel(QStringLiteral("分组回收倒退 1 m，普通回收倒退 1.5 m，停车复查 1 秒"), mode);
   verification_note->setObjectName(QStringLiteral("recoveryVerification"));
   verification_note->setWordWrap(true);
-  verification_note->setToolTip(QStringLiteral("停清扫并收杆后，以 0.25 m/s 倒退 1.5 米；停车观察 1 秒。"
-      "同一 FOD 连续至少 5 帧且持续至少 0.3 秒才计残留；1～4 帧闪检不判失败。"
-      "有效相机复查通过且机构收尾确认后上报完成，不能代替实物入仓确认。"));
+  verification_note->setToolTip(QStringLiteral("停清扫并收杆后倒退，停车观察 1 秒。分组复查时，黄色实线标出中央区域，浅蓝虚线标出两侧提示范围。"
+      "同一 FOD 连续至少 5 帧且持续至少 0.3 秒才计稳定检测。复查结果不能代替实物入仓确认。"));
   mode_layout->addWidget(verification_note);
   fod_start_button_ = new QPushButton(QStringLiteral("启动相机控制回收"), mode);
   fod_start_button_->setObjectName(QStringLiteral("visionButton"));
@@ -1253,6 +1335,15 @@ QWidget* MainWindow::buildLogPage()
   auto* page = new QWidget(this);
   auto* root = new QVBoxLayout(page);
   root->setContentsMargins(18, 14, 18, 14);
+  full_bag_ = new FullBagPanel(page);
+  root->addWidget(full_bag_);
+  root->addWidget(createMetricRow(QStringLiteral("转向自检"), &values_["steering_detail"]));
+  connect(full_bag_, &FullBagPanel::operationEvent, this, &MainWindow::appendEvent);
+  connect(full_bag_, &FullBagPanel::settled, this, [this]() {
+    recorder_error_ = false;  // An older mode1 error must not mask this recording's result.
+    if (close_after_recording_)
+      QTimer::singleShot(0, this, &QWidget::close);
+  });
   auto* explanation = new QTextBrowser(page);
   explanation->setHtml(QStringLiteral(
       "<h2>操作台运行原则</h2>"
@@ -1322,6 +1413,10 @@ void MainWindow::requestMasterProbe()
       result.has_origin = true;
       result.origin_latitude = latitude;
       result.origin_longitude = longitude;
+      double yaw = 0., degrees = 0.;
+      ros::param::get("/gps_long_range_goal_manager/yaw_offset",yaw);
+      ros::param::get("/gps_long_range_goal_manager/yaw_offset_deg",degrees);
+      result.map_yaw = yaw + degrees*kPi/180.;
     }
     return result;
   }));
@@ -1339,6 +1434,7 @@ void MainWindow::handleMasterProbeFinished()
   has_origin_ = result.has_origin;
   origin_latitude_ = result.origin_latitude;
   origin_longitude_ = result.origin_longitude;
+  map_yaw_ = result.map_yaw;
 
   if (restored)
   {
@@ -1359,7 +1455,7 @@ void MainWindow::handleMasterProbeFinished()
       rviz_placeholder_->setStyleSheet(
           QStringLiteral("background:#0b1119;border:1px solid #2b3a4e;border-radius:8px;"
                          "color:#718096;font-size:14pt;"));
-      rviz_layout_->addWidget(rviz_placeholder_);
+      rviz_layout_->insertWidget(0,rviz_placeholder_,1);
     }
     appendEvent(QStringLiteral("ROS master 已连接，正在注册界面订阅与发布接口。"));
     setupRosInterfaces();
@@ -1397,6 +1493,13 @@ void MainWindow::setupRosInterfaces()
   node_->param<std::string>("rviz_config", rviz_config_path_, default_rviz);
 
   fix_subscriber_ = node_->subscribe("/gps/fix", 10, &MainWindow::fixCallback, this);
+  gga_subscriber_ = node_->subscribe<std_msgs::String>(
+      "/gps/gga_quality", 1, [this](const std_msgs::String::ConstPtr& msg) {
+        const auto quality = QJsonDocument::fromJson(QByteArray::fromStdString(msg->data)).object();
+        std::lock_guard<std::mutex> lock(snapshot_mutex_);
+        telemetry_.gga_quality = quality;
+        telemetry_.gga_received_at = ros::WallTime::now();
+      });
   heading_subscriber_ = node_->subscribe("/gps/heading", 10, &MainWindow::headingCallback, this);
   odom_subscriber_ = node_->subscribe("/gps/odom", 20, &MainWindow::odomCallback, this);
   error_current_subscriber_ =
@@ -1412,6 +1515,23 @@ void MainWindow::setupRosInterfaces()
   error_summary_subscriber_ =
       node_->subscribe("/gps/static_error/summary", 10, &MainWindow::errorSummaryCallback, this);
   can_subscriber_ = node_->subscribe("/canbus_msg", 100, &MainWindow::canCallback, this);
+  const auto subscribeWheel = [this](const char* topic, SteeringSample SteeringInput::*field,
+                                     double scale) {
+    return node_->subscribe<std_msgs::Float64>(topic, 1,
+        [this, field, scale](const std_msgs::Float64::ConstPtr& msg) {
+          std::lock_guard<std::mutex> lock(snapshot_mutex_);
+          telemetry_.steering.*field = {msg->data * scale, ros::SteadyTime::now().toSec()};
+        });
+  };
+  steering_angle_subscriber_ = subscribeWheel("/m2_driver/wheel_angle", &SteeringInput::angle, 180.0 / kPi);
+  steering_left_subscriber_ = subscribeWheel("/m2_driver/left_wheel_vel", &SteeringInput::left, 1.0);
+  steering_right_subscriber_ = subscribeWheel("/m2_driver/right_wheel_vel", &SteeringInput::right, 1.0);
+  steering_command_subscriber_ = node_->subscribe<geometry_msgs::Twist>(
+      "/cmd_vel", 1, [this](const geometry_msgs::Twist::ConstPtr& msg) {
+        std::lock_guard<std::mutex> lock(snapshot_mutex_);
+        telemetry_.steering.linear = {msg->linear.x, ros::SteadyTime::now().toSec()};
+        telemetry_.steering.angular = msg->angular.z;
+      });
   scan_subscriber_ = node_->subscribe("/scan", 10, &MainWindow::scanCallback, this);
   navigation_subscriber_ =
       node_->subscribe("/move_base/status", 10, &MainWindow::navigationCallback, this);
@@ -1440,6 +1560,15 @@ void MainWindow::setupRosInterfaces()
   diagnostics_subscriber_ =
       node_->subscribe("/diagnostics", 30, &MainWindow::diagnosticsCallback, this);
 
+  if (enable_rviz_ && !platform_panel_only_ && !direct_panel_only_ &&
+      rviz_config_path_.find("operator_indoor.rviz")==std::string::npos) {
+    camera_info_subscriber_ = node_->subscribe<sensor_msgs::CameraInfo>(
+        "/fod_camera/camera_info",1,[this](const sensor_msgs::CameraInfo::ConstPtr& info) {
+          std::lock_guard<std::mutex> lock(snapshot_mutex_);
+          telemetry_.camera_info=info;
+        });
+    overview_publisher_=node_->advertise<visualization_msgs::MarkerArray>("/fod_overview/markers",1);
+  }
   goal_publisher_ = node_->advertise<sensor_msgs::NavSatFix>("/gps/goal_fix", 10, false);
   cancel_publisher_ = node_->advertise<actionlib_msgs::GoalID>("/move_base/cancel", 10, false);
   error_reset_publisher_ = node_->advertise<std_msgs::Empty>("/gps/static_error/reset", 1, false);
@@ -1484,13 +1613,15 @@ void MainWindow::setupEmbeddedRviz()
     // Attach and expose the final host before Ogre captures its native X11
     // window. Initializing a hidden, unattached frame can leave the embedded
     // viewport black even though standalone RViz and the ROS data work.
-    rviz_layout_->addWidget(rviz_frame_);
+    rviz_layout_->insertWidget(0,rviz_frame_,1);
     rviz_frame_->show();
     rviz_initialized_ = true;  // initialize() processes Qt events.
     rviz_layout_->activate();
     (void)rviz_frame_->winId();
     QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
     rviz_frame_->initialize(QString::fromStdString(rviz_config_path_));
+    if (rviz_frame_->getManager())
+      overview_tf_=rviz_frame_->getManager()->getTF2BufferPtr();
     bool found_left_dock = false;
     for (QDockWidget* dock : rviz_frame_->findChildren<QDockWidget*>())
     {
@@ -1557,6 +1688,7 @@ void MainWindow::shutdownRosInterfaces()
 {
   ros_interfaces_ready_ = false;
   fix_subscriber_.shutdown();
+  gga_subscriber_.shutdown();
   heading_subscriber_.shutdown();
   odom_subscriber_.shutdown();
   error_current_subscriber_.shutdown();
@@ -1566,12 +1698,28 @@ void MainWindow::shutdownRosInterfaces()
   error_std_y_subscriber_.shutdown();
   error_summary_subscriber_.shutdown();
   can_subscriber_.shutdown();
+  steering_angle_subscriber_.shutdown();
+  steering_left_subscriber_.shutdown();
+  steering_right_subscriber_.shutdown();
+  steering_command_subscriber_.shutdown();
+  steering_check_ = SteeringCheck();
   scan_subscriber_.shutdown();
   navigation_subscriber_.shutdown();
   rabbit_status_subscriber_.shutdown();
   platform_status_subscriber_.shutdown();
   platform_inbox_subscriber_.shutdown();
   remote_target_subscriber_.shutdown();
+  overview_publisher_.shutdown();
+  overview_tf_.reset();
+  previous_markers_.clear();
+  camera_info_subscriber_.shutdown();
+  {
+    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    telemetry_.steering = {};
+    telemetry_.camera_info.reset();
+    telemetry_.gga_quality = {};
+    telemetry_.gga_received_at = ros::WallTime();
+  }
   camera_image_subscriber_.shutdown();
   debug_image_subscriber_.shutdown();
   detections_subscriber_.shutdown();
@@ -1719,9 +1867,11 @@ void MainWindow::cameraImageCallback(const sensor_msgs::Image::ConstPtr& msg)
     const bool debug_is_fresh = telemetry_.debug_image_received &&
                                 !telemetry_.debug_image.isNull() &&
                                 wallAge(telemetry_.debug_image_received_at) <= 1.0;
-    if (!debug_is_fresh &&
+    const bool review = !telemetry_.raw_review_started_at.isZero() &&
+                        wallAge(telemetry_.mode_status_received_at) <= kFreshModeSeconds;
+    if ((!debug_is_fresh || review) &&
         (last_raw_preview_conversion_.isZero() ||
-         (now - last_raw_preview_conversion_).toSec() >= 0.03))
+         (now - last_raw_preview_conversion_).toSec() >= (debug_is_fresh ? 0.10 : 0.03)))
     {
       last_raw_preview_conversion_ = now;
       convert_preview = true;
@@ -1743,8 +1893,6 @@ void MainWindow::debugImageCallback(const sensor_msgs::Image::ConstPtr& msg)
   bool convert_preview = false;
   {
     std::lock_guard<std::mutex> lock(snapshot_mutex_);
-    telemetry_.debug_image_received = true;
-    telemetry_.debug_image_received_at = now;
     if (last_debug_preview_conversion_.isZero() ||
         (now - last_debug_preview_conversion_).toSec() >= 0.03)
     {
@@ -1759,6 +1907,8 @@ void MainWindow::debugImageCallback(const sensor_msgs::Image::ConstPtr& msg)
     return;
   std::lock_guard<std::mutex> lock(snapshot_mutex_);
   telemetry_.debug_image = preview;
+  telemetry_.debug_image_received = true;
+  telemetry_.debug_image_received_at = now;
 }
 
 void MainWindow::detectionsCallback(
@@ -1794,10 +1944,17 @@ void MainWindow::modeStateCallback(const std_msgs::String::ConstPtr& msg)
 
 void MainWindow::modeStatusCallback(const std_msgs::String::ConstPtr& msg)
 {
+  const bool review = needsRawReview(QJsonDocument::fromJson(QByteArray::fromStdString(msg->data)).object());
   std::lock_guard<std::mutex> lock(snapshot_mutex_);
+  const auto now = ros::WallTime::now();
+  if (!review)
+    telemetry_.raw_review_started_at = ros::WallTime();
+  else if (telemetry_.raw_review_started_at.isZero() ||
+           wallAge(telemetry_.mode_status_received_at) > kFreshModeSeconds)
+    telemetry_.raw_review_started_at = now;
   telemetry_.mode_status_received = true;
   telemetry_.mode_status = msg->data;
-  telemetry_.mode_status_received_at = ros::WallTime::now();
+  telemetry_.mode_status_received_at = now;
 }
 
 void MainWindow::visualStateCallback(const std_msgs::String::ConstPtr& msg)
@@ -1954,6 +2111,8 @@ void MainWindow::refreshCameraPreview()
     data.raw_preview = telemetry_.raw_preview;
     data.raw_preview_received_at = telemetry_.raw_preview_received_at;
     data.mode_status = telemetry_.mode_status;
+    data.mode_status_received_at = telemetry_.mode_status_received_at;
+    data.raw_review_started_at = telemetry_.raw_review_started_at;
   }
   const bool debug_preview_fresh = !data.debug_image.isNull() &&
                                    wallAge(data.debug_image_received_at) <=
@@ -1973,10 +2132,13 @@ void MainWindow::refreshCameraPreview()
     selected_preview = data.raw_preview;
     preview_source = QStringLiteral("相机原图 /fod_camera/image_raw");
   }
+  const bool fresh_mode = wallAge(data.mode_status_received_at) <= kFreshModeSeconds;
   const QJsonObject recovery = QJsonDocument::fromJson(QByteArray::fromStdString(data.mode_status)).object();
   const QJsonArray inspection_roi = recovery.value("verification_roi").toArray();
-  if (!selected_preview.isNull() && recovery.value("group_profile").toBool() && inspection_roi.size() == 4)
-  {
+  const auto draw_boundaries = [&]() {
+    if (selected_preview.isNull() || !fresh_mode || !recovery.value("group_profile").toBool() ||
+        inspection_roi.size() != 4)
+      return;
     selected_preview = selected_preview.copy();
     QPainter painter(&selected_preview);
     painter.setPen(QPen(QColor(255, 215, 30), 3));
@@ -1984,14 +2146,89 @@ void MainWindow::refreshCameraPreview()
     const double y = inspection_roi[1].toDouble()*selected_preview.height();
     painter.drawRect(QRectF(x, y, (inspection_roi[2].toDouble()-inspection_roi[0].toDouble())*selected_preview.width(),
                           (inspection_roi[3].toDouble()-inspection_roi[1].toDouble())*selected_preview.height()));
-    painter.drawText(QPointF(x+5, y-8), QStringLiteral("INSPECTION AREA"));
-  }
+    painter.drawText(QPointF(x+5, y-8), QStringLiteral("中央复查区"));
+    const auto side = recovery.value("verification_side_roi").toArray();
+    if (side.size() == 4 && side[0].toDouble(-1.) >= 0. && side[2].toDouble(2.) <= 1. &&
+        side[0].toDouble() < inspection_roi[0].toDouble() && side[2].toDouble() > inspection_roi[2].toDouble())
+    {
+      painter.setPen(QPen(QColor(117, 224, 255), 2, Qt::DashLine));
+      painter.drawRect(QRectF(side[0].toDouble()*selected_preview.width(), side[1].toDouble()*selected_preview.height(),
+                              (side[2].toDouble()-side[0].toDouble())*selected_preview.width(),
+                              (side[3].toDouble()-side[1].toDouble())*selected_preview.height()));
+    }
+  };
+  const bool review = fresh_mode && !data.raw_review_started_at.isZero();
+  if (!review || overview_camera_preview_->isVisible())
+    draw_boundaries();
   updateImageLabel(overview_camera_preview_, selected_preview,
                    QStringLiteral("等待相机或 YOLO11 新鲜画面"));
+  if (review)
+  {
+    const auto frame = reviewPreview(data.raw_preview, wallAge(data.raw_preview_received_at),
+                                     data.debug_image, wallAge(data.debug_image_received_at),
+                                     wallAge(data.raw_review_started_at));
+    selected_preview = frame.image;
+    preview_source = frame.source;
+    if (vision_camera_preview_->isVisible())
+      draw_boundaries();
+  }
   updateImageLabel(vision_camera_preview_, selected_preview,
-                   QStringLiteral("等待 /fod/debug/image 或 /fod_camera/image_raw"));
+                   review ? preview_source : QStringLiteral("等待 /fod/debug/image 或 /fod_camera/image_raw"));
   values_["vision_image_source"]->setText(preview_source);
 
+}
+
+void MainWindow::refreshOverviewMap(const TelemetrySnapshot& data, const QJsonObject& platform,
+                                    const QJsonObject& selectedGroup)
+{
+  auto tf=overview_tf_.lock();
+  const bool enabled=master_online_ && ros_interfaces_ready_ && overview_publisher_ &&
+                     rviz_initialized_ && tf;
+  map_key_->setVisible(enabled);
+  if (!enabled) return;
+  OverviewInput input;
+  input.haveOrigin=has_origin_;
+  input.latitude=origin_latitude_;
+  input.longitude=origin_longitude_;
+  input.mapYaw=map_yaw_;
+  if (data.odom_received && wallAge(data.odom_received_at)<1.) input.odom=&data.odom;
+  input.camera=data.camera_info.get();
+  geometry_msgs::TransformStamped mount;
+  if (input.camera && !input.camera->header.frame_id.empty()) {
+    try {
+      // Reuse RViz's TF cache. This lookup never waits on a ROS callback.
+      mount=tf->lookupTransform("base_link",input.camera->header.frame_id,ros::Time(0));
+      input.lens=&mount.transform;
+    } catch (const tf2::TransformException&) {
+      // Show GPS points while the lens TF is unavailable.
+    }
+    input.imageLive=data.camera_received && wallAge(data.camera_received_at)<=kFreshCameraSeconds &&
+                    data.camera_width==input.camera->width && data.camera_height==input.camera->height;
+  }
+  input.targets=overviewTargets(platform,selectedGroup,fod_targets_panel_->selectedTarget());
+  if (show_library_->isChecked()) input.library=fod_targets_panel_->savedTargets();
+  auto scene=makeOverview(input);
+  scene.removeExpired(previous_markers_);
+  if (map_caption_->text()!=scene.caption) map_caption_->setText(scene.caption);
+  map_caption_->setToolTip(scene.detail);
+  overview_publisher_.publish(scene.markers);
+}
+
+void MainWindow::refreshSteering(const SteeringInput& input)
+{
+  const auto result = steering_check_.evaluate(input, ros::SteadyTime::now().toSec());
+  auto* badge = values_["steering_check"];
+  const auto style = QStringLiteral("QLabel {background:%1; color:%2; border:1px solid %2;"
+                                    "padding:2px 10px; border-radius:6px; font-weight:600;}")
+                         .arg(statusBackground(result.health), statusColor(result.health));
+  if (badge->styleSheet() != style)
+    badge->setStyleSheet(style);
+  badge->setText(QStringLiteral("转向自检 · ") + result.title);
+  badge->setToolTip(result.detail);
+  badge->setAccessibleDescription(result.detail);
+  values_["steering_detail"]->setText(result.detail);
+  if (result.logEvent)
+    appendEvent(QStringLiteral("转向自检 · ") + result.detail, result.health != Health::Good);
 }
 
 void MainWindow::refreshUi()
@@ -2001,6 +2238,7 @@ void MainWindow::refreshUi()
   if (ros_interfaces_ready_ && !rviz_initialized_)
     ros::getGlobalCallbackQueue()->callAvailable(ros::WallDuration(0));
   const TelemetrySnapshot data = snapshot();
+  refreshSteering(master_online_ && ros_interfaces_ready_ ? data.steering : SteeringInput{});
   const ModeStatusView mode_status =
       data.mode_status_received ? parseModeStatus(data.mode_status) : ModeStatusView();
   const QString mode_state = mode_status.valid && !mode_status.state.isEmpty()
@@ -2009,6 +2247,30 @@ void MainWindow::refreshUi()
   const double mode_age = data.mode_status_received
                               ? wallAge(data.mode_status_received_at)
                               : wallAge(data.mode_state_received_at);
+  const bool visual_fresh = data.visual_status_received &&
+                            wallAge(data.visual_status_received_at) <= kFreshModeSeconds;
+  const QJsonObject visual_status = visual_fresh ? QJsonDocument::fromJson(
+      QByteArray::fromStdString(data.visual_status)).object() : QJsonObject();
+  const QJsonObject platform = QJsonDocument::fromJson(
+      QByteArray::fromStdString(data.platform_status)).object();
+  const bool platform_fresh = data.platform_status_received && wallAge(data.platform_status_received_at) <= 5.0;
+  const QJsonObject batch = platform.value("group_task").toObject();
+  const PickupNotice pickup = pickupNotice(
+      mode_age <= kFreshModeSeconds ? mode_status.details : QJsonObject(), visual_status,
+      platform_fresh ? batch : QJsonObject());
+  auto* banner = values_["pickup_notice"];
+  const bool compact_panel = platform_panel_only_ || direct_panel_only_;
+  const QString banner_text = pickup.text.isEmpty() ? QStringLiteral("GPS NAVIGATION · FIELD TEST CONSOLE")
+                                                    : pickup.text;
+  const QString style = pickup.review ? QStringLiteral("color:#ffadaf; font-weight:700;") :
+                        pickup.attention ? QStringLiteral("color:#ffd27e; font-weight:600;") :
+                        pickup.text.isEmpty() ? QString() : QStringLiteral("color:#90e7db;");
+  if (banner->styleSheet() != style)
+    banner->setStyleSheet(style);
+  banner->setVisible(!compact_panel || !pickup.text.isEmpty());
+  banner->setText(banner->fontMetrics().elidedText(banner_text, Qt::ElideRight, banner->contentsRect().width()));
+  banner->setToolTip(pickup.text.toHtmlEscaped());
+  banner->setAccessibleDescription(pickup.text);
   setStatus("ros", master_online_ ? Health::Good : Health::Bad,
             master_online_ ? QStringLiteral("在线") : QStringLiteral("离线"),
             master_online_ ? QStringLiteral("master 可达") : QStringLiteral("后台重试"));
@@ -2022,14 +2284,13 @@ void MainWindow::refreshUi()
     setStatus("can", Health::Bad, QStringLiteral("超时"), ageText(can_age));
 
   const double fix_age = wallAge(data.fix_received_at);
-  if (!data.fix_received)
-    setStatus("gnss", Health::Idle, QStringLiteral("无数据"), QStringLiteral("/gps/fix"));
-  else if (fix_age > 2.0)
-    setStatus("gnss", Health::Bad, QStringLiteral("超时"), ageText(fix_age));
-  else if (data.fix.status.status < sensor_msgs::NavSatStatus::STATUS_FIX)
-    setStatus("gnss", Health::Warning, QStringLiteral("无定位"), ageText(fix_age));
-  else
-    setStatus("gnss", Health::Good, QStringLiteral("定位") , ageText(fix_age));
+  const double now = ros_interfaces_ready_ ? ros::Time::now().toSec() : 0.;
+  const bool fix_current = master_online_ && data.fix_received && fix_age <= 2.0 &&
+      !data.fix.header.stamp.isZero() && std::abs(now - data.fix.header.stamp.toSec()) <= 2.0;
+  const auto gnss = gnssStatus(data.gga_quality, wallAge(data.gga_received_at), now,
+                               data.fix_received, fix_current,
+                               data.fix.status.status >= sensor_msgs::NavSatStatus::STATUS_FIX);
+  setStatus("gnss", gnss.health, gnss.state, gnss.detail);
 
   const double heading_age = wallAge(data.heading.received_at);
   if (!data.heading.received)
@@ -2063,6 +2324,8 @@ void MainWindow::refreshUi()
               QStringLiteral("视觉模式可选"));
   else if (mode_age > kFreshModeSeconds)
     setStatus("mode", Health::Bad, QStringLiteral("状态超时"), ageText(mode_age));
+  else if (pickup.review)
+    setStatus("mode", Health::Bad, QStringLiteral("待复核"), QStringLiteral("请现场确认"));
   else if (mode_status.sweep_cleanup_pending)
     setStatus("mode", Health::Warning, QStringLiteral("机构收尾"), mode_status.sweep_status);
   else if (mode_state == QStringLiteral("GPS_ACTIVE"))
@@ -2110,9 +2373,6 @@ void MainWindow::refreshUi()
               QStringLiteral("%1 ms").arg(data.detections.inference_ms, 0, 'f', 1));
 
   const double rabbit_age = wallAge(data.rabbit_status_received_at);
-  const QJsonObject platform = QJsonDocument::fromJson(
-      QByteArray::fromStdString(data.platform_status)).object();
-  const bool platform_fresh = data.platform_status_received && wallAge(data.platform_status_received_at) <= 5.0;
   const auto is_session_receipt = [this](const QJsonObject& item, const char* field) {
     return item.value(field).toDouble() >= platform_session_start_ns_;
   };
@@ -2193,7 +2453,6 @@ void MainWindow::refreshUi()
     if (selected >= 0) platform_groups_->setCurrentIndex(selected);
     platform_groups_signature_ = group_signature;
   }
-  const QJsonObject batch = platform.value("group_task").toObject();
   const bool batch_active = batch.value("active").toBool();
   const QJsonObject running_group = batch.value("group").toObject();
   if (running_group.value("source").toString() == QStringLiteral("qt_fod_target") &&
@@ -2207,16 +2466,24 @@ void MainWindow::refreshUi()
   const bool listening = detector.value("listening").toBool();
   const int pending = detector.value("pending").toInt();
   const QJsonValue first_id = detector.value("next_id");
+  const auto home = platform.value("return_home").toObject();
+  const bool manual_return_task = running_group.value("source").toString() == QStringLiteral("manual_return");
+  const bool manual_return = home.value("active").toBool() || (batch_active && manual_return_task);
+  const bool canceling_fod = batch_active && batch.value("cancel_fod_requested").toBool();
+  platform_cancel_fod_->refresh(platform, platform_fresh, platform_group_request_pending_ || platform_route_request_pending_,
+                                platform_session_start_ns_);
   const bool can_request = platform_fresh && !platform_simulation && detector.contains("listening") && !platform_group_request_pending_;
   platform_first_start_->setProperty("reportId", first_id.toVariant());
-  platform_first_start_->setEnabled(can_request && listening && !detector_enabled && first_id.isDouble());
+  platform_first_start_->setEnabled(can_request && !manual_return && !canceling_fod && listening && !detector_enabled && first_id.isDouble());
   platform_queue_edit_->setEnabled(can_request && !detector.value("pending_order").toArray().isEmpty());
   platform_detector_toggle_->setProperty("enabledForReports", listening);
   platform_detector_toggle_->setText(listening ? QStringLiteral("关闭联调") : QStringLiteral("开启联调"));
   platform_detector_toggle_->setEnabled(can_request);
   const bool detector_running = batch_active && running_group.value("source").toString() == QStringLiteral("platform_assignment");
   QStringList detector_status{platform.value("connected").toBool() ? QStringLiteral("平台在线") : QStringLiteral("平台离线")};
-  if (detector_enabled) detector_status << QStringLiteral("后续自动回收");
+  if (manual_return && listening) detector_status << QStringLiteral("新派单排队，返航后手动启动");
+  else if (canceling_fod) detector_status << QStringLiteral("取消中，等待停车收尾");
+  else if (detector_enabled) detector_status << QStringLiteral("后续自动回收");
   else if (!listening) detector_status << QStringLiteral("联调已关闭");
   else if (pending) detector_status << QStringLiteral("待手动启动 %1（队列 #%2）")
       .arg(platformFodLabel(detector.value("next_point").toObject())).arg(first_id.toInt());
@@ -2238,9 +2505,11 @@ void MainWindow::refreshUi()
   platform_group_sync_start_->setEnabled(can_start_group && platform.value("group_sync_waypoint").isObject());
   platform_group_start_->setText(platform_simulation ? QStringLiteral("离车通信演示 · 不执行回收") : QStringLiteral("启动本组相机回收"));
   platform_group_stop_->setEnabled(platform_fresh && batch_active && !platform_group_request_pending_);
-  const bool batch_matches_selection = batch.value("group").toObject().value("key").toString() ==
+  platform_group_stop_->setText(manual_return ? QStringLiteral("停止返航") : QStringLiteral("停止本组"));
+  const bool batch_matches_selection = !manual_return_task && running_group.value("key").toString() ==
       platform_groups_->currentData().toString();
-  values_["platform_group_status"]->setText(batch.isEmpty() || (!batch_active && !batch_matches_selection) ?
+  values_["platform_group_status"]->setText(manual_return ? QStringLiteral("正在返回首个远程回收任务出发点") :
+      batch.isEmpty() || (!batch_active && !batch_matches_selection) ?
       (pending ? QStringLiteral("平台派单已排队，当前队首见上方联调区") : QStringLiteral("选择最新消息中的一组，点击后开始")) :
       QStringLiteral("%1 · 第 %2/%3 点 · 成功 %4，失败 %5")
       .arg(batch.value("reason").toString()).arg(batch.value("point_index").toInt()).arg(batch.value("point_count").toInt())
@@ -2248,6 +2517,8 @@ void MainWindow::refreshUi()
   QJsonObject selected_group;
   for (const QJsonValue& value : groups)
     if (value.toObject().value("key").toString() == platform_groups_->currentData().toString()) selected_group = value.toObject();
+  refreshOverviewMap(data, platform_fresh && !platform_simulation ? platform : QJsonObject(),
+                     platform_fresh && !platform_simulation ? selected_group : QJsonObject());
   const QJsonArray latest_points = selected_group.value("points").toArray();
   const bool fresh_fix = data.fix_received && fix_age <= 2.0 && !data.fix.header.stamp.isZero() &&
       data.fix.status.status >= sensor_msgs::NavSatStatus::STATUS_FIX &&
@@ -2258,6 +2529,8 @@ void MainWindow::refreshUi()
   const auto distance = [&](const QJsonObject& p) {
     return platformTargetDistance(p, fresh_fix, data.fix.latitude, data.fix.longitude);
   };
+  platform_return_home_->refresh(platform, platform_fresh, platform_group_request_pending_ || platform_route_request_pending_,
+                                 distance(home));
   // A new inbox message changes the next selection, not the running task's
   // immutable point list or its displayed execution results.
   if (batch_active) selected_group = batch.value("group").toObject();
@@ -2266,7 +2539,8 @@ void MainWindow::refreshUi()
   QJsonArray order = showing_run ? batch.value("plan").toObject().value("order").toArray() : QJsonArray();
   if (order.isEmpty()) for (int i=0; i<group_points.size(); ++i) order.append(i);
   QStringList group_rows;
-  if (batch_active) group_rows << (detector_enabled ? QStringLiteral("正在回收当前目标，平台后续派单按序排队") :
+  if (manual_return) group_rows << QStringLiteral("返航点 · %1").arg(distance(home));
+  else if (batch_active) group_rows << (detector_enabled ? QStringLiteral("正在回收当前目标，平台后续派单按序排队") :
                                                      QStringLiteral("当前执行组已锁定；新收到的数据留待下一次启动"));
   if (showing_run && batch.value("return_to_origin").toBool(true) && !batch.value("plan").toObject().isEmpty())
   {
@@ -2281,9 +2555,14 @@ void MainWindow::refreshUi()
     const QJsonObject point = group_points[original].toObject();
     QString result = QStringLiteral("待执行");
     if (showing_run)
+    {
       for (const QJsonValue& value : batch.value("results").toArray())
         if (value.toObject().value("original_index").toInt() == original)
           result = value.toObject().value("success").toBool() ? QStringLiteral("复查通过") : QStringLiteral("两次失败，已跳过");
+      if (batch.value("pickup_review_required").toBool() && batch.value("original_index").toInt(-1) == original)
+        result = platform_fresh && batch.value("owns_status").toBool()
+                     ? QStringLiteral("停车待现场确认") : QStringLiteral("回收结果未确认");
+    }
     const QString label = platformFodLabel(point);
     group_rows << QStringLiteral("%1 → 原序 %2  %3经度 %4  纬度 %5  · %6  [%7]").arg(i+1).arg(original+1)
         .arg(label.isEmpty() ? QString() : label + QStringLiteral("  "))
@@ -2336,7 +2615,7 @@ void MainWindow::refreshUi()
   QStringList distances;
   if (batch_active) {
     const bool returning = batch.value("state").toString() == QStringLiteral("RETURNING");
-    QJsonObject point = batch.value(returning ? "origin" : "current_point").toObject();
+    QJsonObject point = manual_return ? home : batch.value(returning ? "origin" : "current_point").toObject();
     if (point.isEmpty()) point = batch.value("sync_waypoint").toObject();
     if (point.isEmpty() && !order.isEmpty()) point = group_points.at(order.first().toInt()).toObject();
     const QString label = returning ? QStringLiteral("返航点") :
@@ -2350,7 +2629,7 @@ void MainWindow::refreshUi()
   if (detector.value("next_point").isObject()) {
     const auto next = detector.value("next_point").toObject();
     distances << QStringLiteral("%1 %2（队列 #%3） %4")
-        .arg(listening && !detector_enabled ? QStringLiteral("待启动首点") : QStringLiteral("待收"), platformFodLabel(next))
+        .arg(!manual_return && !canceling_fod && listening && !detector_enabled ? QStringLiteral("待启动首点") : QStringLiteral("待收"), platformFodLabel(next))
         .arg(first_id.toInt()).arg(distance(next));
   }
   const QJsonObject detector_latest = detector.value("latest").toObject();
@@ -2380,22 +2659,23 @@ void MainWindow::refreshUi()
         .arg(point.value("action").toString(QStringLiteral("go"))).arg(state);
   }
   if (platform_route_points_->toPlainText() != route_rows.join('\n')) platform_route_points_->setPlainText(route_rows.join('\n'));
-  if (!data.rabbit_status_received)
-    setStatus("rabbit", Health::Idle, QStringLiteral("未启动"), QStringLiteral("可选节点"));
-  else if (rabbit_age > 5.0)
-    setStatus("rabbit", Health::Warning, QStringLiteral("状态过期"), ageText(rabbit_age));
-  else if (data.rabbit_status.connected)
-    setStatus("rabbit", Health::Good, QStringLiteral("已连接"), data.rabbit_status.queue_name.c_str());
-  else
-    setStatus("rabbit", Health::Bad, QStringLiteral("断开"),
-              QString::fromStdString(data.rabbit_status.connection_state));
+  const auto rabbit = rabbitStatus(platform, data.platform_status_received, master_online_ && platform_fresh,
+                                   data.rabbit_status_received, master_online_ && rabbit_age <= 5.0,
+                                   data.rabbit_status.connected, QDateTime::currentMSecsSinceEpoch());
+  setStatus("rabbit", rabbit.health, rabbit.state, rabbit.detail);
 
-  if (recorder_.state() != QProcess::NotRunning)
+  const bool mode1_busy = recorder_.state() != QProcess::NotRunning;
+  full_bag_->refresh(master_online_ && ros_interfaces_ready_, mode1_busy);
+  record_button_->setEnabled(!full_bag_->busy());
+  if (mode1_busy)
     setStatus("record", Health::Good, QStringLiteral("录制中"), QStringLiteral("mode1"));
-  else if (recorder_error_)
+  else if (recorder_error_ && !full_bag_->busy())
     setStatus("record", Health::Bad, QStringLiteral("异常"), QStringLiteral("查看日志"));
   else
-    setStatus("record", Health::Idle, QStringLiteral("未录制"), QStringLiteral("可随时启动"));
+  {
+    const auto bag = full_bag_->status();
+    setStatus("record", bag.health, bag.state, bag.detail);
+  }
 
   const QString gps_pair = data.fix_received
                                ? QStringLiteral("%1, %2")
@@ -2434,7 +2714,8 @@ void MainWindow::refreshUi()
   const bool gps_paused = mode_status.valid
                               ? mode_status.gps_paused
                               : (mode_is_available && mode_state != QStringLiteral("GPS_ACTIVE"));
-  const QString mode_name = mode_status.recovery_armed
+  const QString mode_name = pickup.review ? QStringLiteral("停车待现场复核")
+                           : mode_status.recovery_armed
                                ? QStringLiteral("GPS 导航 / 相机回收等待中")
                                : (mode_is_available ? modeDisplayName(mode_state)
                                                     : QStringLiteral("未启动（仅 GPS）"));
@@ -2524,9 +2805,7 @@ void MainWindow::refreshUi()
       gps_paused ? QStringLiteral("已休眠（最终目标保留）") : QStringLiteral("活动"));
   values_["vision_servo_state"]->setText(
       visual_state.isEmpty() ? QStringLiteral("--") : visual_state);
-  const QJsonObject visual_status = QJsonDocument::fromJson(
-      QByteArray::fromStdString(data.visual_status)).object();
-  QString selected_target = QStringLiteral("等待锁定最近一个 FOD");
+  QString selected_target = visual_fresh ? QStringLiteral("等待锁定 FOD") : QStringLiteral("等待视觉状态更新");
   if (visual_status.value(QStringLiteral("target_locked")).toBool(false))
   {
     const double range = visual_status.value(QStringLiteral("target_range_m")).toDouble(-1.0);
@@ -2576,7 +2855,11 @@ void MainWindow::refreshUi()
         .arg(mode_status.verification.value(QStringLiteral("max_stable_sec")).toDouble(), 0, 'f', 2)
         .arg(mode_status.verification.value(QStringLiteral("max_consecutive_frames")).toInt())
         .arg(mode_status.verification.value(QStringLiteral("reason")).toString());
-  if (mode_status.sweep_cleanup_pending)
+  if (mode_age > kFreshModeSeconds)
+    recovery_hint = QStringLiteral("等待控制模式更新");
+  if (pickup.review)
+    recovery_hint = pickup.text;
+  if (mode_age <= kFreshModeSeconds && mode_status.sweep_cleanup_pending)
     recovery_hint += QStringLiteral("；清扫电机关闭／液压收杆尚未全部确认：") + mode_status.sweep_status;
   values_["vision_mode_reason"]->setText(recovery_hint);
   const QString direct_status = !mode_status.direct_recovery_supported
@@ -2624,11 +2907,11 @@ void MainWindow::refreshUi()
   values_["gps_lat"]->setText(data.fix_received ? numberOrDash(data.fix.latitude, 9) : QStringLiteral("--"));
   values_["gps_lon"]->setText(data.fix_received ? numberOrDash(data.fix.longitude, 9) : QStringLiteral("--"));
   values_["gps_alt"]->setText(data.fix_received ? numberOrDash(data.fix.altitude, 2) : QStringLiteral("--"));
-  values_["gps_fix_status"]->setText(
-      !data.fix_received ? QStringLiteral("未收到")
-                         : (data.fix.status.status >= sensor_msgs::NavSatStatus::STATUS_FIX
-                                ? QStringLiteral("有效定位")
-                                : QStringLiteral("无定位")));
+  values_["gps_fix_status"]->setText(gnss.qualityCode >= 0
+      ? QStringLiteral("%1  ·  GGA %2").arg(gnss.state).arg(gnss.qualityCode) : gnss.state);
+  values_["gps_fix_status"]->setStyleSheet(QStringLiteral("color:%1;").arg(statusColor(gnss.health)));
+  values_["gps_satellites"]->setText(gnss.satellites);
+  values_["gps_correction_age"]->setText(gnss.correctionAge);
   double horizontal_sigma = std::numeric_limits<double>::quiet_NaN();
   if (data.fix_received && data.fix.position_covariance_type != sensor_msgs::NavSatFix::COVARIANCE_TYPE_UNKNOWN &&
       data.fix.position_covariance[0] >= 0.0 && data.fix.position_covariance[4] >= 0.0)
@@ -3179,20 +3462,26 @@ void MainWindow::requestFodGroup(const QString& command, QJsonObject selection)
     fod_targets_panel_->showRecoveryStatus(QStringLiteral("正在启动 %1 的相机回收…").arg(selection.value("name").toString()));
   platform_group_request_pending_ = true;
   platform_first_start_->setEnabled(false);
+  platform_cancel_fod_->button()->setEnabled(false);
+  platform_return_home_->button()->setEnabled(false);
   platform_queue_edit_->setEnabled(false);
   platform_detector_toggle_->setEnabled(false);
   platform_group_start_->setEnabled(false);
   platform_group_sync_start_->setEnabled(false);
   platform_group_stop_->setEnabled(false);
   auto* watcher = new QFutureWatcher<QString>(this);
-  connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher, local_target]() {
+  connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher, local_target, command]() {
     platform_group_request_pending_ = false;
     const QString result = watcher->result();
     const bool success = result.startsWith(QStringLiteral("OK|"));
     const QString message = result.mid(success ? 3 : 4);
     if (local_target) fod_targets_panel_->showRecoveryStatus(message);
-    appendEvent(QStringLiteral("相机回收：") + message, !success);
-    if (!success) QMessageBox::warning(this, QStringLiteral("相机回收操作未完成"), message);
+    if (!success && command == QStringLiteral("cancel_fod")) platform_cancel_fod_->requestFailed();
+    const QString action = command == QStringLiteral("return_home") ? QStringLiteral("返航") :
+                           command == QStringLiteral("cancel_fod") ? QStringLiteral("取消当前 FOD") :
+                           command == QStringLiteral("cancel") ? QStringLiteral("停止任务") : QStringLiteral("相机回收");
+    appendEvent(action + QStringLiteral("：") + message, !success);
+    if (!success) QMessageBox::warning(this, action + QStringLiteral("操作未完成"), message);
     watcher->deleteLater();
   });
   watcher->setFuture(QtConcurrent::run([selection, command]() {
@@ -3213,6 +3502,8 @@ void MainWindow::requestRouteTest(bool start)
   const QString key = platform_routes_->currentData().toString();
   if (start && key.isEmpty()) return;
   platform_route_request_pending_ = true;
+  platform_cancel_fod_->button()->setEnabled(false);
+  platform_return_home_->button()->setEnabled(false);
   platform_route_start_->setEnabled(false);
   platform_route_stop_->setEnabled(false);
   auto* watcher = new QFutureWatcher<QString>(this);
@@ -3474,6 +3765,8 @@ void MainWindow::updateImageLabel(QLabel* label, const QImage& image,
 
 void MainWindow::toggleRecording()
 {
+  if (full_bag_->busy())
+    return;
   if (recorder_.state() != QProcess::NotRunning)
   {
     recorder_stop_requested_ = true;
@@ -3499,6 +3792,7 @@ void MainWindow::toggleRecording()
   recorder_.setArguments({ QStringLiteral("mode1") });
   recorder_.setProcessChannelMode(QProcess::SeparateChannels);
   recorder_.start();
+  full_bag_->refresh(master_online_ && ros_interfaces_ready_, true);
   appendEvent(QStringLiteral("已启动 mode1 rosbag 录制子进程。"));
 }
 

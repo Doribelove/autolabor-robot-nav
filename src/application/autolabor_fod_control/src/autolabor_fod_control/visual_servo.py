@@ -315,6 +315,18 @@ def matching_detections(
     return tuple(item[1] for item in scored)
 
 
+def _overlapping_tracks(first, second):
+    """Two ZED tracks may cover one small object during an ID change."""
+    offset = math.hypot(first.anchor_u - second.anchor_u, first.anchor_v - second.anchor_v)
+    iou = intersection_over_union(first, second)
+    if first.depth_valid and second.depth_valid:
+        return (offset <= 12.0 and iou >= .30
+                and abs(first.depth_m - second.depth_m) <= .20
+                and abs(first.range_m - second.range_m) <= .20)
+    # A stereo hole needs stronger pixel agreement, not a synthetic depth.
+    return offset <= 6.0 and iou >= .60
+
+
 def same_target_observations(previous, candidates, other_ids=()):
     """Reconnect one real observation after an ID/class change, not a bystander.
 
@@ -762,6 +774,7 @@ class TargetPhaseMachine:
         self.loss_started_stamp = None
         self.recovery_ready = False
         self.other_track_ids = set()
+        self.overlap_track_ids = set()
 
     def _decision(self, **kwargs) -> TargetDecision:
         return TargetDecision(
@@ -802,14 +815,38 @@ class TargetPhaseMachine:
             return None, "multiple detections match the locked target"
         return None, ""
 
+    def _remember_neighbours(self, selected, candidates):
+        # Compare boxes from the SAME frame, even when the vehicle has moved.
+        # An ID seen separately at any time remains a neighbour until reset.
+        for d in candidates:
+            if (d.track_id <= 0 or d.track_id == selected.track_id
+                    or d.track_id in self.other_track_ids):
+                continue
+            if _overlapping_tracks(selected, d):
+                self.overlap_track_ids.add(d.track_id)
+            else:
+                self.overlap_track_ids.discard(d.track_id)
+                self.other_track_ids.add(d.track_id)
+
     def target_candidates(self, candidates):
         """Keep the selected identity through approach, loss and blind travel."""
         if not self.config.select_nearest_by_depth or self.locked is None:
             return tuple(candidates)
-        if any(d.track_id == self.locked.track_id for d in candidates):
-            self.other_track_ids.update(d.track_id for d in candidates
-                                        if d.track_id != self.locked.track_id)
-        return same_target_observations(self.locked, candidates, self.other_track_ids)
+        matches = same_target_observations(self.locked, candidates, self.other_track_ids)
+        if len(matches) != 1:
+            return matches
+        current = matches[0]
+        if current.track_id == self.locked.track_id:
+            self._remember_neighbours(current, candidates)
+        elif current.track_id in self.overlap_track_ids:
+            # A duplicate may take over immediately, but not after drifting
+            # away from the object. Leave ordinary unseen-ID matching intact.
+            offset = math.hypot(current.anchor_u - self.locked.anchor_u,
+                                current.anchor_v - self.locked.anchor_v)
+            if offset > 24.0 or (current.depth_valid and self.locked.depth_valid and
+                                 abs(current.depth_m - self.locked.depth_m) > .30):
+                return ()
+        return matches
 
     def _update_locked(self, target: PixelDetection) -> None:
         self.locked = target
@@ -841,8 +878,7 @@ class TargetPhaseMachine:
                 pending = matches[0] if len(matches) == 1 else None
                 chosen = pending or min(eligible, key=lambda d: (d.range_m, d.track_id), default=None)
                 if chosen is not None:
-                    self.other_track_ids.update(d.track_id for d in eligible
-                                                if d.track_id != chosen.track_id)
+                    self._remember_neighbours(chosen, eligible)
                 candidates = (chosen,) if chosen is not None else ()
             if len(candidates) != 1:
                 self.pending = None

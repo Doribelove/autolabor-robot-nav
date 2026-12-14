@@ -4,6 +4,7 @@ Receiving a group only saves data. This module does not publish velocity, clear
 emergency stops, or invent a successful pickup when verification is inconclusive.
 """
 import copy
+from contextlib import contextmanager, nullcontext
 import itertools
 import json
 import math
@@ -13,7 +14,101 @@ import threading
 import time
 import uuid
 
-from fod_platform_tasks import TaskCanceled, RosNavigationBackend
+from fod_platform_tasks import PickupReviewRequired, TaskCanceled, RosNavigationBackend
+
+
+PICKUP_LOOKAHEAD_M = 6.5  # gps_cruise.yaml max_global_plan_lookahead_dist
+TEB_NODE = '/move_base/TebLocalPlannerROS'
+TEB_SETUP_TIMEOUT = .8
+TEB_RESTORE_TIMEOUT = .7
+
+
+class _PickupApproach:
+    """One temporary TEB preference, scoped to one grouped pickup attempt."""
+
+    def __init__(self, ros):
+        self.ros = ros
+        self.ready, self.release = threading.Event(), threading.Event()
+        self.lock = threading.Lock()
+        self.pending = False
+        self.failed = False
+
+    def _connect(self):
+        from dynamic_reconfigure.encoding import decode_config, encode_config
+        from dynamic_reconfigure.srv import Reconfigure
+        name = TEB_NODE + '/set_parameters'
+        self.ros.wait_for_service(name, timeout=.4)
+        service = self.ros.ServiceProxy(name, Reconfigure)
+        return lambda changes: decode_config(service(encode_config(changes)).config)
+
+    def _restore(self, update, initial, changes):
+        # The dynamic server writes parameters before replying. Check each
+        # value before each attempt, including after a lost service response.
+        for attempt in range(2):
+            try:
+                current = self.ros.get_param(TEB_NODE)
+                restore = {k:initial[k] for k, v in changes.items() if current[k] == v}
+                if restore:
+                    actual = update(restore)
+                    if any(actual.get(k) != v for k, v in restore.items()):
+                        raise ValueError('TEB 未确认恢复值')
+                self.pending = False
+                return
+            except Exception as error:
+                if attempt:
+                    self.failed = True
+                    self.ros.logerr('分组前进偏好恢复失败：%s', error)
+
+    def _run(self, canceled):
+        try:
+            update = self._connect()
+            initial = dict(self.ros.get_param(TEB_NODE))
+            reverse = 'allow_init_with_backwards_motion'
+            if initial[reverse] is not True:
+                return
+            changes = {reverse:False}
+            with self.lock:
+                if self.release.is_set() or canceled.is_set():
+                    return
+                self.pending = True
+            # ROS1 service calls have no response timeout. A late reply must
+            # still reach the restore path, even if the point was canceled.
+            applied = update(changes)
+            if any(applied.get(k) != v for k, v in changes.items()):
+                raise ValueError('TEB 未确认前进配置')
+            self.ready.set()
+            self.release.wait()
+        except Exception as error:
+            self.ros.logwarn('分组前进偏好未启用，使用现有 TEB 规划参数：%s', error)
+        finally:
+            if self.pending:
+                self._restore(update, initial, changes)
+            self.ready.set()
+
+    @contextmanager
+    def active(self, canceled):
+        self.worker = threading.Thread(target=self._run, args=(canceled,), daemon=True, name='fod-teb')
+        self.worker.start()
+        try:
+            deadline = time.monotonic() + TEB_SETUP_TIMEOUT
+            while not self.ready.wait(.025) and not canceled.is_set():
+                if time.monotonic() >= deadline:
+                    with self.lock:
+                        self.release.set()
+                        if self.pending:
+                            raise TaskCanceled('TEB 前进设置未确认，本次未发点')
+                    self.ros.logwarn('分组前进偏好连接超时，沿用现有 TEB 规划参数')
+                    break
+            if self.failed:
+                raise TaskCanceled('TEB 前进设置恢复未确认，本次未发点')
+            yield
+        finally:
+            with self.lock:
+                self.release.set()
+            if self.pending:
+                self.worker.join(timeout=.05 if canceled.is_set() else TEB_RESTORE_TIMEOUT)
+        if self.pending:
+            raise TaskCanceled('TEB 前进设置恢复未确认，已停止后续派点')
 
 
 def point_report(point, status, reason_code=0):
@@ -64,6 +159,9 @@ class GroupRunner:
         self.lock, self.cancel_event = threading.RLock(), threading.Event()
         self.takeover = False
         self.thread = None
+        # Session only. Historical journal entries are never navigation targets.
+        # None = no platform dispatch yet, {} = no usable fix at first dispatch.
+        self._home = None
         self.current = json.loads(self.path.read_text()) if self.path.exists() else {}
         if self.current.get('point_report'):
             # Account for an exit between saving a final point and notifying the outbox.
@@ -83,12 +181,78 @@ class GroupRunner:
             stream.flush(); os.fsync(stream.fileno())
         tmp.replace(self.path)
 
-    def snapshot(self):
+    def snapshot(self, *, for_operator=False):
         with self.lock:
-            return copy.deepcopy(self.current)
+            value = copy.deepcopy(self.current)
+            if for_operator:
+                value['cancel_fod_available'] = self._can_cancel_fod_locked()
+            return value
+
+    def _can_cancel_fod_locked(self):
+        task = self.current
+        group = task.get('group') or {}
+        if (not task.get('active') or not task.get('owns_status') or self.cancel_event.is_set()
+                or group.get('source') != 'platform_assignment'
+                or type(group.get('report_id')) is not int or group['report_id'] <= 0
+                or len(group.get('points', [])) != 1):
+            return False
+        # The first unsuccessful verification is still retryable. Once a final
+        # result is in the outbox, a late click must never rewrite that result.
+        return (task['state'] in ('PLANNING', 'RECOVERING') or
+                (task['state'] == 'REPORTING' and task.get('attempt') == 1 and task['status'] != 6))
+
+    def cancel_fod(self, run_id, report_id):
+        with self.lock:
+            if (not self._can_cancel_fod_locked() or not isinstance(run_id, str)
+                    or run_id != self.current['run_id'] or type(report_id) is not int
+                    or report_id != self.current['group']['report_id']):
+                raise ValueError('当前 FOD 已变更、已结束或正在取消，未取消其他目标')
+            self.current.update(cancel_fod_requested=True, reason='正在取消当前 FOD 并停止回收')
+            self.cancel_reason = '操作员取消当前 FOD，待收点保留，等待手动启动'
+            self.cancel_event.set()
+
+    def home_status(self):
+        with self.lock:
+            manual = (self.current.get('group') or {}).get('source') == 'manual_return'
+            active = bool(manual and self.current.get('active'))
+            if self._home is None:
+                reason = '等待本轮首个远程 FOD 任务出发'
+            elif not self._home:
+                reason = '首单出发时无有效 GPS，本轮未记录返航点'
+            elif manual:
+                reason = self.current['reason']
+            else:
+                reason = '已记录首个远程 FOD 任务的出发点'
+            return dict(self._home or {}, available=bool(self._home) and not active,
+                        active=active, reason=reason)
+
+    def _dispatch_pickup_leg(self, point):
+        # Sample before sending the first GPS goal (including a sync waypoint).
+        # A failed publish must not consume the first departure.
+        with self.lock:
+            first = self._home is None and self.current['group'].get('source') in (
+                'platform_assignment', 'platform_group')
+        origin = self.backend.departure() if first else None
+        # Serialize publication with the operator click, including a click
+        # during the departure sample. Do not hold this lock while navigating.
+        with self.lock:
+            self.check_canceled()
+            receipt = self.backend.dispatch(point)
+            if first:
+                self._home = dict(origin) if origin else {}
+        return receipt
+
+    def start_return(self, asynchronous=True):
+        self.start(dict(source='manual_return', identifier='返回首个远程任务出发点', points=[]),
+                   asynchronous=asynchronous, return_to_origin=False)
 
     def update(self, **fields):
         with self.lock:
+            # This lock also guards cancel_fod. A verification can finish
+            # between the worker's last check and the terminal result commit.
+            if self.current.get('cancel_fod_requested') and (
+                    fields.get('state') in ('RECOVERING', 'REPORTING') or fields.get('pickup_review_required')):
+                self.check_canceled()
             if fields.get('state') in ('FAILED', 'CANCELED'):
                 report = self.current.get('point_report')
                 if report and report['status'] == 1:
@@ -102,6 +266,9 @@ class GroupRunner:
 
     def start(self, group, asynchronous=True, sync_waypoint=None, return_to_origin=True):
         with self.lock:
+            manual = group.get('source') == 'manual_return'
+            if manual and not self._home:
+                raise ValueError(self.home_status()['reason'])
             if self.current.get('active') or (self.thread and self.thread.is_alive()):
                 raise ValueError('当前组尚未结束；重复点击不会新建任务')
             if not self.backend.idle():
@@ -112,7 +279,11 @@ class GroupRunner:
                                 reason='正在规划本组闭合路线' if return_to_origin else '准备回收所选 FOD 点',
                                 results=[], success_count=0, failed_count=0, point_index=0,
                                 point_count=len(group['points']), started_ns=time.time_ns())
-            if not return_to_origin:
+            if manual:
+                self.current.update(state='RETURNING', origin=dict(self._home),
+                                    current_point=dict(self._home), point_report=None,
+                                    reason='正在返回首个远程 FOD 任务出发点')
+            elif not return_to_origin:
                 self.current['point_report'] = point_report(group['points'][0], 1)
             if sync_waypoint is not None:
                 self.current['sync_waypoint'] = copy.deepcopy(sync_waypoint)
@@ -129,6 +300,8 @@ class GroupRunner:
                 if self.current.get('owns_status'):
                     self.update(owns_status=False)
                 return
+            if self.current.get('cancel_fod_requested') and not takeover:
+                return  # A stop echo must not replace the selected point's cancellation.
             self.takeover = takeover
             self.cancel_reason = reason
             self.cancel_event.set()
@@ -152,10 +325,28 @@ class GroupRunner:
             self.cancel_event.wait(duration)
             remaining -= time.monotonic()-before
 
+    def _return_to(self, origin):
+        self.backend.prepare(False, self.check)
+        self.check()
+        receipt = self.backend.dispatch(origin)
+        returned = self.backend.wait_result(origin, receipt, False, self.check,
+                                            lambda text:self.update(reason='返航：'+text))
+        self.check()
+        if returned.get('result') != 'GPS_ARRIVED':
+            raise RuntimeError('未确认到达返航点')
+        return returned
+
     def run(self):
         try:
             task = self.snapshot()
             group = task['group']
+            if group.get('source') == 'manual_return':
+                # A return must never release a remote brake or arm pickup.
+                self.check()
+                returned = self._return_to(task['origin'])
+                self.update(state='COMPLETED', active=False, status=6, return_result=returned,
+                            reason='已返回首个远程任务出发点，停车等待手动启动')
+                return
             # Only an explicit start may release an earlier remote brake.
             if group.get('source') != 'platform_assignment':
                 self.backend.begin_task(self.check_canceled)
@@ -174,7 +365,7 @@ class GroupRunner:
                             reason='正在前往同步导航点，到达后开始本组相机回收')
                 self.backend.prepare(False, self.check)
                 self.check()
-                receipt = self.backend.dispatch(sync_waypoint)
+                receipt = self._dispatch_pickup_leg(sync_waypoint)
                 arrived = self.backend.wait_result(sync_waypoint, receipt, False, self.check,
                                                    lambda text:self.update(reason='前往同步导航点 · '+text))
                 self.check()
@@ -193,11 +384,33 @@ class GroupRunner:
                     try:
                         self.backend.prepare(True, self.check, pickup_key=f"{task['run_id']}/{index}")
                         self.check()
-                        receipt = self.backend.dispatch(point)
-                        result = self.backend.wait_result(point, receipt, True, self.check,
-                                                         lambda text:self.update(reason=text))
+                        with self.backend.pickup_approach(point, self.cancel_event):
+                            self.check()
+                            receipt = self._dispatch_pickup_leg(point)
+                            result = self.backend.wait_result(point, receipt, True, self.check,
+                                                             lambda text:self.update(reason=text))
                     except TaskCanceled:
                         raise
+                    except PickupReviewRequired as exc:
+                        # The recovery controller has already stopped. Clearing
+                        # only the route preserves its review and cleanup state.
+                        self.check_canceled()
+                        hint = str(exc)
+                        result = dict(result='REVIEW_REQUIRED', reason=hint, verification=exc.verification)
+                        try:
+                            self.backend.clear_review_route()
+                        except Exception as error:
+                            result['cleanup_error'] = str(error)
+                            hint += '。清除原路线失败，请检查导航状态'
+                        attempts.append(dict(attempt=attempt, success=False, result=result,
+                                             finished_ns=time.time_ns()))
+                        results = self.snapshot()['results']
+                        results.append(dict(point=point, original_index=index, success=False, attempts=attempts))
+                        self.update(state='FAILED', active=False, status=7, attempts=attempts, results=results,
+                                    failed_count=sum(not p['success'] for p in results),
+                                    point_report=point_report(point, 7), pickup_review_required=True,
+                                    pickup_hint=hint, reason=hint+'。本轮已停止，现场确认后请手动启动')
+                        return
                     except Exception as exc:
                         result = dict(result='ATTEMPT_FAILED', reason=str(exc))
                         # Existing stop/reset API, never a new velocity publisher.
@@ -230,23 +443,20 @@ class GroupRunner:
                             reason='所选 FOD 点两次回收未通过，已停车' if failed else '所选 FOD 点复查通过，已停车')
                 return
             self.update(state='RETURNING', status=1, point_report=None, reason='本组已处理完，返回本次出发点')
-            self.backend.prepare(False, self.check)
-            self.check()
-            receipt = self.backend.dispatch(origin)
-            returned = self.backend.wait_result(origin, receipt, False, self.check,
-                                                lambda text:self.update(reason='返航：'+text))
-            self.check()
+            returned = self._return_to(origin)
             self.update(state='PARTIAL_FAILED' if failed else 'COMPLETED', active=False,
                         status=7 if failed else 6, return_result=returned,
                         reason='已返航停车；%d 个点失败，等待下次点击' % failed if failed else
                                '本组全部复查通过，已返航停车，等待下次点击')
         except TaskCanceled as exc:
+            reason = str(exc)
             if not self.takeover:
                 try:
                     self.backend.stop()
                 except Exception as error:
                     self.update(cleanup_error=str(error))
-            self.update(state='CANCELED', active=False, status=7, owns_status=not self.takeover, reason=str(exc))
+                    reason += '。停车或回收收尾未确认：'+str(error)
+            self.update(state='CANCELED', active=False, status=7, owns_status=not self.takeover, reason=reason)
         except Exception as exc:
             if not self.takeover:
                 try:
@@ -258,8 +468,14 @@ class GroupRunner:
     def close(self):
         # Communication shutdown does not cancel an independently running vehicle.
         self.cancel('分组程序结束，进度保留且不会自动重放', takeover=True)
+        approach = getattr(self.backend, '_approach', None)
+        if approach:
+            # The dispatch/wait thread may still be in another ROS service.
+            approach.release.set()
         if self.thread and self.thread is not threading.current_thread():
             self.thread.join(timeout=2.)
+        if approach and approach.pending:
+            approach.worker.join(timeout=TEB_RESTORE_TIMEOUT)
 
 
 class RosGroupBackend(RosNavigationBackend):
@@ -270,6 +486,46 @@ class RosGroupBackend(RosNavigationBackend):
         self.fix, self.map_state = None, {}
         self.subs.extend([self.ros.Subscriber('/gps/fix', NavSatFix, self._fix, queue_size=1),
                           self.ros.Subscriber('/gps/keepout/state', String, self._map, queue_size=1)])
+
+    def _valid_fix(self, fix):
+        return (fix is not None and fix.status.status >= 0
+                and all(math.isfinite(v) for v in (fix.latitude, fix.longitude))
+                and 0 <= (self.ros.Time.now()-fix.header.stamp).to_sec() <= 2.)
+
+    def departure(self):
+        with self.lock:
+            fix = self.fix
+        if (not self._valid_fix(fix) or not -90 <= fix.latitude <= 90
+                or not -180 <= fix.longitude <= 180):
+            return None
+        return dict(name='首个远程任务出发点', latitude=fix.latitude, longitude=fix.longitude,
+                    gps_stamp_ns=fix.header.stamp.to_nsec())
+
+    def pickup_approach(self, point, canceled):
+        # The stable profile uses the normal planner for every distance.
+        # Do not let availability of the experimental TEB override affect dispatch.
+        if self.mode.get('group_handoff_profile') != 'heading_review':
+            return nullcontext()
+        if getattr(self, '_approach', None) and self._approach.pending:
+            raise TaskCanceled('上一点的 TEB 前进设置恢复未确认，未发新点')
+        # Re-evaluate at each dispatch, including retries after the vehicle moved.
+        # Keep normal reversing and turning on longer approaches.
+        try:
+            from autolabor_gps_keepout.geometry import gps_to_xy
+            with self.lock:
+                fix, origin = self.fix, self.map_state.get('origin')
+            if not self._valid_fix(fix):
+                return nullcontext()
+            origin = origin or (fix.latitude, fix.longitude, 0.)
+            distance = math.dist(gps_to_xy(fix.latitude, fix.longitude, origin),
+                                 gps_to_xy(point['latitude'], point['longitude'], origin))
+            # Allow rounding at the boundary when converting latitude/longitude.
+            if not math.isfinite(distance) or distance > PICKUP_LOOKAHEAD_M + 1e-8:
+                return nullcontext()
+        except (ImportError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+            return nullcontext()
+        self._approach = _PickupApproach(self.ros)
+        return self._approach.active(canceled)
 
     def _fix(self, msg):
         with self.lock:
@@ -296,13 +552,15 @@ class RosGroupBackend(RosNavigationBackend):
         if self.ros.is_shutdown():
             raise TaskCanceled('ROS 已结束')
 
+    def clear_review_route(self):
+        self.call('/gps/long_range/clear_route')
+
     def plan(self, points):
         from autolabor_gps_keepout.geometry import gps_to_xy, KeepoutGeometry
         import ast
         with self.lock:
             fix, state = self.fix, copy.deepcopy(self.map_state)
-        if (fix is None or fix.status.status < 0 or not all(math.isfinite(v) for v in (fix.latitude,fix.longitude))
-                or not 0 <= (self.ros.Time.now()-fix.header.stamp).to_sec() <= 2.):
+        if not self._valid_fix(fix):
             raise ValueError('无法取得当前有效 GPS 出发点；不使用模拟或历史坐标返航')
         origin = dict(latitude=fix.latitude, longitude=fix.longitude, name='本组出发点',
                       gps_stamp_ns=fix.header.stamp.to_nsec())
@@ -337,6 +595,7 @@ class RosGroupBackend(RosNavigationBackend):
     def prepare(self, recovery, check_cancel=lambda:None, pickup_key=''):
         with self.lock:
             self.point_mode_floor = self.mode_version
+            self.point_pickup_key = pickup_key if recovery else ''
         try:
             if recovery:
                 check_cancel()

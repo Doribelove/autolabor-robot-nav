@@ -11,7 +11,7 @@ from types import SimpleNamespace as Obj
 import unittest
 from unittest.mock import patch
 
-from fod_platform_tasks import MissionRunner, RosNavigationBackend, TaskCanceled, mission_from_record
+from fod_platform_tasks import MissionRunner, PickupReviewRequired, RosNavigationBackend, TaskCanceled, mission_from_record
 
 
 def packet(identity='MISSION-1', **extra):
@@ -217,6 +217,34 @@ class BackendTest(unittest.TestCase):
         self.route()
         self.mode(state='FOD_ABORTED', reason='机构异常')
         with self.assertRaisesRegex(RuntimeError, '机构异常'): self.run_until([])
+
+    def test_review_takes_precedence_over_gps_cancel_or_incomplete_cleanup(self):
+        for state in ('FOD_COMPLETE_STOP', 'FOD_ABORTED'):
+            with self.subTest(state=state):
+                self.mode(state='GPS_ACTIVE', recovery_armed=True)
+                self.route(state='CANCELED', active=False)
+                self.mode(state=state, pickup_review_required=True, pickup_hint='侧边有稳定小件',
+                          verification={'result':'INCONCLUSIVE'}, sweep_cleanup_pending=True)
+                with self.assertRaisesRegex(PickupReviewRequired, '侧边有稳定小件') as err:
+                    self.run_until([])
+                self.assertEqual(err.exception.verification, {'result':'INCONCLUSIVE'})
+
+    def test_review_before_first_armed_status_matches_only_this_local_point(self):
+        self.receipt['pickup_key'] = 'run-two/3'
+        self.mode(state='FOD_COMPLETE_STOP', pickup_review_required=True, pickup_key='run-one/3',
+                  pickup_hint='上次停车')
+        with self.assertRaisesRegex(PickupReviewRequired, '本点停车'):
+            self.run_until([lambda:self.mode(state='FOD_COMPLETE_STOP', pickup_review_required=True,
+                                             pickup_key='run-two/3', pickup_hint='本点停车')])
+
+    def test_explicit_start_ignores_previous_review_until_this_arm(self):
+        self.route()
+        self.mode(state='FOD_COMPLETE_STOP', pickup_review_required=True,
+                  verification={'result':'INCONCLUSIVE'}, sweep_cleanup_confirmed=True)
+        result = self.run_until([lambda:self.mode(state='GPS_ACTIVE', recovery_armed=True),
+                                 lambda:self.mode(state='FOD_COMPLETE_STOP', sweep_cleanup_confirmed=True,
+                                                  verification={'result':'PASSED'})])
+        self.assertEqual(result['verification']['result'], 'PASSED')
 
     def test_no_acceptance_never_resends(self):
         self.receipt['sent_at'] = time.monotonic()-7

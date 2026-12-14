@@ -5,12 +5,15 @@
 #include <actionlib_msgs/GoalStatusArray.h>
 #include <autolabor_canbus_driver/CanBusMessage.h>
 #include <autolabor_fod_msgs/FodDetectionArray.h>
+#include <autolabor_operator_gui/status_view.h>
+#include <autolabor_operator_gui/steering_check.h>
 #include <autolabor_operator_msgs/RabbitMqStatus.h>
 #include <autolabor_operator_msgs/RemoteTarget.h>
 #include <diagnostic_msgs/DiagnosticArray.h>
 #include <nav_msgs/Odometry.h>
 #include <ros/ros.h>
 #include <ros/callback_queue.h>
+#include <sensor_msgs/CameraInfo.h>
 #include <sensor_msgs/Image.h>
 #include <sensor_msgs/LaserScan.h>
 #include <sensor_msgs/NavSatFix.h>
@@ -31,6 +34,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 class QCloseEvent;
 class QCheckBox;
@@ -43,6 +47,7 @@ class QPushButton;
 class QTabWidget;
 class QVBoxLayout;
 
+namespace tf2_ros { class Buffer; }
 namespace rviz
 {
 class VisualizationFrame;
@@ -52,10 +57,13 @@ namespace autolabor_operator_gui
 {
 
 class ZedCameraPanel;
+class FullBagPanel;
 class KeepoutPanel;
 class FodTargetsPanel;
 class PlatformMessagePanel;
 class PlatformTaskView;
+class CancelFodRow;
+class ReturnHomeRow;
 
 struct MasterProbeResult
 {
@@ -63,6 +71,7 @@ struct MasterProbeResult
   bool has_origin = false;
   double origin_latitude = 0.0;
   double origin_longitude = 0.0;
+  double map_yaw = 0.;
 };
 
 struct TimedScalar
@@ -100,8 +109,11 @@ struct TelemetrySnapshot
   bool fix_received = false;
   sensor_msgs::NavSatFix fix;
   ros::WallTime fix_received_at;
+  QJsonObject gga_quality;
+  ros::WallTime gga_received_at;
 
   TimedScalar heading;
+  SteeringInput steering;
 
   bool odom_received = false;
   nav_msgs::Odometry odom;
@@ -138,6 +150,7 @@ struct TelemetrySnapshot
   autolabor_operator_msgs::RemoteTarget remote_target;
   ros::WallTime remote_target_received_at;
 
+  sensor_msgs::CameraInfo::ConstPtr camera_info;
   bool camera_received = false;
   std::size_t camera_width = 0;
   std::size_t camera_height = 0;
@@ -161,6 +174,7 @@ struct TelemetrySnapshot
   bool mode_status_received = false;
   std::string mode_status;
   ros::WallTime mode_status_received_at;
+  ros::WallTime raw_review_started_at;
 
   bool visual_state_received = false;
   std::string visual_state;
@@ -178,13 +192,7 @@ class MainWindow : public QMainWindow
   Q_OBJECT
 
 public:
-  enum class Health
-  {
-    Idle,
-    Good,
-    Warning,
-    Bad
-  };
+  using Health = autolabor_operator_gui::Health;
 
   explicit MainWindow(QWidget* parent = nullptr);
   ~MainWindow() override;
@@ -239,6 +247,7 @@ private:
                            const QString& unit = QString());
   void setStatus(const QString& key, Health health, const QString& state,
                  const QString& detail);
+  void refreshSteering(const SteeringInput& input);
   void appendEvent(const QString& text, bool warning = false);
 
   void setupRosInterfaces();
@@ -298,6 +307,7 @@ private:
   std::unique_ptr<ros::NodeHandle> node_;
   std::unique_ptr<ros::AsyncSpinner> spinner_;
   ros::Subscriber fix_subscriber_;
+  ros::Subscriber gga_subscriber_;
   ros::Subscriber heading_subscriber_;
   ros::Subscriber odom_subscriber_;
   ros::Subscriber error_current_subscriber_;
@@ -307,12 +317,16 @@ private:
   ros::Subscriber error_std_y_subscriber_;
   ros::Subscriber error_summary_subscriber_;
   ros::Subscriber can_subscriber_;
+  ros::Subscriber steering_angle_subscriber_, steering_left_subscriber_;
+  ros::Subscriber steering_right_subscriber_, steering_command_subscriber_;
+  SteeringCheck steering_check_;
   ros::Subscriber scan_subscriber_;
   ros::Subscriber navigation_subscriber_;
   ros::Subscriber rabbit_status_subscriber_;
   ros::Subscriber platform_status_subscriber_;
   ros::Subscriber platform_inbox_subscriber_;
   ros::Subscriber remote_target_subscriber_;
+  ros::Subscriber camera_info_subscriber_;
   ros::Subscriber camera_image_subscriber_;
   ros::Subscriber debug_image_subscriber_;
   ros::Subscriber detections_subscriber_;
@@ -321,6 +335,9 @@ private:
   ros::Subscriber visual_state_subscriber_;
   ros::Subscriber visual_status_subscriber_;
   ros::Subscriber diagnostics_subscriber_;
+  ros::Publisher overview_publisher_;
+  std::weak_ptr<tf2_ros::Buffer> overview_tf_;
+  std::vector<std::string> previous_markers_;
   ros::Publisher goal_publisher_;
   ros::Publisher cancel_publisher_;
   ros::Publisher error_reset_publisher_;
@@ -334,6 +351,7 @@ private:
   bool has_origin_ = false;
   double origin_latitude_ = 0.0;
   double origin_longitude_ = 0.0;
+  double map_yaw_ = 0.;
   QTimer master_probe_timer_;
   QFutureWatcher<MasterProbeResult> master_probe_watcher_;
   QTimer ui_refresh_timer_;
@@ -345,6 +363,11 @@ private:
   QWidget* rviz_host_ = nullptr;
   QVBoxLayout* rviz_layout_ = nullptr;
   QLabel* rviz_placeholder_ = nullptr;
+  QWidget* map_key_ = nullptr;
+  QLabel* map_caption_ = nullptr;
+  QCheckBox* show_library_ = nullptr;
+  void refreshOverviewMap(const TelemetrySnapshot& data, const QJsonObject& platform,
+                          const QJsonObject& selectedGroup);
   rviz::VisualizationFrame* rviz_frame_ = nullptr;
   QPlainTextEdit* overview_events_ = nullptr;
   QPlainTextEdit* log_events_ = nullptr;
@@ -353,6 +376,8 @@ private:
   QPushButton* rabbit_publish_button_ = nullptr;
   QPushButton* rabbit_clear_button_ = nullptr;
   QPushButton* record_button_ = nullptr;
+  FullBagPanel* full_bag_ = nullptr;
+  bool close_after_recording_ = false;
   QLabel* overview_camera_preview_ = nullptr;
   QLabel* vision_camera_preview_ = nullptr;
   QPlainTextEdit* vision_detections_ = nullptr;
@@ -391,6 +416,8 @@ private:
   QPlainTextEdit* platform_points_ = nullptr;
   PlatformMessagePanel* platform_messages_ = nullptr;
   PlatformTaskView* platform_work_ = nullptr;
+  CancelFodRow* platform_cancel_fod_ = nullptr;
+  ReturnHomeRow* platform_return_home_ = nullptr;
   PlatformTaskView* detector_reports_ = nullptr;
   QPushButton* platform_cancel_ = nullptr;
   QComboBox* platform_groups_ = nullptr;

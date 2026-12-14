@@ -67,6 +67,13 @@ class DetectorRecoveryQueue:
                 self.reason = '联调已关闭，已撤下 %d 个待收目标' % removed
             return self.reason
 
+    def hold_for_return(self):
+        """Keep listening and keep all queued points, but require a fresh click."""
+        with self.start_lock, self.lock:
+            self.first_report_id = None
+            if self.listening_since is not None:
+                self.reason = '已选择返航，待收点保留，停车后请重新点击启动首个回收任务'
+
     def start_first(self, report_id):
         with self.start_lock, self.lock:
             if self.listening_since is None:
@@ -219,6 +226,8 @@ class DetectorRecoveryQueue:
             group = dict(source='platform_assignment', report_id=number, key='platform-fod:%d' % number,
                          identifier=label, received_ns=row['received_ns'], points=[point])
             with self.lock, self.db:
+                if self.first_report_id is None:
+                    return  # A review stop can arrive during ready().
                 self.db.execute("UPDATE reports SET state='running' WHERE id=?", (number,))
             try:
                 start(group)
@@ -240,15 +249,26 @@ class DetectorRecoveryQueue:
     def finished(self, task):
         self.remember_result(task)
         group = task.get('group') or {}
-        if group.get('source') != 'platform_assignment' or task.get('active'):
+        if task.get('active'):
             return
-        number = group['report_id']
         with self.lock, self.db:
+            # A manual camera pickup can also run between assignments. Keep
+            # listening and retain the FIFO, but revoke this session's auto-start.
+            if task.get('pickup_review_required') and task.get('owns_status'):
+                self.first_report_id = None
+                self.reason = task['reason']
+            if group.get('source') != 'platform_assignment':
+                return
+            number = group['report_id']
             changed = self.db.execute("UPDATE reports SET state=? WHERE id=? AND state='running'",
                                       (task['state'], number)).rowcount
             if changed:
                 self.reason = '目标 #%d：%s' % (number, task['reason'])
-                if task['state'] == 'CANCELED' or (task['state'] == 'FAILED' and not task.get('results')):
+                if task.get('cancel_fod_requested'):
+                    # Disarm this run only. Neither withdraw pending reports nor
+                    # advance the receive cutoff for messages arriving during stop.
+                    self.first_report_id = None
+                elif task['state'] == 'CANCELED' or (task['state'] == 'FAILED' and not task.get('results')):
                     self.listening_since = None
                     self.first_report_id = None
                     self.reason += '；联调已暂停，待收目标保留'

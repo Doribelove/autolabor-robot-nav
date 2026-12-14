@@ -122,6 +122,8 @@ def fod_mode_status_code(state, details=None):
     if state == "FOD_COMPLETE_STOP":
         if not has_details:
             return STATUS_RUNNING  # Wait for the matching result-bearing status.
+        if details.get('pickup_review_required') is True:
+            return STATUS_FAILED
         verification = details.get('verification')
         if (isinstance(verification, dict) and verification.get('result') == 'PASSED'
                 and details.get('sweep_cleanup_confirmed') is True
@@ -478,6 +480,7 @@ class CloudPoseReporter:
                             and self.state.action_status is not None and bool(group_backend.route)
                             and not busy(self.group_runner) and not busy(self.route_runner)
                             and group_backend.idle())
+                self._detector_ready = detector_ready
                 def start_detector_point(group):
                     self.route_runner.cancel('已开始平台派单回收', takeover=True)
                     self.group_runner.start(group, return_to_origin=False)
@@ -492,8 +495,12 @@ class CloudPoseReporter:
                         raise ValueError('当前为离车通信演示，分组回收按钮不执行车辆动作')
                     if request.command in ('detector_on', 'detector_off'):
                         message = self.detector_queue.set_enabled(request.command == 'detector_on')
+                    elif request.command == 'return_home':
+                        message = self._start_return()
+                    elif request.command == 'cancel_fod':
+                        message = self._cancel_fod(json.loads(request.payload))
                     elif request.command == 'start_first':
-                        message = self.detector_queue.start_first(json.loads(request.payload)['report_id'])
+                        message = self._start_first(json.loads(request.payload)['report_id'])
                     elif request.command == 'edit_pending':
                         selection = json.loads(request.payload)
                         message = self.detector_queue.edit_pending(selection['original_ids'], selection['ordered_ids'])
@@ -509,6 +516,7 @@ class CloudPoseReporter:
                             selected = next((g for g in self.remote_inbox.groups() if g['key'] == key), None)
                             if selected is None:
                                 raise ValueError('所选组不存在，请刷新已接收消息')
+                            selected = dict(selected, source='platform_group')
                         sync_waypoint = self.group_sync_waypoint if request.command == 'start_sync' else None
                         if request.command == 'start_sync' and not sync_waypoint:
                             raise ValueError('尚未记录同步导航点')
@@ -605,6 +613,47 @@ class CloudPoseReporter:
                          self.remote_navigation_callback, queue_size=1)
         self.publish_status(False, "waiting for RabbitMQ connection")
 
+    def _return_home_status(self):
+        if not getattr(self, 'group_runner', None) or getattr(self.state, 'simulated', False):
+            return dict(available=False, active=False, reason='当前未启用实车回收')
+        home = self.group_runner.home_status()
+        if home['available']:
+            if (not self._detector_ready() or
+                    action_status_code(self.state.action_status) == STATUS_RUNNING):
+                home.update(available=False, reason='等待当前任务结束或解除制动')
+            elif self.group_runner.backend.departure() is None:
+                home.update(available=False, reason='等待有效 GPS 定位')
+        return home
+
+    def _start_return(self):
+        # Serialized with automatic dispatch, route takeover and the Qt first click.
+        # No coordinates from the command payload or a previous session are used.
+        with self.task_start_lock:
+            home = self._return_home_status()
+            if not home['available']:
+                raise ValueError(home['reason'])
+            self.group_runner.start_return()
+            self.detector_queue.hold_for_return()
+            self.route_runner.cancel('已开始手动返航', takeover=True)
+            return '已启动返航，待收点保留，到达后停车等待手动启动'
+
+    def _cancel_fod(self, selection):
+        if getattr(self.state, 'simulated', False) or not isinstance(selection, dict):
+            raise ValueError('需要当前实车 FOD 任务的执行编号和队列编号')
+        with self.task_start_lock:
+            self.group_runner.cancel_fod(selection.get('run_id'), selection.get('report_id'))
+            return '已请求取消当前 FOD，保留后续派单，收尾后请重新点击「启动首个回收任务」'
+
+    def _start_first(self, report_id):
+        with self.task_start_lock:
+            if self.group_runner.home_status()['active']:
+                raise ValueError('正在返航，请停车后再启动回收')
+            task = self.group_runner.snapshot()
+            worker = self.group_runner.thread
+            if task.get('cancel_fod_requested') and (task.get('active') or (worker and worker.is_alive())):
+                raise ValueError('当前 FOD 正在取消，请等待收尾结束')
+            return self.detector_queue.start_first(report_id)
+
     def remote_navigation_callback(self, message):
         try:
             value = json.loads(message.data)
@@ -662,8 +711,9 @@ class CloudPoseReporter:
             "task": getattr(self, 'task_status', {}),
             "groups": self.remote_inbox.groups() if getattr(self, 'remote_inbox', None) else [],
             "latest_fod": self.remote_inbox.target_status() if getattr(self, 'remote_inbox', None) else {},
-            "group_task": self.group_runner.snapshot() if getattr(self, 'group_runner', None) else {},
+            "group_task": self.group_runner.snapshot(for_operator=True) if getattr(self, 'group_runner', None) else {},
             "group_execution_available": getattr(self, 'group_runner', None) is not None,
+            "return_home": self._return_home_status(),
             "detector_queue": self.detector_queue.snapshot() if getattr(self, 'detector_queue', None) else {},
             "group_sync_waypoint": getattr(self, 'group_sync_waypoint', None),
             "routes": self.remote_inbox.routes() if getattr(self, 'remote_inbox', None) else [],

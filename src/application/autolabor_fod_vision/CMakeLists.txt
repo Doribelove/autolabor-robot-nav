@@ -36,6 +36,7 @@ catkin_package(
 
 catkin_install_python(PROGRAMS
   scripts/fod_detector_node.py
+  scripts/fod_person_risk_node.py
   scripts/fod_ground_projector_node.py
   scripts/fod_image_quality_controller_node.py
   scripts/fod_media_source_node.py
@@ -51,11 +52,13 @@ install(DIRECTORY config launch
 
 if(CATKIN_ENABLE_TESTING)
   catkin_add_nosetests(test/test_camera_info.py)
+  catkin_add_nosetests(test/test_airport_filter.py)
   catkin_add_nosetests(test/test_image_quality.py)
   catkin_add_nosetests(test/test_projection.py)
   catkin_add_nosetests(test/test_tracking.py)
   catkin_add_nosetests(test/test_preview_tracking.py)
   catkin_add_nosetests(test/test_detector_preview_contract.py)
+  catkin_add_nosetests(test/test_person_risk.py)
   catkin_add_nosetests(test/test_detection_roi.py)
   catkin_add_nosetests(test/test_depth.py)
 endif()

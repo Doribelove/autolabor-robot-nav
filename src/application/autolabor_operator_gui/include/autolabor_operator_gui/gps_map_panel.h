@@ -52,6 +52,8 @@ public:
   explicit FodTargetsPanel(QWidget* parent=nullptr);
   void setOnline(bool online);
   void loadPoints(const QJsonArray& points);
+  QJsonObject selectedTarget() const;
+  QJsonArray savedTargets() const { return loaded_ ? targets_ : QJsonArray(); }
   void showRecoveryStatus(const QString& message);
 Q_SIGNALS:
   void operationEvent(const QString& text,bool error);

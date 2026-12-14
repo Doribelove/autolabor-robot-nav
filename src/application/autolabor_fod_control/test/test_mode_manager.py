@@ -73,7 +73,11 @@ class NewGoalAfterRecoveryTest(unittest.TestCase):
 
     def test_new_goal_clears_retained_route_before_returning_to_gps(self):
         order = []
-        self.node._return_to_gps = mock.Mock(side_effect=lambda reason: (order.append("resume") or True, "ready"))
+        def resume(reason, *, new_goal):
+            self.assertTrue(new_goal)
+            order.append("resume")
+            return True, "ready"
+        self.node._return_to_gps = mock.Mock(side_effect=resume)
         service = mock.Mock(side_effect=lambda: (order.append("clear") or SimpleNamespace(success=True)))
         with mock.patch.object(self.module.rospy, "wait_for_service"), \
                 mock.patch.object(self.module.rospy, "ServiceProxy", return_value=service):

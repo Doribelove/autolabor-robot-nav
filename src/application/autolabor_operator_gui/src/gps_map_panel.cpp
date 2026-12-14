@@ -290,15 +290,29 @@ void FodTargetsPanel::showRecoveryStatus(const QString& message)
   recovery_status_->setText(message);
   recovery_status_->setVisible(!message.isEmpty());
 }
+QJsonObject FodTargetsPanel::selectedTarget() const
+{
+  const int row = table_->currentRow();
+  if (!loaded_ || row < 0 || row >= targets_.size() || table_->selectedItems().isEmpty()) return {};
+  return targets_.at(row).toObject();
+}
 void FodTargetsPanel::loadPoints(const QJsonArray& points)
 {
-  targets_=points;QSignalBlocker block(table_);table_->setRowCount(points.size());
+  const auto previous = selectedTarget();
+  targets_=points;
+  QSignalBlocker block(table_);
+  table_->setCurrentCell(-1,-1);
+  table_->setRowCount(points.size());
   for (int i = 0; i < points.size(); ++i) {
     const auto p = points[i].toObject();
     item(table_, i, 0, p["name"].toString());
     item(table_, i, 1, QString::number(p["longitude"].toDouble(), 'f', 8));
     item(table_, i, 2, QString::number(p["latitude"].toDouble(), 'f', 8));
     item(table_, i, 4, p["fod_id"].isDouble() ? QString::number(p["fod_id"].toVariant().toLongLong()) : QStringLiteral("—"));
+  }
+  if (!previous.isEmpty()) {
+    for (int row=0; row<points.size(); ++row)
+      if (points.at(row).toObject()==previous) { table_->selectRow(row); break; }
   }
   loaded_=true;refreshDistances();preview(preview_,{},targets_,have_fix_,fix_lat_,fix_lon_,airport_);
 }

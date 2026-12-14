@@ -27,6 +27,168 @@ SPEC.loader.exec_module(REPORTER)
 
 
 class FodCloudPoseReporterTest(unittest.TestCase):
+    def test_cancel_fod_keeps_batch_and_later_deliveries_until_new_click(self):
+        from fod_platform_groups import GroupRunner
+        from test_fod_platform_groups import FakeBackend
+        from fod_platform_inbox import message_plan
+        reporter = REPORTER.CloudPoseReporter.__new__(REPORTER.CloudPoseReporter)
+        reporter.state = SimpleNamespace(simulated=False)
+        reporter.task_start_lock = threading.RLock()
+        backend = FakeBackend([])
+        waiting, stopping, release = threading.Event(), threading.Event(), threading.Event()
+
+        def wait(point, receipt, recovery, check, progress):
+            waiting.set()
+            if not runner.cancel_event.wait(4):
+                raise RuntimeError('cancel timeout')
+            check()
+
+        def stop():
+            stopping.set()
+            if not release.wait(4):
+                raise RuntimeError('cleanup timeout')
+
+        def deliver(*numbers):
+            doc = dict(datatype='FOD_TARGETS', vehicleId='FOD-102', missionId='M',
+                       data=[dict(id=n, lat=30., lon=104.+n/10000.) for n in numbers])
+            record = dict(decode_incoming(json.dumps(doc).encode(), 'FOD-102'),
+                          system_ns=time.time_ns(), exchange='autopilot.mission.direct')
+            queue.receive(record, message_plan(record))
+
+        backend.wait_result, backend.stop = wait, stop
+        with tempfile.TemporaryDirectory() as folder:
+            queue = reporter.detector_queue = DetectorRecoveryQueue(Path(folder)/'queue.db', reporter.task_start_lock)
+            self.addCleanup(queue.db.close)
+            queue.set_enabled(True)
+            runner = reporter.group_runner = GroupRunner(backend, Path(folder)/'group.json', queue.finished)
+            deliver(241, 242)
+            first = queue.snapshot()['next_id']
+            reporter._start_first(first)
+            queue.dispatch(lambda:True, lambda g:runner.start(g, return_to_origin=False))
+            try:
+                self.assertTrue(waiting.wait(3))
+                task = runner.snapshot(for_operator=True)
+                self.assertTrue(task['cancel_fod_available'])
+                request = dict(run_id=task['run_id'], report_id=first)
+                for stale in (None, {}, dict(request, run_id='prior'), dict(request, report_id=True),
+                              dict(request, report_id=first+1)):
+                    with self.assertRaises(ValueError):
+                        reporter._cancel_fod(stale)
+                reporter.state.simulated = True
+                with self.assertRaises(ValueError):
+                    reporter._cancel_fod(request)
+                reporter.state.simulated = False
+                self.assertFalse(runner.cancel_event.is_set())
+                reporter._cancel_fod(request)
+                self.assertTrue(stopping.wait(3))
+                self.assertFalse(runner.snapshot(for_operator=True)['cancel_fod_available'])
+                with self.assertRaises(ValueError):
+                    reporter._cancel_fod(request)
+                deliver(243)
+                with self.assertRaises(ValueError):
+                    reporter._start_first(queue.snapshot()['next_id'])
+            finally:
+                release.set()
+                runner.thread.join(5)
+            self.assertFalse(runner.thread.is_alive())
+            self.assertEqual(runner.snapshot()['state'], 'CANCELED')
+            self.assertTrue(runner.home_status()['available'])
+            self.assertEqual(len(backend.calls), 1)
+            result = queue.pending_result()
+            self.assertEqual((result['fod_id'], result['status'], result['reason_code']), (241, 7, 0))
+            queue.confirm_result(result['seq'])
+            self.assertIsNone(queue.pending_result())
+            deliver(241, 244)  # Redelivery of the canceled ID is not a new assignment.
+            state = queue.snapshot()
+            self.assertTrue(state['listening'])
+            self.assertFalse(state['enabled'])
+            self.assertEqual(state['pending'], 3)
+            self.assertEqual([p['fod_id'] for b in state['assignments'] for p in b['points']
+                              if p['state'] == 'queued'], [242, 243, 244])
+            started = []
+            queue.dispatch(lambda:True, started.append)
+            self.assertFalse(started)
+            reporter._start_first(state['next_id'])
+            queue.dispatch(lambda:True, started.append)
+            self.assertEqual(started[0]['points'][0]['fod_id'], 242)
+            with self.assertRaises(ValueError):
+                reporter._cancel_fod(request)
+            self.assertTrue(queue.snapshot()['enabled'])
+
+    def test_manual_return_holds_new_and_existing_assignments_until_operator_starts_again(self):
+        from fod_platform_groups import GroupRunner
+        from test_fod_platform_groups import FakeBackend
+        from fod_platform_inbox import message_plan
+        r = REPORTER.CloudPoseReporter.__new__(REPORTER.CloudPoseReporter)
+        r.task_start_lock = threading.RLock()
+        r.state = SimpleNamespace(simulated=False, action_status=GoalStatusArray())
+        r._detector_ready = mock.Mock(return_value=True)
+        r.route_runner = mock.Mock()
+        with tempfile.TemporaryDirectory() as folder:
+            q = r.detector_queue = DetectorRecoveryQueue(Path(folder)/'queue.db',r.task_start_lock)
+            self.addCleanup(q.db.close)
+            q.set_enabled(True)
+            def receive(k):
+                doc = dict(datatype='FOD_TARGETS',vehicleId='FOD-102',missionId='TASK',
+                           data=[dict(id=k,lat=30.,lon=104.+k/1000.)])
+                rec = dict(decode_incoming(json.dumps(doc).encode(),'FOD-102'),system_ns=time.time_ns(),
+                           exchange='autopilot.mission.direct')
+                q.receive(rec,message_plan(rec))
+            backend=FakeBackend(['PASSED'])
+            runner=r.group_runner=GroupRunner(backend,Path(folder)/'group.json',q.finished,hold_seconds=0.)
+            receive(1)
+            receive(2)
+            with self.assertRaises(ValueError):
+                r._start_return()
+            r._start_first(q.snapshot()['next_id'])
+            q.dispatch(lambda:True,lambda g:runner.start(g,asynchronous=False,return_to_origin=False))
+            seq=q.pending_result()['seq']
+            q.confirm_result(seq)
+            r._detector_ready.return_value=False
+            with self.assertRaises(ValueError):
+                r._start_return()
+            r._detector_ready.return_value=True
+            r.state.action_status.status_list = [GoalStatus(status=GoalStatus.ACTIVE)]
+            with self.assertRaises(ValueError):
+                r._start_return()
+            r.state.action_status.status_list = []
+            with mock.patch.object(backend,'departure',return_value=None):
+                with self.assertRaises(ValueError):
+                    r._start_return()
+            r.state.simulated=True
+            with self.assertRaises(ValueError):
+                r._start_return()
+            r.state.simulated=False
+            self.assertTrue(q.snapshot()['enabled'])
+            arrived=threading.Event()
+            def wait(point,receipt,recovery,check,progress):
+                if not arrived.wait(3):raise RuntimeError('test timeout')
+                return dict(result='GPS_ARRIVED')
+            backend.wait_result=wait
+            r._start_return()
+            try:
+                self.assertTrue(r._return_home_status()['active'])
+                self.assertFalse(q.snapshot()['enabled'])
+                with self.assertRaises(ValueError):
+                    r._start_return()
+                with self.assertRaises(ValueError):
+                    r._start_first(q.snapshot()['next_id'])
+                receive(3)
+                self.assertTrue(q.snapshot()['listening'])
+                self.assertEqual(q.snapshot()['pending'],2)
+            finally:
+                arrived.set()
+                runner.thread.join(3)
+            self.assertEqual(runner.snapshot()['state'],'COMPLETED')
+            self.assertIsNone(q.pending_result())
+            self.assertEqual(len(backend.calls),2)
+            started=[]
+            q.dispatch(lambda:True,started.append)
+            self.assertFalse(started)
+            r._start_first(q.snapshot()['next_id'])
+            q.dispatch(lambda:True,started.append)
+            self.assertEqual(started[0]['points'][0]['fod_id'],2)
+
     def test_numbered_results_retry_in_order_and_preserve_raw_faults_and_schema(self):
         reporter = REPORTER.CloudPoseReporter.__new__(REPORTER.CloudPoseReporter)
         reporter.command, reporter.device = '1008', 'FOD-102'
@@ -139,6 +301,7 @@ class FodCloudPoseReporterTest(unittest.TestCase):
                 value = dict(details, verification={'result': result})
                 self.assertEqual(REPORTER.fod_mode_status_code(value['state'], value), 7)
         for updates in ({'sweep_cleanup_pending': True}, {'sweep_cleanup_confirmed': False},
+                        {'pickup_review_required': True},
                         {'verification': None}, {'verification': {}}):
             value = dict(details, **updates)
             self.assertEqual(REPORTER.fod_mode_status_code(value['state'], value), 7)

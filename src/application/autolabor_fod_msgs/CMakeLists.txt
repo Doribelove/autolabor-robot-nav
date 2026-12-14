@@ -12,6 +12,7 @@ add_message_files(
   FILES
   FodDetection.msg
   FodDetectionArray.msg
+  FodCandidateFrame.msg
   FodGroundObservation.msg
   FodGroundObservationArray.msg
   FodTarget.msg

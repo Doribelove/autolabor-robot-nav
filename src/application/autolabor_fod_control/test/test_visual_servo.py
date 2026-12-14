@@ -1112,6 +1112,7 @@ class NearestSingleTargetTest(unittest.TestCase):
         node.last_detection_stamp=None
         node.detection_sequence=0
         node.detection_queue=deque(maxlen=8)
+        node.pickup_frames=deque(maxlen=48)
         node.detection_queue_overflow=False
         for stamp in (10,10.03):
             message=FodDetectionArray()

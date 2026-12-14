@@ -71,13 +71,20 @@ private Q_SLOTS:
     QCOMPARE(table->item(0,4)->text(),QStringLiteral("—"));
     QCOMPARE(table->item(2,4)->text(),QStringLiteral("299900"));
     QCOMPARE(requests.count(),0);
+    QVERIFY(panel.selectedTarget().isEmpty());
     table->selectRow(2);
+    QCOMPARE(panel.selectedTarget(),points.at(2).toObject());
     QCOMPARE(requests.count(),0);
     panel.findChild<QPushButton*>("fodTargetsSend")->click();
     QCOMPARE(requests.count(),1);
     QCOMPARE(requests.at(0).at(0).toString(),QString("pt2"));
     QCOMPARE(requests.at(0).at(1).toDouble(),30.30145079);
     QCOMPARE(requests.at(0).at(2).toDouble(),104.3904909);
+    panel.loadPoints({points.at(2),points.at(0)});
+    QCOMPARE(panel.selectedTarget(),points.at(2).toObject());
+    panel.loadPoints({points.at(1),points.at(0)});
+    QVERIFY(panel.selectedTarget().isEmpty());
+    QCOMPARE(requests.count(),1);
     KeepoutPanel keepout;
     QVERIFY(keepout.configuration()["polygons"].toArray().isEmpty());
   }

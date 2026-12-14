@@ -1,5 +1,6 @@
 #include <autolabor_operator_gui/platform_message_panel.h>
 #include <autolabor_operator_gui/platform_task_view.h>
+#include <autolabor_operator_gui/pickup_notice.h>
 
 #include <QComboBox>
 #include <QDialog>
@@ -30,6 +31,307 @@ class PlatformMessageTest : public QObject
 {
   Q_OBJECT
 private slots:
+  void cancelTargetsOnlyTheAssignmentShownAtPress()
+  {
+    autolabor_operator_gui::CancelFodRow row;
+    row.show();
+    auto* button = row.button();
+    auto* status = row.findChild<QLabel*>();
+    QJsonObject sent;
+    connect(button, &QPushButton::clicked, &row, [&]() { sent = row.takeSelection(); });
+    QJsonObject group{{"source","platform_assignment"},{"report_id",8},{"points",QJsonArray{QJsonObject{{"fod_id",262017}}}}};
+    QJsonObject task{{"active",true},{"cancel_fod_available",true},{"run_id","first"},{"group",group}};
+    auto refresh = [&]() { row.refresh({{"group_task", task}}, true, false, 100); };
+    QVERIFY(!button->isEnabled());
+    refresh();
+    QVERIFY(button->isEnabled());
+    QVERIFY(status->text().contains("262017"));
+    QTest::mousePress(button, Qt::LeftButton);
+    group["report_id"] = 9;
+    task["group"] = group;
+    task["run_id"] = "next";
+    refresh();
+    QTest::mouseRelease(button, Qt::LeftButton);
+    QVERIFY(sent.isEmpty());
+    button->click();
+    const QJsonObject expected{{"run_id","next"},{"report_id",9}};
+    QCOMPARE(sent, expected);
+    refresh();
+    QVERIFY(!button->isEnabled());
+    row.requestFailed();
+    refresh();
+    QVERIFY(button->isEnabled());
+    row.refresh({{"group_task",task}}, false, false, 100);
+    QVERIFY(!button->isEnabled());
+    row.refresh({{"group_task",task}}, true, true, 100);
+    QVERIFY(!button->isEnabled());
+    row.refresh({{"group_task",task},{"simulation",true}}, true, false, 100);
+    QVERIFY(!button->isEnabled());
+    for (const QString key : {"return_home", "route_task"}) {
+      row.refresh({{"group_task",task},{key,QJsonObject{{"active",true}}}}, true, false, 100);
+      QVERIFY(!button->isEnabled());
+    }
+    for (const QString key : {"active", "run_id", "cancel_fod_available"}) {
+      auto missing = task;
+      missing.remove(key);
+      row.refresh({{"group_task",missing}}, true, false, 100);
+      QVERIFY(!button->isEnabled());
+    }
+    for (const QString source : {"platform_group", "qt_fod_target", "manual_return"}) {
+      task["group"] = QJsonObject{{"source",source},{"report_id",9}};
+      refresh();
+      QVERIFY(!button->isEnabled());
+    }
+    group["report_id"] = 0;
+    task["group"] = group;
+    refresh();
+    QVERIFY(!button->isEnabled());
+  }
+
+  void cancelKeepsNextAssignmentQueuedUntilCleanupFinishes()
+  {
+    autolabor_operator_gui::CancelFodRow row;
+    autolabor_operator_gui::PlatformTaskView view("等待");
+    view.show();
+    auto* tree = view.findChild<QTreeWidget*>();
+    QJsonObject run{{"active",true},{"cancel_fod_requested",true},{"started_ns",110},
+                    {"group",QJsonObject{{"source","platform_assignment"},{"report_id",8}}}};
+    QJsonObject point{{"report_id",8},{"fod_id",262017},{"state","running"}};
+    QJsonObject next{{"report_id",9},{"fod_id",262018},{"state","queued"}};
+    auto refresh = [&]() {
+      QJsonObject delivery{{"first_id",8},{"points",QJsonArray{point,next}}};
+      QJsonObject queue{{"assignments",QJsonArray{delivery}},{"listening",true},{"enabled",false},{"next_id",9},{"pending",1}};
+      QJsonObject platform{{"group_task",run},{"detector_queue",queue}};
+      row.refresh(platform, true, false, 100);
+      view.showRecovery(platform, true);
+    };
+    refresh();
+    QVERIFY(!row.button()->isEnabled());
+    QCOMPARE(tree->topLevelItem(0)->child(0)->text(1), QString("取消中"));
+    QCOMPARE(tree->topLevelItem(0)->child(1)->text(1), QString("排队中"));
+    run["active"] = false;
+    run["state"] = "CANCELED";
+    run["reason"] = "已取消当前点";
+    point["state"] = "CANCELED";
+    refresh();
+    QVERIFY(!row.button()->isEnabled());
+    QVERIFY(row.findChild<QLabel*>()->text().contains("已取消当前点"));
+    QCOMPARE(tree->topLevelItem(0)->child(0)->text(1), QString("已取消"));
+    QCOMPARE(tree->topLevelItem(0)->child(1)->text(1), QString("待手动启动"));
+  }
+
+  void returnHomeRequiresFreshAvailableOriginAndExplicitClick()
+  {
+    autolabor_operator_gui::ReturnHomeRow row;
+    auto* button = row.button();
+    auto* status = row.findChild<QLabel*>();
+    QSignalSpy clicks(button, &QPushButton::clicked);
+    QVERIFY(!button->isEnabled());
+    row.refresh({}, true, false, {});
+    QVERIFY(!button->isEnabled());
+    QJsonObject home{{"available",true},{"active",false},{"latitude",30.0}};
+    row.refresh({{"return_home",home}}, true, false, {});
+    QVERIFY(!button->isEnabled());
+    home["longitude"] = 104.0;
+    const QJsonObject platform{{"return_home",home}};
+    row.refresh(platform, true, false, "111.2 米");
+    QVERIFY(button->isEnabled());
+    QVERIFY(status->text().contains("111.2 米"));
+    QVERIFY(status->toolTip().contains("104.00000000"));
+    QCOMPARE(clicks.count(), 0);
+    button->click();
+    QCOMPARE(clicks.count(), 1);
+    row.refresh(platform, false, false, "111.2 米");
+    QVERIFY(!button->isEnabled());
+    QVERIFY(status->toolTip().isEmpty());
+    QVERIFY(!status->text().contains("111.2 米"));
+    row.refresh(platform, true, true, {});
+    QVERIFY(!button->isEnabled());
+    for (const QString key : {"group_task", "route_task"}) {
+      row.refresh({{"return_home",home},{key,QJsonObject{{"active",true}}}}, true, false, {});
+      QVERIFY(!button->isEnabled());
+    }
+    row.refresh({{"return_home",home},{"simulation",true}}, true, false, {});
+    QVERIFY(!button->isEnabled());
+    row.refresh({{"return_home",home},{"navigation",QJsonObject{{"remote_paused",true}}}}, true, false, {});
+    QVERIFY(!button->isEnabled());
+    home["available"] = false;
+    home["reason"] = "等待定位";
+    row.refresh({{"return_home",home}}, true, false, {});
+    QVERIFY(!button->isEnabled());
+    QVERIFY(status->text().contains("等待定位"));
+    home["active"] = true;
+    row.refresh({{"return_home",home}}, true, false, {});
+    QVERIFY(!button->isEnabled());
+    QVERIFY(status->text().contains("停止返航"));
+    button->click();
+    QCOMPARE(clicks.count(), 1);
+  }
+
+  void newAssignmentsStayQueuedUntilReturnHomeFinishes()
+  {
+    autolabor_operator_gui::PlatformTaskView view("等待");
+    view.show();
+    auto* tree = view.findChild<QTreeWidget*>();
+    QJsonObject home{{"latitude",30.0},{"longitude",104.0},{"active",true}};
+    QJsonObject run{{"group",QJsonObject{{"source","manual_return"}}},{"active",true},
+                    {"state","RETURNING"},{"current_point",home},{"point_count",0}};
+    QJsonObject point{{"report_id",8},{"fod_id",210005},{"state","queued"},{"latitude",30.001},{"longitude",104.0}};
+    QJsonObject delivery{{"first_id",8},{"points",QJsonArray{point}}};
+    QJsonObject queue{{"listening",true},{"enabled",false},{"next_id",8},{"pending",1},
+                      {"assignments",QJsonArray{delivery}}};
+    view.showRecovery({{"return_home",home},{"group_task",run},{"detector_queue",queue}}, true);
+    view.setPosition(true, 30.001, 104.);
+    QCOMPARE(tree->topLevelItemCount(), 2);
+    QCOMPARE(tree->topLevelItem(0)->text(0), QString("手动返航"));
+    QCOMPARE(tree->topLevelItem(0)->text(1), QString("返航中"));
+    QCOMPARE(tree->topLevelItem(0)->childCount(), 1);
+    QCOMPARE(tree->topLevelItem(0)->child(0)->text(3), QString("111.2 米"));
+    QCOMPARE(tree->topLevelItem(1)->child(0)->text(1), QString("排队中"));
+    home["active"] = false;
+    run["active"] = false;
+    run["state"] = "COMPLETED";
+    view.showRecovery({{"return_home",home},{"group_task",run},{"detector_queue",queue}}, true);
+    QCOMPARE(tree->topLevelItemCount(), 1);
+    QVERIFY(tree->topLevelItem(0)->child(0)->text(0).contains("210005"));
+    QCOMPARE(tree->topLevelItem(0)->child(0)->text(1), QString("待手动启动"));
+  }
+
+  void rawReviewOnlyForStoppedGroupsWithUncertainOrSideEvidence()
+  {
+    using autolabor_operator_gui::needsRawReview;
+    QJsonObject mode{{"group_profile",true},{"state","FOD_COMPLETE_STOP"},{"pickup_review_required",true}};
+    QVERIFY(!needsRawReview({}));
+    QVERIFY(!needsRawReview(mode));
+    mode["verification"] = QJsonObject{{"side_review",true}};
+    QVERIFY(needsRawReview(mode));
+    mode["verification"] = QJsonObject{{"uncertain_review",true}};
+    QVERIFY(needsRawReview(mode));
+    mode["state"] = "FOD_VERIFY";
+    QVERIFY(!needsRawReview(mode));
+    mode["state"] = "FOD_COMPLETE_STOP";
+    mode["pickup_review_required"] = false;
+    QVERIFY(!needsRawReview(mode));
+    mode["pickup_review_required"] = true;
+    mode["group_profile"] = false;
+    QVERIFY(!needsRawReview(mode));
+  }
+
+  void rawReviewUpdatesAndNeverReusesAnOldBoxOrFrame()
+  {
+    using autolabor_operator_gui::reviewPreview;
+    QImage raw(16,16,QImage::Format_RGB32), debug(16,16,QImage::Format_RGB32);
+    raw.fill(Qt::red);
+    debug.fill(Qt::blue);
+    const auto live = reviewPreview(raw,.08,debug,.01,.10);
+    QCOMPARE(live.image,raw);
+    QVERIFY(live.source.contains("实时原图"));
+    raw.fill(Qt::green);
+    const auto next = reviewPreview(raw,.01,debug,.02,.20);
+    QCOMPARE(next.image,raw);
+    QVERIFY(next.image != live.image);
+    const auto fallback = reviewPreview(raw,.51,debug,.1,1.);
+    QCOMPARE(fallback.image,debug);
+    QVERIFY(fallback.source.contains("回退"));
+    QVERIFY(fallback.source.contains("/fod/debug/image"));
+    const auto stale = reviewPreview(raw,.7,debug,.6,2.);
+    QVERIFY(stale.image.isNull());
+    QVERIFY(stale.source.contains("等待"));
+    QVERIFY(reviewPreview(raw,.1,debug,.1,.05).image.isNull());
+    QVERIFY(reviewPreview({},.01,{},.01,2.).image.isNull());
+  }
+
+  void pickupUsesOnlyFreshGroupSignalsAndShowsActualMeasurements()
+  {
+    using autolabor_operator_gui::pickupNotice;
+    QJsonObject mode{{"state","FOD_ACTIVE"},{"group_profile",true},{"group_handoff_track_id",808},
+                     {"person_detected",false},{"person_monitor_available",true},{"predicted_stop_m",0.37}};
+    QJsonObject visual{{"state","APPROACH"},{"target_track_id",816},{"target_locked",true},
+                       {"pickup_hint","已锁定框 816"},
+                       {"pickup_width_m",.036},{"pickup_shift_m",.022}};
+    const auto on = pickupNotice(mode,visual,{});
+    QVERIFY(!on.attention);
+    QVERIFY(on.text.contains("交接 #808"));
+    QVERIFY(on.text.contains("锁定 #816"));
+    QCOMPARE(on.text.count("816"),1);
+    QVERIFY(on.text.contains("估宽 3.6 cm"));
+    QVERIFY(on.text.contains("短时位移 2.2 cm"));
+    QVERIFY(on.text.contains("预计滑行 0.37 m"));
+    QVERIFY(!on.text.contains("无人"));
+    QVERIFY(!pickupNotice(mode,{},{}).text.contains("816"));
+    QVERIFY(pickupNotice({},visual,{}).text.isEmpty());
+    mode["group_profile"] = false;
+    QVERIFY(pickupNotice(mode,visual,{}).text.isEmpty());
+  }
+
+  void acquisitionExplainsWaitWithoutInventingDepthOrPersonnel()
+  {
+    using autolabor_operator_gui::pickupNotice;
+    QJsonObject mode{{"state","FOD_ACTIVE"},{"group_profile",true},{"predicted_stop_m",QJsonValue::Null}};
+    QJsonObject visual{{"state","ACQUIRE"},{"pickup_wait_sec",1.9},{"pickup_width_m",QJsonValue::Null}};
+    QVERIFY(pickupNotice(mode,visual,{}).text.isEmpty());
+    visual["pickup_wait_sec"]=2.1;
+    mode["person_monitor_available"]=false;
+    visual["pickup_hint"]="未获得有效深度";
+    const auto wait = pickupNotice(mode,visual,{});
+    QVERIFY(wait.attention && !wait.review);
+    QVERIFY(wait.text.contains("寻框 2.1 秒"));
+    QVERIFY(wait.text.contains("未获得有效深度"));
+    QVERIFY(wait.text.contains("人员识别不可用"));
+    QVERIFY(!wait.text.contains("滑行"));
+    QVERIFY(!wait.text.contains("估宽"));
+    visual["pickup_hint"]="寻框已等待 2.0 秒，未获得有效深度";
+    QCOMPARE(pickupNotice(mode,visual,{}).text, wait.text);
+    mode["person_monitor_available"]=true;
+    mode["person_detected"]=QJsonValue::Null;
+    QVERIFY(pickupNotice(mode,visual,{}).text.contains("状态未知"));
+    mode["person_detected"]=true;
+    QVERIFY(pickupNotice(mode,visual,{}).text.contains("检测到人员"));
+  }
+
+  void reviewPersistsOnlyWhileOwnedAndSuppressesOldMeasurements()
+  {
+    using autolabor_operator_gui::pickupNotice;
+    QJsonObject mode{{"state","FOD_COMPLETE_STOP"},{"group_profile",true},{"pickup_review_required",true},
+                     {"verification",QJsonObject{{"side_review",true},{"side_track_id",1868}}}};
+    const QJsonObject visual{{"pickup_wait_sec",10},{"pickup_hint","过期视觉提示"},{"state","ACQUIRE"}};
+    const auto review = pickupNotice(mode,visual,{});
+    QVERIFY(review.review && review.attention);
+    QVERIFY(review.text.contains("侧区疑似残留 #1868"));
+    QVERIFY(review.text.contains("待现场确认"));
+    QVERIFY(review.text.contains("勿自动重试"));
+    QVERIFY(!review.text.contains("过期视觉提示"));
+    QJsonObject task{{"owns_status",true},{"pickup_review_required",true},{"pickup_hint","复核区域有目标"},
+                     {"current_point",QJsonObject{{"fod_id",299900}}}};
+    QVERIFY(pickupNotice({}, {}, task).review);
+    QVERIFY(pickupNotice({}, {}, task).text.contains("复核区域有目标"));
+    QVERIFY(pickupNotice({}, {}, task).text.contains("FOD ID 299900"));
+    task["owns_status"]=false;
+    QVERIFY(!pickupNotice({},visual,task).review);
+    QVERIFY(pickupNotice({},visual,task).text.isEmpty());
+  }
+
+  void pendingReviewIsBoundToTheRightReport()
+  {
+    autolabor_operator_gui::PlatformTaskView view("等待");
+    auto* tree = view.findChild<QTreeWidget*>();
+    QJsonObject run{{"owns_status",true},{"pickup_review_required",true},
+                    {"group",QJsonObject{{"source","platform_assignment"},{"report_id",8}}}};
+    QJsonObject delivery{{"first_id",7},{"points",QJsonArray{
+        QJsonObject{{"report_id",7},{"state","FAILED"}},QJsonObject{{"report_id",8},{"state","FAILED"}},
+        QJsonObject{{"report_id",9},{"state","queued"}}}}};
+    QJsonObject queue{{"assignments",QJsonArray{delivery}},{"listening",true},{"next_id",9},{"pending",1}};
+    view.showRecovery({{"group_task",run},{"detector_queue",queue}}, true);
+    QCOMPARE(tree->topLevelItemCount(), 1);
+    const auto* row = tree->topLevelItem(0);
+    QCOMPARE(row->child(0)->text(1), QString("回收失败"));
+    QCOMPARE(row->child(1)->text(1), QString("待现场确认"));
+    QCOMPARE(row->child(2)->text(1), QString("待手动启动"));
+    run["owns_status"]=false;
+    view.showRecovery({{"group_task",run},{"detector_queue",queue}}, true);
+    QCOMPARE(tree->topLevelItem(0)->child(1)->text(1), QString("回收失败"));
+  }
+
   void editPendingPointsUsesExecutionOrderAndOnlyAppliesOnConfirmation()
   {
     autolabor_operator_gui::PlatformTaskView view("等待");

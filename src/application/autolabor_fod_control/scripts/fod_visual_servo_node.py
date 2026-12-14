@@ -16,6 +16,7 @@ from collections import deque
 from dataclasses import dataclass, replace
 import json
 import math
+import os
 import threading
 import time
 from typing import Optional, Tuple
@@ -23,6 +24,10 @@ from typing import Optional, Tuple
 import rosgraph
 import rospy
 import tf2_ros
+from autolabor_fod_control.pickup_review import (
+    Assessment, MAX_SHIFT_M, REVIEW_STATE, SEARCH_STATE, WAIT_ALERT_SEC, displacement,
+    central_box, extra_small_candidate, loss_warning, screen,
+)
 from autolabor_fod_control.gps_recovery import (
     FOD_ACQUIRE_MAX_RANGE_M, FOD_GOAL_RADIUS_M, depth_point_in_world, depth_steering_curvature,
     detection_outside_vehicle, point_matches_recovery_goal,
@@ -114,6 +119,7 @@ class DetectionFrame:
     observations: Tuple[PixelDetection, ...]
     candidates: Tuple[PixelDetection, ...]
     error: str = ""
+    rejected_track_ids: Tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -175,6 +181,11 @@ def parse_class_names(value):
 class FodVisualServoNode:
     def __init__(self):
         self.detections_topic = rospy.get_param("~detections_topic", "/fod/detections")
+        detection_type, detection_cb = FodDetectionArray, self._detection_cb
+        if os.environ.get("FOD_AIRPORT_CANDIDATES") == "1":
+            from autolabor_fod_msgs.msg import FodCandidateFrame
+            self.detections_topic = "/fod/airport_frame"
+            detection_type, detection_cb = FodCandidateFrame, self._airport_frame_cb
         self.camera_info_topic = rospy.get_param(
             "~camera_info_topic", "/fod_camera/camera_info"
         )
@@ -425,6 +436,8 @@ class FodVisualServoNode:
         self.latest_odom = None
         self.odom_queue = deque(maxlen=300)
         self.odom_history = deque(maxlen=300)
+        self.pickup_frames = deque(maxlen=48)
+        self._clear_pickup_evidence()
         self.odom_sequence = 0
         self.odom_queue_overflow = False
         self.last_final_unstopped_odom_sequence = 0
@@ -523,8 +536,8 @@ class FodVisualServoNode:
 
         self.detection_sub = rospy.Subscriber(
             self.detections_topic,
-            FodDetectionArray,
-            self._detection_cb,
+            detection_type,
+            detection_cb,
             queue_size=50,
         )
         self.steering_tf_buffer = tf2_ros.Buffer()
@@ -877,7 +890,10 @@ class FodVisualServoNode:
         if not 1.0 <= self.final_stop_timeout_sec <= 8.0:
             raise ValueError("final stop timeout is invalid")
 
-    def _detection_cb(self, msg):
+    def _airport_frame_cb(self, frame):
+        self._detection_cb(frame.raw, tuple(frame.rejected_track_ids))
+
+    def _detection_cb(self, msg, rejected_track_ids=()):
         receipt = time.monotonic()
         errors = []
         stamp_sec = float(msg.header.stamp.to_sec())
@@ -969,10 +985,13 @@ class FodVisualServoNode:
                 observations=tuple(observations),
                 candidates=tuple(candidates),
                 error="; ".join(errors),
+                rejected_track_ids=rejected_track_ids,
             )
             if len(self.detection_queue) == self.detection_queue.maxlen:
                 self.detection_queue_overflow = True
             self.detection_queue.append(frame)
+            if not frame.error:
+                self.pickup_frames.append(frame)
             self.latest_detection = frame
 
     def _camera_cb(self, msg):
@@ -1894,9 +1913,12 @@ class FodVisualServoNode:
                     self.remote_pause_started = time.monotonic()
                     self.remote_pause_ros_started = rospy.Time.now().to_sec()
                     self.last_locked_frame = None
+                    if self._uses_pickup_review() and self.phase == APPROACH:
+                        self.pickup_hold = True
+                        self.pickup_depth = self.pickup_depth_stamp = None
                     self.edge_turn.cancel()
             elif self.remote_pause_started is not None:
-                if self.phase == ABORT:
+                if self.phase in (ABORT, REVIEW_STATE):
                     return SetBoolResponse(False, '视觉任务已中止，不能用继续命令清除故障')
                 now = time.monotonic()
                 elapsed = now-self.remote_pause_started
@@ -1908,6 +1930,10 @@ class FodVisualServoNode:
                     value = getattr(self, attr)
                     if value is not None:
                         setattr(self, attr, value+elapsed)
+                if getattr(self, 'pickup_acquire_started', None) is not None:
+                    self.pickup_acquire_started += elapsed
+                self.pickup_rejected_since = None
+                self.pickup_search_start = self.pickup_search_latest = None
                 # Do not alter measured sensor timestamps. Restart only the
                 # pending loss grace and stationary-confirmation windows.
                 if self.machine.loss_started_stamp is not None:
@@ -1922,6 +1948,7 @@ class FodVisualServoNode:
         return SetBoolResponse(True, '视觉任务已暂停并保留进度' if request.data else '继续原视觉任务')
 
     def _configure_recovery_profile(self):
+        self._clear_pickup_evidence()
         self.group_profile = bool(rospy.get_param('~group_profile', False))
         self.group_pickup_key = rospy.get_param('~group_pickup_key', '') if self.group_profile else ''
         self.blind_distance_m, self.blind_hard_distance_m = (
@@ -1947,9 +1974,11 @@ class FodVisualServoNode:
             self.operator_disable_requested.set()
             self._hard_stop()
             with self.run_lock:
+                detail = self.pickup_hint if self.phase == REVIEW_STATE else ''
                 self._reset_session(DISABLED, "motion disabled by operator")
                 self._publish_status(force=True)
-            return SetBoolResponse(success=True, message="visual servo disabled; cmd_vel is zero")
+            return SetBoolResponse(success=True, message=(
+                '现场复核：' + detail if detail else "visual servo disabled; cmd_vel is zero"))
 
         if not self.allow_motion:
             return SetBoolResponse(
@@ -1972,6 +2001,7 @@ class FodVisualServoNode:
             now = time.monotonic()
             with self.sensor_lock:
                 self.session_detection_floor = self.detection_sequence
+                self.session_source_floor = rospy.Time.now().to_sec()
                 self.detection_queue.clear()
                 self.odom_queue.clear()
                 self.detection_queue_overflow = False
@@ -2031,7 +2061,19 @@ class FodVisualServoNode:
             ),
         )
 
+    def _clear_pickup_evidence(self):
+        self.pickup_hint = ''
+        self.pickup_score = Assessment()
+        self.pickup_acquire_started = self.pickup_rejected_since = None
+        self.pickup_depth = self.pickup_depth_stamp = None
+        self.pickup_rejection = ''
+        self.pickup_rejections = []
+        self.pickup_precheck_frame = False
+        self.pickup_search_start = self.pickup_search_latest = None
+        self.pickup_hold = False
+
     def _clear_run_metrics(self):
+        self._clear_pickup_evidence()
         self.steering_source = "pixel"
         self.target_lateral_m = None
         self.last_locked_frame = None
@@ -2110,13 +2152,13 @@ class FodVisualServoNode:
                     # rather than briefly labelling the requested stop ABORT.
                     self._hard_stop()
                     self._reset_session(DISABLED, "motion disabled by operator")
-                elif self.phase not in (DISABLED, COMPLETE, ABORT):
+                elif self.phase not in (DISABLED, COMPLETE, ABORT, REVIEW_STATE):
                     self._abort_locked(str(exc))
                 self._publish_status(force=True)
         except Exception as exc:
             rospy.logerr_throttle(1.0, "unexpected visual-servo exception: %s", exc)
             with self.run_lock:
-                if self.phase not in (DISABLED, COMPLETE, ABORT):
+                if self.phase not in (DISABLED, COMPLETE, ABORT, REVIEW_STATE):
                     self._abort_locked("unexpected controller exception: %s" % exc)
                 self._publish_status(force=True)
 
@@ -2134,7 +2176,7 @@ class FodVisualServoNode:
             else:
                 self._discard_odom_events()
             return
-        if self.phase in (DISABLED, COMPLETE, ABORT, GPS_HANDOFF):
+        if self.phase in (DISABLED, COMPLETE, ABORT, REVIEW_STATE, GPS_HANDOFF, SEARCH_STATE):
             self._hard_stop()
             return
 
@@ -2187,11 +2229,13 @@ class FodVisualServoNode:
             self.machine.reset()
             self.last_processed_detection_sequence = detection.sequence
             self.last_processed_odom_sequence = odom.sequence
+            self.pickup_acquire_started = time.monotonic()
             self._transition(
                 ACQUIRE,
                 "prechecks passed; waiting for a target inside the steering capture range "
                 "(required frames: %d)" % self.machine.config.acquire_frames,
             )
+            self._try_precheck_frame(detection)
             return
 
         self._check_health()
@@ -2203,8 +2247,10 @@ class FodVisualServoNode:
         elif self.phase == ACQUIRE:
             self._discard_odom_events()
 
+        if self._group_stream_interrupted():
+            return
         self._process_detection_events()
-        if self.phase == GPS_HANDOFF:
+        if self.phase in (GPS_HANDOFF, REVIEW_STATE, SEARCH_STATE):
             return
 
         if self.phase == APPROACH:
@@ -2310,6 +2356,20 @@ class FodVisualServoNode:
                 % self.max_approach_distance_m
             )
 
+    def _try_precheck_frame(self, frame):
+        # The manager has already confirmed a stop. Use just the last *new*
+        # observation, never the pre-braking seed or an accumulated backlog.
+        if (not getattr(self, 'group_profile', False) or not self.recovery_reference_goal
+                or frame.error or frame.sequence <= self.session_detection_floor
+                or frame.stamp_sec <= self.session_source_floor
+                or frame.receipt_monotonic < self.mode_started_monotonic
+                or not 0 <= time.monotonic() - frame.receipt_monotonic < .35
+                or not 0 <= rospy.Time.now().to_sec() - frame.stamp_sec < .35
+                or self._is_remote_paused() or self.operator_disable_requested.is_set()):
+            return
+        self._process_detection_events((frame,))
+        self.pickup_precheck_frame = self.phase == APPROACH
+
     def _acquisition_candidates(self, frame):
         if not frame.candidates:
             observations = tuple(getattr(frame, "observations", tuple()))
@@ -2323,12 +2383,15 @@ class FodVisualServoNode:
         if self.machine_config.select_nearest_by_depth:
             # Apply the existing capture geometry to every object before
             # choosing the nearest one; bystanders do not veto acquisition.
+            limit = self.acquire_max_abs_horizontal_error
+            if self._uses_pickup_review():
+                limit = max(limit, min(.90, getattr(self, 'max_runtime_horizontal_error', limit)))
             candidates = tuple(d for d in frame.candidates
                                if self.min_acquire_anchor_v_fraction <=
                                self.machine_config.vertical_fraction(d.anchor_v, frame.height) <=
                                self.max_acquire_anchor_v_fraction
                                and abs(horizontal_error(d.anchor_u, self.target_u_px, frame.width)) <=
-                               self.acquire_max_abs_horizontal_error)
+                               limit)
             return candidates, ("no target inside the steering capture range" if not candidates else "")
         if len(frame.candidates) != 1:
             return frame.candidates, ""
@@ -2424,15 +2487,139 @@ class FodVisualServoNode:
             body = self.steering_tf_buffer.lookup_transform(
                 self.expected_base_frame, camera.frame_id, rospy.Time.from_sec(frame.stamp_sec),
                 rospy.Duration(0.08)).transform
-            return tuple(d for d in alternatives if
-                         detection_outside_vehicle(d, camera.projection, body, footprint))
+            outside = tuple(d for d in alternatives if
+                            detection_outside_vehicle(d, camera.projection, body, footprint))
+            if group_goal.get('airpot_main_handoff'):
+                return outside
+            return tuple(d for d in outside if central_box(d, camera.projection)) or outside
         except (tf2_ros.TransformException, ValueError) as exc:
             rospy.logwarn_throttle(2.0, "分组相机等待本点新目标：车体坐标换算失败 %s", exc)
             return ()
 
-    def _process_detection_events(self):
-        frames = self._take_detection_events()
-        for frame in frames:
+    def _uses_pickup_review(self):
+        reference = getattr(self, 'recovery_reference_goal', None)
+        return bool(getattr(self, 'group_profile', False) and reference
+                    and not reference.get('airpot_main_handoff'))
+
+    def _group_stream_interrupted(self):
+        # An empty detector frame is a valid observation. A frozen stream is
+        # not a loss event and must not start or extend a blind crossing.
+        if self.phase not in (ACQUIRE, APPROACH) or not self._uses_pickup_review():
+            return False
+        with self.sensor_lock:
+            latest = self.latest_detection
+        if latest is None:
+            return False  # Existing health checks handle an absent camera.
+        src_age = rospy.Time.now().to_sec() - latest.stamp_sec
+        age = max(src_age, time.monotonic() - latest.receipt_monotonic)
+        if src_age < -.10 or age >= (.60 if self.phase == APPROACH else WAIT_ALERT_SEC):
+            self._review_pickup(f'检测消息时间异常，距最新图像 {src_age:.2f} 秒')
+            return True
+        if age >= .35:
+            self._hard_stop()
+            self.pickup_hint = f'检测消息中断 {age:.2f} 秒，停车等待新帧'
+            return True
+        return False
+
+    def _review_pickup(self, reason):
+        self._hard_stop()
+        self.target_visible = False
+        self.pickup_hint = reason + '，已停止，需现场复核'
+        self._transition(REVIEW_STATE, self.pickup_hint)
+        self._publish_status(force=True)
+
+    def _group_screen(self, frame, candidates):
+        # The history is evidence against movement, never a source of new targets.
+        with self.sensor_lock:
+            camera = self.latest_camera
+            history = tuple(getattr(self, 'pickup_frames', ()))
+            odometry = tuple(getattr(self, 'odom_history', ()))
+        if not camera or not camera.projection:
+            return {}
+        body = None
+        if history and odometry:
+            try:
+                body = self.steering_tf_buffer.lookup_transform(
+                    self.expected_base_frame, camera.frame_id, rospy.Time(0)).transform
+            except tf2_ros.TransformException:
+                pass  # The independent mandatory GPS/footprint tests still apply.
+
+        def shift_for(d):
+            if body is None:
+                return None
+            v, q = body.translation, body.rotation
+            return displacement(d, frame.stamp_sec, history, odometry, camera.projection,
+                                (v.x, v.y, v.z), (q.x, q.y, q.z, q.w))
+        return screen(candidates, camera.projection[0], shift_for)
+
+    def _group_candidates(self, raw, frame, candidates):
+        candidates = tuple(d for d in candidates if d.track_id > 0 and d.depth_valid
+                           and 0 < d.range_m <= FOD_ACQUIRE_MAX_RANGE_M)
+        scores = self._group_screen(frame, candidates) if candidates else {}
+        rejected = [d for d, a in scores.items() if a.reason]
+        if rejected:
+            self.pickup_rejections = [
+                dict(track_id=d.track_id, stamp=frame.stamp_sec, reason=scores[d].reason,
+                     width_m=scores[d].width, shift_m=scores[d].shift) for d in rejected[:8]]
+        # Screen the full geometry first: a rejected cover must still exclude
+        # its nested holes. The background decision applies to this frame only.
+        survivors = tuple(d for d, a in scores.items()
+                          if not a.reason and d.track_id not in frame.rejected_track_ids)
+        if self.recovery_reference_goal.get('central_only'):
+            with self.sensor_lock:
+                camera = self.latest_camera
+            survivors = tuple(d for d in survivors if camera and camera.projection
+                              and central_box(d, camera.projection))
+        strong = tuple(d for d in survivors if d.confidence >= self.min_confidence)
+        accepted = self._handoff_candidates(frame, strong)
+        if not accepted and len(strong) != len(survivors):
+            accepted = self._handoff_candidates(frame, tuple(d for d in survivors if d not in strong))
+        if accepted:
+            self.pickup_rejected_since = None
+            return accepted, scores
+        now = time.monotonic()
+        elapsed = now - self.pickup_acquire_started if self.pickup_acquire_started is not None else 0.
+        if rejected:
+            candidate = min(rejected, key=lambda d: (scores[d].shift is None, d.range_m))
+            score = scores[candidate]
+            self.pickup_score = score
+            hint = f'框 {candidate.track_id} {score.reason}'
+            if score.shift is not None and score.shift > MAX_SHIFT_M:
+                self._review_pickup(hint)
+                return (), scores
+            if self.pickup_rejected_since is None:
+                self.pickup_rejected_since = now
+            self.pickup_rejection = hint
+        else:
+            if not raw.observations:
+                hint = '未检出可用类别的 FOD'
+            elif not raw.candidates:
+                hint = '置信度不足'
+            elif not any(d.depth_valid and d.track_id > 0 for d in raw.candidates):
+                hint = '缺少有效测深或跟踪编号'
+            elif not frame.candidates:
+                hint = '不匹配当前 GPS 点或缺少坐标变换'
+            elif not candidates:
+                hint = '超出捕获范围或测距无效'
+            elif scores and all(d.track_id in frame.rejected_track_ids for d in scores):
+                hint = '当前候选均被机场背景模型判为干扰'
+            else:
+                hint = '未通过车体外廓或相机几何检查'
+        # Allow a fresh replacement for two seconds, including intermittent
+        # blank frames. Do not silently convert rejected evidence into a retry.
+        if self.pickup_rejected_since is not None and now - self.pickup_rejected_since >= WAIT_ALERT_SEC:
+            self._review_pickup(self.pickup_rejection)
+            return (), scores
+        self.pickup_hint = hint
+        if elapsed >= WAIT_ALERT_SEC:
+            self.pickup_hint = f'寻框已等待 {elapsed:.1f} 秒，' + hint
+            rospy.logwarn_throttle(2., '分组回收 %s', self.pickup_hint)
+        return (), scores
+
+    def _process_detection_events(self, frames=None):
+        if frames is None:
+            frames = self._take_detection_events()
+        for index, frame in enumerate(frames):
             if self.phase in (BLIND_ADVANCE, FINAL_STOP):
                 # Finish exactly this one measured advance. A returning box
                 # must neither abort it nor restart its distance baseline.
@@ -2446,17 +2633,45 @@ class FodVisualServoNode:
                 TRACK_WAIT,
             ):
                 continue
+            grouped = bool(getattr(self, 'group_profile', False) and self.recovery_reference_goal)
+            review_handoff = self._uses_pickup_review()
+            if review_handoff and self.phase == ACQUIRE:
+                with self.sensor_lock:
+                    camera = self.latest_camera
+                if camera and camera.projection:
+                    extra = tuple(d for d in frame.observations if
+                                  extra_small_candidate(d, camera.projection[0], self.min_confidence))
+                    if extra:
+                        frame = replace(frame, candidates=frame.candidates + extra)
+            raw = frame
             frame = self._filter_goal_observations(frame)
             acquisition_reason = ""
+            scores = {}
             if self.phase == ACQUIRE:
                 candidates, acquisition_reason = self._acquisition_candidates(frame)
-                candidates = self._handoff_candidates(frame, candidates)
+                if review_handoff:
+                    candidates, scores = self._group_candidates(raw, frame, candidates)
+                    if self.phase == REVIEW_STATE:
+                        return
+                    acquisition_reason = '' if candidates else self.pickup_hint
+                else:
+                    excluded = () if grouped else getattr(frame, 'rejected_track_ids', ())
+                    if excluded:
+                        candidates = tuple(d for d in candidates if d.track_id not in excluded)
+                    candidates = self._handoff_candidates(frame, candidates)
+                # Pixel-only mode checks geometry only on a singleton. A
+                # background rejection can turn a multiple into a singleton.
+                if (getattr(frame, 'rejected_track_ids', ()) and len(frame.candidates) > 1
+                        and len(candidates) == 1 and not self.machine_config.select_nearest_by_depth):
+                    candidates, acquisition_reason = self._acquisition_candidates(
+                        replace(frame, candidates=candidates))
             else:
                 # Acquisition still requires confidence + valid depth. Once
                 # locked, use fresh real observations of that identity even
                 # through confidence/depth jitter; never a preview-held box.
                 candidates = self.machine.target_candidates(frame.observations)
             previous_state = self.machine.state
+            previous_target = self.machine.locked
             decision = self.machine.process_frame(
                 candidates=candidates,
                 image_width=frame.width,
@@ -2467,13 +2682,26 @@ class FodVisualServoNode:
             )
             if decision.fault:
                 raise ControllerAbort(decision.fault)
+            if (previous_target is not None and self.machine.locked is not None
+                    and previous_target.track_id != self.machine.locked.track_id):
+                current = self.machine.locked
+                rospy.loginfo("FOD 视觉跟踪接续 track_id=%s -> %s 同帧重叠=%s "
+                              "锚点位移=%.1fpx 新框深度=%s 图像时刻=%.3f",
+                              previous_target.track_id, current.track_id,
+                              current.track_id in self.machine.overlap_track_ids,
+                              math.hypot(current.anchor_u - previous_target.anchor_u,
+                                         current.anchor_v - previous_target.anchor_v),
+                              "%.2fm" % current.depth_m if current.depth_valid else "无",
+                              frame.stamp_sec)
             if decision.acquired:
                 self._start_approach_odometry()
                 if getattr(self, 'group_profile', False):
-                    # This button's contract: after acquisition, loss
-                    # commits one group crossing, even outside the ordinary ROI.
+                    # Group recovery has always latched the recovery region at lock.
                     self.machine.recovery_ready = True
                     if self.recovery_reference_goal:
+                        self.pickup_acquire_started = None
+                        self.pickup_score = scores.get(self.machine.locked, Assessment())
+                        self.pickup_hint = f'已锁定框 {self.machine.locked.track_id}'
                         rospy.loginfo("分组相机锁定 route_id=%s 交接 track_id=%s 当前 track_id=%s",
                                       self.recovery_reference_goal.get("route_id"),
                                       self.preferred_track_id, self.machine.locked.track_id)
@@ -2482,6 +2710,9 @@ class FodVisualServoNode:
             self.target_visible = self.phase == APPROACH and self.machine.missing_frames == 0
             if self.target_visible:
                 self.last_locked_frame = frame
+                if grouped and self.machine.locked.depth_valid:
+                    self.pickup_depth = self.machine.locked.depth_m
+                    self.pickup_depth_stamp = frame.stamp_sec
             if decision.filtered_u is not None and decision.filtered_v is not None:
                 self.horizontal_error_value = horizontal_error(
                     decision.filtered_u, self.target_u_px, frame.width
@@ -2489,7 +2720,27 @@ class FodVisualServoNode:
                 self.vertical_fraction_value = self.machine_config.vertical_fraction(
                     decision.filtered_v, frame.height)
 
+            if review_handoff and self.phase == APPROACH:
+                # Retain the identity through a brief dropout. Never drive for
+                # the full loss grace on the last bearing of a distant target.
+                self.pickup_hold = bool(
+                    not self.target_visible and (
+                        self.last_locked_frame is None or
+                        (self.machine.loss_started_stamp is not None
+                         and frame.stamp_sec - self.machine.loss_started_stamp >= .20
+                         and loss_warning(self.pickup_depth, self.pickup_depth_stamp,
+                                          self.last_locked_frame.stamp_sec))))
+                if self.pickup_hold:
+                    self.pickup_hint = '目标在近区外丢失，停车等待同一目标恢复'
+                elif self.target_visible:
+                    self.pickup_hint = f'已锁定框 {self.machine.locked.track_id}'
             if decision.enter_blind_advance:
+                if review_handoff:
+                    last_seen = self.last_locked_frame.stamp_sec if self.last_locked_frame else frame.stamp_sec
+                    warning = loss_warning(self.pickup_depth, self.pickup_depth_stamp, last_seen)
+                    if warning:
+                        self._review_pickup(warning)
+                        return
                 if getattr(self, "gps_handoff_on_approach_limit", False):
                     self._hard_stop()
                     self._transition(GPS_HANDOFF, "target no longer visible; continue to recorded FOD GPS endpoint")
@@ -2507,7 +2758,34 @@ class FodVisualServoNode:
                     "FOD visual servo state -> %s: %s", self.phase, self.reason
                 )
 
+            if review_handoff and self.phase == ACQUIRE and self.recovery_reference_goal.get('allow_group_search'):
+                self._note_search_frame(frame, index + 1 == len(frames))
+
+    def _note_search_frame(self, frame, last):
+        # Only continuous real frames in ACQUIRE may release the stationary
+        # search. Rejected covers, moving objects and sensor failures never do.
+        if self.pickup_rejected_since is not None or self._is_remote_paused():
+            self.pickup_search_start = self.pickup_search_latest = None
+            return
+        current = (frame.stamp_sec, frame.receipt_monotonic)
+        if self.pickup_search_latest is None or any(
+                not 0 < t-prev < .35 for t, prev in zip(current, self.pickup_search_latest)):
+            self.pickup_search_start = current
+        self.pickup_search_latest = current
+        if (not last or min(t-start for t,start in zip(current,self.pickup_search_start)) < WAIT_ALERT_SEC
+                or self.operator_disable_requested.is_set()
+                or not 0 <= time.monotonic() - frame.receipt_monotonic < .35
+                or not 0 <= rospy.Time.now().to_sec() - frame.stamp_sec < .35):
+            return
+        self._hard_stop()
+        self.pickup_hint = '未锁定目标，等待按原 GPS 路线继续寻框'
+        self._transition(SEARCH_STATE, self.pickup_hint)
+        self._publish_status(force=True)
+
     def _command_visual_approach(self):
+        if getattr(self, 'pickup_hold', False):
+            self._hard_stop()
+            return
         if (
             self.machine.filtered_u is None
             or self.machine.filtered_v is None
@@ -2998,6 +3276,14 @@ class FodVisualServoNode:
         }
         return {
             "state": self.phase,
+            "pickup_hint": self.pickup_hint,
+            "pickup_review_required": self.phase == REVIEW_STATE,
+            "pickup_width_m": self.pickup_score.width,
+            "pickup_shift_m": self.pickup_score.shift,
+            "pickup_rejections": self.pickup_rejections,
+            "pickup_precheck_frame": self.pickup_precheck_frame,
+            "pickup_wait_sec": (round(max(0., (self.remote_pause_started or now) - self.pickup_acquire_started), 2)
+                                if self.phase == ACQUIRE and self.group_profile and self.pickup_acquire_started is not None else 0.),
             "remote_paused": self._is_remote_paused(),
             "roi_top_fraction": self.machine_config.roi_top_fraction,
             "roi_bottom_fraction": self.machine_config.roi_bottom_fraction,
@@ -3012,7 +3298,7 @@ class FodVisualServoNode:
             "external_estop_override": self.external_estop_override,
             "can_vcu_safety_checks_enabled": not self.external_estop_override,
             "active": self.phase
-            not in (DISABLED, PRECHECK, COMPLETE, ABORT),
+            not in (DISABLED, PRECHECK, COMPLETE, ABORT, REVIEW_STATE, SEARCH_STATE),
             "completed": self.phase == COMPLETE,
             "target_visible": self.target_visible,
             "steering_source": self.steering_source,
@@ -3108,7 +3394,7 @@ class FodVisualServoNode:
         diagnostic = DiagnosticStatus()
         diagnostic.name = "fod_visual_servo/control"
         diagnostic.hardware_id = "autolabor_m2"
-        if self.phase == ABORT:
+        if self.phase in (ABORT, REVIEW_STATE):
             diagnostic.level = DiagnosticStatus.ERROR
         elif self.phase in (
             PRECHECK,

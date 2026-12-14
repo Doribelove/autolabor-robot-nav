@@ -39,7 +39,8 @@ QString queueState(const QString& state)
   if (state == "running") return QStringLiteral("回收中");
   if (state == "COMPLETED") return QStringLiteral("已完成");
   if (state == "FAILED" || state == "PARTIAL_FAILED") return QStringLiteral("回收失败");
-  if (state == "CANCELED" || state == "withdrawn") return QStringLiteral("已撤下");
+  if (state == "CANCELED") return QStringLiteral("已取消");
+  if (state == "withdrawn") return QStringLiteral("已撤下");
   return QStringLiteral("已中断");
 }
 
@@ -77,6 +78,12 @@ QJsonObject navigationTask(const QJsonObject& group, const QJsonObject& run, boo
   const bool waiting_next = phase == "WAITING_NEXT";
   const QString status = !active ? QStringLiteral("排队中") : waiting_next ? QStringLiteral("等待 next") :
       phase == "RETURNING" ? QStringLiteral("返航中") : QStringLiteral("执行中");
+  if (!route && group.value("source").toString() == "manual_return") {
+    auto home = run.value("current_point").toObject();
+    home["title"] = QStringLiteral("本轮首个回收任务出发点");
+    home["state"] = status;
+    return taskRow("manual_return", QStringLiteral("手动返航"), status, {}, {home});
+  }
   const auto points = group.value("points").toArray();
   const auto results = run.value("results").toArray();
   QHash<int, bool> finished;
@@ -102,6 +109,107 @@ QJsonObject navigationTask(const QJsonObject& group, const QJsonObject& run, boo
   return taskRow(group.value("key").toString(), (route ? QStringLiteral("引导 · ") : QStringLiteral("回收 · ")) + name,
                  status, group.value("received_ns"), rows);
 }
+}
+
+CancelFodRow::CancelFodRow(QWidget* parent) : QWidget(parent)
+{
+  auto* layout = new QHBoxLayout(this);
+  layout->setContentsMargins(0, 0, 0, 0);
+  button_ = new QPushButton(QStringLiteral("取消当前 FOD"), this);
+  button_->setObjectName(QStringLiteral("cancelCurrentFod"));
+  button_->setEnabled(false);
+  button_->setToolTip(QStringLiteral("只取消正在执行的派单点。保留待收队列，停车后需重新点击「启动首个回收任务」。"));
+  connect(button_, &QPushButton::pressed, this, [this]() { pressed_ = current_; });
+  status_ = new QLabel(this);
+  status_->setTextFormat(Qt::PlainText);
+  status_->setWordWrap(true);
+  layout->addWidget(button_);
+  layout->addWidget(status_, 1);
+}
+
+void CancelFodRow::refresh(const QJsonObject& platform, bool fresh, bool request_pending, double session_start_ns)
+{
+  const auto task = platform.value("group_task").toObject();
+  const auto group = task.value("group").toObject();
+  const bool assignment = group.value("source").toString() == "platform_assignment";
+  const bool active = task.value("active").toBool();
+  const bool canceling = task.value("cancel_fod_requested").toBool();
+  const bool simulation = platform.value("simulation").toBool();
+  const bool other_task = platform.value("route_task").toObject().value("active").toBool() ||
+                          platform.value("return_home").toObject().value("active").toBool();
+  const auto run = task.value("run_id").toString();
+  const int report = group.value("report_id").toInt();
+  current_ = {};
+  if (fresh && !simulation && !other_task && assignment && active && !canceling &&
+      task.value("cancel_fod_available").toBool() && !run.trimmed().isEmpty() && report > 0)
+    current_ = {{"run_id",run},{"report_id",report}};
+  if (current_ != pressed_ || request_pending) pressed_ = {};
+  button_->setEnabled(!current_.isEmpty() && current_ != submitted_ && !request_pending);
+
+  const auto point = group.value("points").toArray().at(0).toObject();
+  const auto target = group.value("identifier").toString(platformFodLabel(point) + QStringLiteral("（队列 #%1）").arg(report));
+  QString text;
+  if (!fresh) text = QStringLiteral("等待平台更新当前任务");
+  else if (simulation) text = QStringLiteral("离车演示不执行取消操作");
+  else if (other_task || !assignment) text = QStringLiteral("当前没有执行中的平台派单点");
+  else if (active && (canceling || (!current_.isEmpty() && current_ == submitted_)))
+    text = target + QStringLiteral(" · 正在取消，等待停车收尾");
+  else if (active)
+    text = target + (current_.isEmpty() ? QStringLiteral(" · 当前阶段不可取消") :
+                                         QStringLiteral(" · 取消后保留队列，停车后手动启动下一点"));
+  else if (canceling && task.value("started_ns").toDouble() >= session_start_ns)
+    text = target + QStringLiteral(" · ") + task.value("reason").toString();
+  else text = QStringLiteral("当前没有执行中的平台派单点");
+  status_->setText(text);
+}
+
+QJsonObject CancelFodRow::takeSelection()
+{
+  // Do not retarget a click if the queue advances between press and release.
+  if (!button_->isEnabled() || pressed_.isEmpty() || pressed_ != current_) return {};
+  submitted_ = pressed_;
+  pressed_ = {};
+  button_->setEnabled(false);
+  return submitted_;
+}
+
+ReturnHomeRow::ReturnHomeRow(QWidget* parent) : QWidget(parent)
+{
+  auto* layout = new QHBoxLayout(this);
+  layout->setContentsMargins(0, 0, 0, 0);
+  button_ = new QPushButton(QStringLiteral("返航"), this);
+  button_->setObjectName(QStringLiteral("returnHomeButton"));
+  button_->setToolTip(QStringLiteral("返回本轮首个远程 FOD 回收任务的出发点，不启动清扫。"));
+  button_->setEnabled(false);
+  status_ = new QLabel(QStringLiteral("等待返航点信息"), this);
+  status_->setTextFormat(Qt::PlainText);
+  status_->setWordWrap(true);
+  layout->addWidget(button_);
+  layout->addWidget(status_, 1);
+}
+
+void ReturnHomeRow::refresh(const QJsonObject& platform, bool fresh, bool request_pending, const QString& distance)
+{
+  const auto home = fresh ? platform.value("return_home").toObject() : QJsonObject();
+  const auto lat = home.value("latitude");
+  const auto lon = home.value("longitude");
+  const bool saved = lat.isDouble() && lon.isDouble() && qAbs(lat.toDouble()) <= 90. && qAbs(lon.toDouble()) <= 180.;
+  const bool simulation = platform.value("simulation").toBool();
+  const bool paused = platform.value("navigation").toObject().value("remote_paused").toBool();
+  const bool busy = home.value("active").toBool() || platform.value("group_task").toObject().value("active").toBool() ||
+                    platform.value("route_task").toObject().value("active").toBool();
+  button_->setEnabled(saved && home.value("available").toBool() && !simulation && !paused && !busy && !request_pending);
+  QStringList text;
+  if (saved) text << QStringLiteral("首单出发点 · 直线距离 %1").arg(distance);
+  if (!fresh) text << QStringLiteral("等待平台更新返航状态");
+  else if (simulation) text << QStringLiteral("离车演示不执行返航");
+  else if (paused) text << QStringLiteral("远端制动中");
+  else if (home.value("active").toBool()) text << QStringLiteral("返航中，可在「分组与路线操作」停止返航");
+  else if (!home.value("reason").toString().isEmpty()) text << home.value("reason").toString();
+  else if (!saved) text << QStringLiteral("首个远程回收任务出发时记录返航点");
+  status_->setText(text.join(QStringLiteral(" · ")));
+  status_->setToolTip(saved ? QStringLiteral("纬度 %1　经度 %2").arg(lat.toDouble(), 0, 'f', 8)
+                                                            .arg(lon.toDouble(), 0, 'f', 8) : QString());
 }
 
 PlatformTaskView::PlatformTaskView(const QString& initial_text, QWidget* parent) : QWidget(parent)
@@ -142,6 +250,12 @@ void PlatformTaskView::showRecovery(const QJsonObject& platform, bool fresh)
   const auto deliveries = queue.value("assignments").toArray();
   const auto group_run = platform.value("group_task").toObject();
   const auto group = group_run.value("group").toObject();
+  const bool manual_return = platform.value("return_home").toObject().value("active").toBool() ||
+      (group_run.value("active").toBool() && group.value("source").toString() == "manual_return");
+  const bool canceling = group_run.value("active").toBool() && group_run.value("cancel_fod_requested").toBool();
+  const bool reviewing = group_run.value("owns_status").toBool() &&
+                         group_run.value("pickup_review_required").toBool() &&
+                         group.value("source").toString() == "platform_assignment";
   const auto route_run = platform.value("route_task").toObject();
   QJsonArray rows;
   if (route_run.value("active").toBool()) {
@@ -154,7 +268,7 @@ void PlatformTaskView::showRecovery(const QJsonObject& platform, bool fresh)
   for (const auto& value : deliveries) {
     const auto delivery = value.toObject();
     QJsonArray points;
-    bool running = false, needs_start = false;
+    bool running = false, needs_start = false, stopping = false;
     for (const auto& entry : delivery.value("points").toArray()) {
       const auto point = entry.toObject();
       const QString state = point.value("state").toString();
@@ -163,10 +277,15 @@ void PlatformTaskView::showRecovery(const QJsonObject& platform, bool fresh)
         if (group.value("source").toString() == "platform_assignment" &&
             group.value("report_id") == point.value("report_id")) group_in_queue = true;
       }
-      const bool first = state == "queued" && queue.value("listening").toBool() && !queue.value("enabled").toBool() &&
+      const bool stopping_point = canceling && state == "running" && point.value("report_id") == group.value("report_id");
+      stopping = stopping || stopping_point;
+      const bool first = !manual_return && !canceling && state == "queued" && queue.value("listening").toBool() && !queue.value("enabled").toBool() &&
                          point.value("report_id").isDouble() && point.value("report_id") == queue.value("next_id");
       needs_start = needs_start || first;
-      auto row = pointRow(point, first ? QStringLiteral("待手动启动") : queueState(state), points.size() + 1);
+      const bool review = reviewing && point.value("report_id").isDouble() &&
+                          point.value("report_id") == group.value("report_id");
+      auto row = pointRow(point, stopping_point ? QStringLiteral("取消中") : review ? QStringLiteral("待现场确认") :
+                            first ? QStringLiteral("待手动启动") : queueState(state), points.size() + 1);
       const int position = point.value("queue_position").toInt();
       if (position > 0)
         row["title"] = QStringLiteral("待收第 %1 位 · %2").arg(position).arg(queuePointLabel(point));
@@ -174,7 +293,8 @@ void PlatformTaskView::showRecovery(const QJsonObject& platform, bool fresh)
     }
     const auto id = delivery.value("first_id").toVariant().toString();
     dispatches.append(taskRow("dispatch/" + id, deliveryLabel(delivery),
-                              running ? QStringLiteral("回收中") : needs_start ? QStringLiteral("待手动启动") : QStringLiteral("排队中"),
+                              stopping ? QStringLiteral("取消中") : running ? QStringLiteral("回收中") :
+                              needs_start ? QStringLiteral("待手动启动") : QStringLiteral("排队中"),
                               delivery.value("received_ns"), points));
   }
   if (group_run.value("active").toBool() && !group_in_queue)

@@ -8,6 +8,33 @@
 
 本包没有 `/cmd_vel` 发布者，不会接管无人车。
 
+## FOD-102 机场候选框复核
+
+2026 年 12 月的试验版在已有 YOLO11 和深度跟踪之后，使用机场图像训练的
+OpenCV 随机森林判断候选框是否更像地面设施或其他背景。已有 YOLO 权重、0.10
+识别阈值和人员检测保持原样。新版完整启动时额外设置
+`OPERATOR_FOD_AIRPORT_FILTER=true` 可开启，适用于 ZED 的 `airport_recall`
+配置。默认关闭。切回原版时去掉该变量或设为 `false`，重开同一套完整导航。
+不要分别给单个节点设置内部变量 `FOD_AIRPORT_CANDIDATES`。
+
+- 复核模型为 `config/airport_candidates_v1.yml.gz`，由 128 棵树组成，使用目标
+  内外的局部对比、边缘与上下文共 57 个特征。权重加载时校验 SHA256。
+- 测深无效、无可靠编号、分辨率不匹配、投影宽度不超过 8 cm 的框保留。
+  8～15 cm 的框只有目标票数比例低于 5% 才排除，更宽的框阈值为 30%。
+  这些是树的投票比例，与 YOLO 置信度分开。每帧最多处理前 16 个须复核的框，
+  其余放行。模型加载或复核异常时保留原框并记录诊断。
+- `/fod/detections` 仍发布原始检测，旧 bag 和录包清单可继续使用。
+  在增强模式下，`/fod/airport_frame` 单条消息提供原始帧及本帧排除的跟踪号。
+  首次交接和锁定使用筛选结果，井盖内嵌框检查、已锁定跟踪与清扫后复查仍看完整观测。
+  Qt 的数量和列表使用 `/fod/airport_candidates`。调试图保留当前锁定对象。
+  `/diagnostics` 提供权重摘要、排除数、耗时及异常信息。
+- 在本工作区可用 `make -C build autolabor_fod_msgs_generate_messages` 生成新增消息。
+  部署时须同时更新启动脚本、消息、感知、控制和 Qt 启动配置。
+
+离线验证仅证明候选框层面的改进。12 月 11 日的留出样本中，51 个已确认目标框
+全部保留，208 个干扰框中排除 174 个。按录制场次交叉验证时仍有 2 个目标框被误删。
+黄色标线仍有机会提前触发交接。未完成实车对照验证。
+
 Jetson ZED 完整启动现已默认消费 `/fod_camera/depth_registered` 和原生
 CameraInfo，向每个真实检测框附加 `track_id`、`depth_valid`、`depth_m`
 （光轴深度）和 `range_m`（距相机直线距离，米）。彩色和注册深度按原图时间戳
@@ -15,19 +42,56 @@ CameraInfo，向每个真实检测框附加 `track_id`、`depth_valid`、`depth_
 不把缺失测距当成最近目标。Qt 同时显示编号与距离，当前锁定目标标注 TARGET。
 控制使用独立检测跟踪编号，预览的平滑/保留框不参与控制。
 
-ZED 相机回收每次只选择最近的一个有效目标，锁定后不因其他目标的距离或
-置信度变化而切换，完成后停车。启动和测距说明见工作区 `ZED_PERFORMANCE.md`。
+ZED 相机每帧上报全部候选。控制模块按当前回收模式筛选并锁定其中一个目标。
+启动和测距说明见工作区 `ZED_PERFORMANCE.md`。
 `FodDetection` 消息增加字段后需重新生成消息并重编译 Qt，本机已按此部署；
 当前 ZED 配置使用 1280×720 原图的第 338～719 行进行识别，
 覆盖全宽及底部 53%。裁剪图按比例缩放并填充到 544×960 的 TensorRT 输入。
 检测框、深度取样和 CameraInfo 使用完整原图坐标。范围由
 `config/fod_zed_ground_roi.yaml` 中的 top=0.47、bottom=1.0 指定。
 
+## ZED 回收区域人员提示
+
+ZED 完整启动时，`fod_person_risk` 独立进程加载本地 `src/yolo/yolo11n.pt`，
+核验模型 SHA256 和 `person` 类。主检测发布 FOD 结果后，仅有订阅者时才
+向 `/fod_vision/person_input` 提供每秒最多 4 张等比例缩小的全幅原图。
+标准图像尺寸为 640×360，保留完整人体和相机原始时间戳。
+
+人体置信度达到 0.40 且框底边进入地面检测带时，`/fod_vision/person_risk`
+的 `std_msgs/String` 中 JSON 字段 `detected` 为真。该规则适用于整个画面宽度，
+包括边缘人员。`stamp` 为相机源时间秒。推理前和推理后均检查 0.60 秒时效。
+无 CUDA、模型异常、图像中断或结果过期时 `available` 为假。人员提示缺失或
+无效不能证明作业区无人。该视觉提示不能代替现场人员隔离和急停措施。
+
+在项目根目录，使用以下命令可对任意本机 JPEG 目录离线复查，不连接相机和 ROS。
+
+```bash
+source devel/setup.bash
+PYTHONNOUSERSITE=1 YOLO_OFFLINE=true "$HOME/python_env/fod_yolo/bin/python3" \
+  src/application/autolabor_fod_vision/test/check_person_images.py /path/to/frames
+```
+
+也可只读分析 ROS1 bag，使用相对该文件开头的秒数指定区间和事件时刻。以下命令
+复查两次人员进入画面的时序，无需启动 ROS 或回放消息。
+
+```bash
+source devel/setup.bash
+export PYTHONNOUSERSITE=1 YOLO_OFFLINE=true
+checker=src/application/autolabor_fod_vision/test/check_person_images.py
+"$HOME/python_env/fod_yolo/bin/python3" "$checker" \
+  log/field_captures/20261208_105800_*/bags/fod_recovery_0.bag --begin 150 --event 156.87 --end 165
+"$HOME/python_env/fod_yolo/bin/python3" "$checker" \
+  log/field_captures/20261211_105029_*/bags/fod_recovery_0.bag --begin 211.5 --event 218.16 --end 222
+```
+
+按录包时刻每 50 ms 取区间内首帧，交错分成五组模拟不同起始时刻的 4 Hz 采样。
+`missed_slots` 统计没有图像的时隙。`lead_sec` 是事件与区间内第一张命中图像的
+相机时间之差，未计入实际传输、推理和制动延迟，不能用来推断停车距离。
+
 ## 重要边界
 
-`/home/robot/robot_ws/src/yolo/yolo11n.pt` 和 `yolo11s.pt` 是 COCO 通用
-权重，只用于验证 CUDA、媒体读取和 ROS 推理链路。赵工提供的生产候选权重
-位于：
+`src/yolo/yolo11n.pt` 和 `yolo11s.pt` 是 COCO 通用权重，不能用于 FOD
+识别。前者也用于上述独立人员提示。FOD 识别模型的原始训练权重如下。
 
 ```text
 /home/robot/robot_ws/src/yolo/fod_yolo11n_img640_e300_orig/weights/best.pt

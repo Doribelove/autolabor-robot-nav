@@ -11,6 +11,8 @@
         name="autolabor_operator_gui"
         output="screen"
         required="true">
+    <remap if="$(optenv FOD_AIRPORT_CANDIDATES 0)"
+           from="/fod/detections" to="/fod/airport_candidates"/>
     <param name="enable_rviz" value="$(arg enable_rviz)"/>
     <param name="camera_driver" value="$(arg camera_driver)"/>
     <param name="rviz_config" value="$(arg rviz_config)"/>

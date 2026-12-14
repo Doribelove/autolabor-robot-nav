@@ -31,11 +31,18 @@ Visualization Manager:
       Value: true
     - Class: rviz/MarkerArray
       Enabled: true
-      Marker Topic: /gps/targets/markers
-      Name: FOD GPS target points
+      Marker Topic: /fod_overview/markers
+      Name: FOD camera and pickup order
       Namespaces: {}
       Queue Size: 2
       Value: true
+    - Class: rviz/MarkerArray
+      Enabled: false
+      Marker Topic: /gps/targets/markers
+      Name: Saved FOD points with full names
+      Namespaces: {}
+      Queue Size: 2
+      Value: false
     - Class: rviz/MarkerArray
       Enabled: true
       Marker Topic: /vehicle/outline

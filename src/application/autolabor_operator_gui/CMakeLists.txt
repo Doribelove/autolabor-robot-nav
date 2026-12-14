@@ -15,6 +15,10 @@ find_package(catkin REQUIRED COMPONENTS
   diagnostic_msgs
   dynamic_reconfigure
   hikrobot_mvs_camera
+  geometry_msgs
+  tf2
+  tf2_ros
+  visualization_msgs
   nav_msgs
   roscpp
   roslib
@@ -39,6 +43,10 @@ catkin_package(
     diagnostic_msgs
     dynamic_reconfigure
     hikrobot_mvs_camera
+    geometry_msgs
+    tf2
+    tf2_ros
+    visualization_msgs
     nav_msgs
     roscpp
     roslib
@@ -56,12 +64,19 @@ include_directories(
 add_executable(${PROJECT_NAME}_node
   src/main.cpp
   src/main_window.cpp
+  src/steering_check.cpp
+  src/status_view.cpp
+  src/full_bag_panel.cpp
+  src/overview_map.cpp
+  src/overview_targets.cpp
+  src/pickup_notice.cpp
   src/platform_message_panel.cpp
   src/platform_task_view.cpp
   src/sweep_panel.cpp
   src/zed_camera_panel.cpp
   src/gps_map_panel.cpp
   include/autolabor_operator_gui/main_window.h
+  include/autolabor_operator_gui/full_bag_panel.h
   include/autolabor_operator_gui/sweep_panel.h
   include/autolabor_operator_gui/zed_camera_panel.h
   include/autolabor_operator_gui/gps_map_panel.h
@@ -80,8 +95,20 @@ target_link_libraries(${PROJECT_NAME}_node
 if(CATKIN_ENABLE_TESTING)
   catkin_add_nosetests(test/test_operator_gui_contract.py)
   find_package(Qt5 REQUIRED COMPONENTS Test)
+  add_executable(test_steering_check test/test_steering_check.cpp src/steering_check.cpp)
+  target_link_libraries(test_steering_check Qt5::Test)
+  add_test(NAME operator_steering_check COMMAND test_steering_check)
+  add_executable(test_status_view test/test_status_view.cpp src/status_view.cpp)
+  target_link_libraries(test_status_view Qt5::Test)
+  add_test(NAME operator_status_view COMMAND test_status_view)
+  add_executable(test_overview_targets test/test_overview_targets.cpp src/overview_targets.cpp)
+  target_link_libraries(test_overview_targets Qt5::Test)
+  add_test(NAME operator_overview_targets COMMAND test_overview_targets)
+  add_executable(test_overview_map test/test_overview_map.cpp src/overview_map.cpp)
+  target_link_libraries(test_overview_map Qt5::Widgets Qt5::Test ${catkin_LIBRARIES})
+  add_test(NAME operator_overview_map COMMAND test_overview_map)
   add_executable(test_platform_message_panel test/test_platform_message_panel.cpp
-    src/platform_message_panel.cpp src/platform_task_view.cpp)
+    src/platform_message_panel.cpp src/platform_task_view.cpp src/pickup_notice.cpp)
   target_link_libraries(test_platform_message_panel Qt5::Widgets Qt5::Test)
   add_test(NAME operator_platform_messages COMMAND test_platform_message_panel)
   set_tests_properties(operator_platform_messages PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

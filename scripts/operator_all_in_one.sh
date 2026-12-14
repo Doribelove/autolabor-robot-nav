@@ -65,6 +65,7 @@ usage() {
   echo "  OPERATOR_ZED_DEPTH_MODE=ULTRA (native depth on demand)"
   echo "  OPERATOR_ZED_TENSORRT_ENGINE=$OPERATOR_ZED_TENSORRT_ENGINE (off uses the original .pt model)"
   echo "  OPERATOR_FOD_PROFILE=airport_recall|original"
+  echo "  OPERATOR_FOD_AIRPORT_FILTER=true|false (optional ZED airport candidate review)"
   echo "  OPERATOR_START_RABBITMQ=true|false"
   echo "  OPERATOR_START_PLATFORM_LINK=true|false (GPS heartbeat and addressed remote tasks)"
   echo "  OPERATOR_IMAGE_QUALITY_CONTROL=true|false"
@@ -260,6 +261,20 @@ fi
 
 source "$ROS_SETUP"
 source "$WS_SETUP"
+
+# Set this once for all three processes, before any of them starts. Raw
+# /fod/detections remains available to legacy subscribers and bag recording.
+export FOD_AIRPORT_CANDIDATES=0
+if [[ "${OPERATOR_FOD_AIRPORT_FILTER:-false}" == "true" &&
+      "$OPERATOR_CAMERA_DRIVER" == "zed" && "$OPERATOR_FOD_PROFILE" == "airport_recall" &&
+      "$OPERATOR_START_VISION" == "true" ]]; then
+  if "$OPERATOR_DETECTOR_PYTHON" -c 'from autolabor_fod_msgs.msg import FodCandidateFrame'; then
+    export FOD_AIRPORT_CANDIDATES=1
+    echo "==> ZED airport candidate filter enabled, retaining raw verification frames"
+  else
+    echo "WARNING: airport frame interface unavailable, using original detections" >&2
+  fi
+fi
 
 if rosparam list >/dev/null 2>&1; then
   ROS_MASTER_PREEXISTED=true

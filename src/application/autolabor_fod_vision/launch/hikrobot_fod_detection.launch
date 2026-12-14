@@ -89,4 +89,17 @@
             file="$(find autolabor_fod_vision)/../../../config/fod_zed_ground_roi.yaml"/>
   <param name="/fod_detector/use_registered_depth"
          value="$(eval arg('camera_driver') == 'zed')"/>
+  <param if="$(optenv FOD_AIRPORT_CANDIDATES 0)" name="/fod_detector/airport_filter_file"
+         value="$(find autolabor_fod_vision)/config/airport_candidates_v1.yml.gz"/>
+  <node if="$(eval arg('camera_driver') == 'zed')"
+        pkg="autolabor_fod_vision" type="fod_person_risk_node.py"
+        name="fod_person_risk" output="screen" launch-prefix="$(arg detector_python)">
+    <env name="PYTHONNOUSERSITE" value="1"/>
+    <env name="YOLO_OFFLINE" value="true"/>
+    <env name="YOLO_AUTOINSTALL" value="false"/>
+    <env name="OMP_NUM_THREADS" value="1"/>
+    <env name="OPENBLAS_NUM_THREADS" value="1"/>
+    <param name="weights" value="$(find autolabor_fod_vision)/../../yolo/yolo11n.pt"/>
+    <rosparam command="load" file="$(find autolabor_fod_vision)/../../../config/fod_zed_ground_roi.yaml"/>
+  </node>
 </launch>

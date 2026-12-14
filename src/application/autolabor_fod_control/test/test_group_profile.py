@@ -4,6 +4,12 @@ from types import SimpleNamespace as Obj
 import unittest
 from unittest import mock
 
+# catkin's nosetests -P omits the sibling callback fixtures from sys.path.
+import sys
+from pathlib import Path
+if str(Path(__file__).parent.resolve()) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).parent.resolve()))
+
 import test_direct_recovery as direct
 import test_recovery_verification as verification
 from test_remote_pause import VISUAL
@@ -23,7 +29,7 @@ class GroupProfileTests(unittest.TestCase):
             self.assertTrue(self.n._set_fod_enabled_cb(Obj(data=True)).success)
         self.assertEqual(self.n.recovery_radius_m, 4.5)
         self.assertEqual(self.n.verification.distance_m,1.)
-        self.assertEqual(self.n.verification_roi,(.35,.60,.65,.95))
+        self.assertEqual(self.n.verification_roi,(.25,.50,.75,.95))
         self.assertFalse(self.n.group_profile_pending)
         self.n.recovery_armed=False
         with mock.patch.object(MODE.rospy,'get_param',return_value=0.):
@@ -31,6 +37,7 @@ class GroupProfileTests(unittest.TestCase):
         self.assertFalse(self.n.group_profile)
         self.assertEqual(self.n.recovery_radius_m,10.)
         self.assertEqual(self.n.verification.distance_m,1.5)
+        self.assertEqual(self.n.verification_roi,(0.,.5,1.,1.))
 
     def test_group_forces_verification_but_does_not_change_manual_preference(self):
         self.n.verification_enabled=False
@@ -64,13 +71,38 @@ class GroupProfileTests(unittest.TestCase):
         self.assertFalse(self.n._prepare_gps_fallback_locked())
 
     def test_roi_residual_inside_fails_outside_passes_with_valid_frames(self):
-        for x,expected in ((600,'FOD_REMAINS'),(100,'PASSED')):
-            with self.subTest(x=x):
+        self.check_reinspection(airport=False)
+
+    def test_airport_rejected_tracks_still_count_in_reinspection(self):
+        self.check_reinspection(airport=True)
+
+    def test_airpot_main_retries_central_residual_and_ignores_side_only(self):
+        self.check_reinspection(airport=False, stable=True)
+
+    def check_reinspection(self, airport, stable=False):
+        # Full-frame pixels. Only overlapping boxes count, including the three
+        # newly covered strips. Touching an edge from outside is insufficient.
+        cases = (
+            (600,500,True,30,'FOD_REMAINS'),
+            (100,500,False,30,'PASSED'),
+            (600,500,False,30,'FOD_REMAINS' if stable else 'INCONCLUSIVE'),
+            (600,500,True,100,'FOD_REMAINS' if stable else 'INCONCLUSIVE'),
+            (390,500,True,30,'FOD_REMAINS'),
+            (853,500,True,30,'FOD_REMAINS'),
+            (600,360,True,30,'FOD_REMAINS'),
+            (290,500,True,30,'PASSED' if stable else 'INCONCLUSIVE'),
+            (960,500,True,30,'PASSED' if stable else 'INCONCLUSIVE'),
+            (600,330,True,30,'PASSED'),
+            (600,684,True,30,'PASSED'),
+        )
+        for x,y,valid,width,expected in cases:
+            with self.subTest(x=x,y=y,valid=valid,width=width):
                 n=self.n
+                n.airpot_main_handoff = stable
+                n._new_verification(True)
                 n.verification=verification.VerificationTest().observing()
-                n.verification_roi=(.35,.60,.65,.95)
-                n.group_profile=True
                 n.gps_fallback_enabled=False
+                n.camera_info=Obj(P=[523.])
                 n.allowed_class_names,n.min_confidence={'Metal'},.12
                 n.select_nearest_by_depth=True
                 start=n.verification.observe_started
@@ -80,26 +112,33 @@ class GroupProfileTests(unittest.TestCase):
                     msg.header.stamp=MODE.rospy.Time.from_sec(t)
                     msg.image_width,msg.image_height=1280,720
                     d=FodDetection();d.class_name,d.confidence,d.track_id='Metal',.8,1
-                    d.bbox.x_offset,d.bbox.y_offset=x,500;d.bbox.width,d.bbox.height=30,30
-                    d.anchor_px.x,d.anchor_px.y=x+15,530
-                    d.depth_valid=False # Missing depth must not erase residual evidence.
+                    d.bbox.x_offset,d.bbox.y_offset=x,y;d.bbox.width,d.bbox.height=width,30
+                    d.anchor_px.x,d.anchor_px.y=x+15,y+30
+                    d.depth_valid=valid  # Missing depth must not erase residual evidence.
+                    if valid:
+                        d.depth_m,d.range_m=1.,1.1
                     msg.detections=[d]
                     with mock.patch.object(MODE.rospy.Time,'now',return_value=msg.header.stamp), \
                             mock.patch.object(MODE.time,'monotonic',return_value=t):
-                        n._detections_cb(msg)
+                        if airport:
+                            n._airport_frame_cb(Obj(raw=msg, rejected_track_ids=[1]))
+                            self.assertFalse(n.fod_target_present)
+                        else:
+                            n._detections_cb(msg)
                     n.verification.image(t,t)
                     n.verification.motion((-1.5,0.,0.,'odom',t),0.,t,t)
                 self.assertEqual(n.verification.phase,expected)
+                self.assertEqual(n.verification.review_required,expected=='INCONCLUSIVE')
 
     def test_valid_image_outside_inspection_region_cannot_hide_black_region(self):
         import cv2
         import numpy as np
         n=self.n
+        n._new_verification(True)
         n.verification=Obj(phase='OBSERVING',image=mock.Mock())
-        n.verification_roi=(.35,.60,.65,.95)
         n.verification_roi_top,n.verification_roi_bottom=.5,1.
         pixels=np.tile(np.arange(100,dtype=np.uint8),(100,1))
-        pixels[60:95,35:65]=0
+        pixels[50:95,25:75]=0
         msg=Obj(header=Obj(stamp=MODE.rospy.Time.from_sec(10.)),data=cv2.imencode('.png',pixels)[1].tobytes())
         with mock.patch.object(MODE.rospy.Time,'now',return_value=MODE.rospy.Time.from_sec(10.1)):
             n._verification_image_cb(msg)

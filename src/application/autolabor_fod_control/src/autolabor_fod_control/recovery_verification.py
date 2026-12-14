@@ -62,11 +62,22 @@ class RecoveryVerification:
         self.last_image = self.last_image_receipt = None
         self.image_error = None
         self.tracks = []
+        self.reset_review()
         self.observe_started = None
         self.observe_ros_started = None
         self.start_pose = self.previous_pose = None
         self.reverse_started = None
         self.stopped_since = None
+
+    def reset_review(self):
+        # Separate histories prevent a box crossing the ROI boundary from
+        # contributing the same frame twice to a central residual decision.
+        self.side = None
+        self.uncertain = None
+
+    @property
+    def review_required(self):
+        return any(c and c.residual_detected for c in (self.side, self.uncertain))
 
     def finish(self, phase, reason):
         self.phase, self.reason = phase, reason
@@ -137,6 +148,10 @@ class RecoveryVerification:
             if elapsed < self.observe_sec+1. and not self.image_error:
                 return 0.
             return self.finish('INCONCLUSIVE', self.image_error or '有效相机/检测数据未覆盖完整观察窗口，无法判定')
+        if self.review_required:
+            if self.uncertain and self.uncertain.residual_detected:
+                return self.finish('INCONCLUSIVE', '中央复查框尺寸或深度存疑，需现场复核')
+            return self.finish('INCONCLUSIVE', '复查侧边仍有稳定目标，需现场复核')
         if self.residual_detected:
             return self.finish('FOD_REMAINS', f'同一 FOD 连续至少 {self.min_stable_frames} 帧且持续 '
                                f'{self.stable_sec:g} 秒，判定存在残留')
@@ -154,6 +169,17 @@ class RecoveryVerification:
             self.image_error = '复查相机画面断流，无法判定'
         self.last_image, self.last_image_receipt = stamp, now
         self.image_count += 1
+
+    def review_detections(self, stamp, now, side, uncertain):
+        if self.phase != 'OBSERVING':
+            return
+        if self.side is None:
+            self.side, self.uncertain = RecoveryVerification(), RecoveryVerification()
+            for check in (self.side, self.uncertain):
+                check.phase = 'OBSERVING'
+                check.observe_ros_started = self.observe_ros_started
+        self.side.detections(stamp, now, side)
+        self.uncertain.detections(stamp, now, uncertain)
 
     def detections(self, stamp, now, detections):
         if self.phase != 'OBSERVING' or stamp <= self.observe_ros_started:
@@ -195,6 +221,9 @@ class RecoveryVerification:
                     min_stable_frames=self.min_stable_frames,
                     max_consecutive_frames=self.peak_consecutive_frames,
                     residual_detected=self.residual_detected,
+                    side_review=bool(self.side and self.side.residual_detected),
+                    side_track_id=self.side.stable_track_id if self.side else None,
+                    uncertain_review=bool(self.uncertain and self.uncertain.residual_detected),
                     max_stable_sec=self.peak_stable_sec, stable_track_id=self.stable_track_id,
                     detection_frames=self.frame_count, image_frames=self.image_count,
                     result=self.phase if self.phase in TERMINAL else None,
