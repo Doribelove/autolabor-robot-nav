@@ -70,17 +70,6 @@ target_link_libraries(m2_driver ${catkin_LIBRARIES})
 
 if(CATKIN_ENABLE_TESTING)
     catkin_add_gtest(test_m2_twist_steering test/test_m2_twist_steering.cpp)
-    catkin_add_gtest(test_m2_status_polling test/test_m2_status_polling.cpp)
+    find_package(rostest REQUIRED)
+    add_rostest(test/canbus_serial_receive.test DEPENDENCIES canbus_driver)
 endif()
-
-install(TARGETS canbus_driver pm1_driver m2_driver
-    RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
-)
-
-install(DIRECTORY launch/
-    DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/launch
-)
-
-install(DIRECTORY include/${PROJECT_NAME}/
-    DESTINATION ${CATKIN_PACKAGE_INCLUDE_DESTINATION}
-)

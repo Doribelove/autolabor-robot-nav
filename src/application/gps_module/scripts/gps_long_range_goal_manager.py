@@ -2,6 +2,7 @@
 """Drive long GPS routes through bounded rolling move_base action goals."""
 
 from collections import OrderedDict
+import ast
 import copy
 import json
 import math
@@ -14,7 +15,7 @@ from move_base_msgs.msg import MoveBaseActionGoal
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import NavSatFix
 from std_msgs.msg import Bool, String
-from std_srvs.srv import SetBool, SetBoolResponse
+from std_srvs.srv import SetBool, SetBoolResponse, Trigger, TriggerResponse
 
 from gps_module.long_range import (
     RollingGoalRoute,
@@ -24,6 +25,12 @@ from gps_module.long_range import (
     validate_latitude_longitude,
     validate_route_distances,
 )
+
+try:
+    from autolabor_gps_keepout.geometry import KeepoutGeometry
+    from autolabor_gps_keepout.route import KeepoutGoalRoute
+except ImportError:
+    KeepoutGeometry = KeepoutGoalRoute = None
 
 
 TERMINAL_FAILURE_STATES = frozenset(
@@ -91,7 +98,7 @@ class GpsLongRangeGoalManager:
             rospy.get_param("~lookahead_distance", 15.0)
         )
         self.advance_distance = float(
-            rospy.get_param("~advance_distance", 5.0)
+            rospy.get_param("~advance_distance", 8.0)
         )
         self.max_lookahead_distance = float(
             rospy.get_param("~max_lookahead_distance", 18.0)
@@ -157,6 +164,7 @@ class GpsLongRangeGoalManager:
         self.route = None
         self.route_token = None
         self.route_counter = 0
+        self.dispatch_counter = 0
         self.route_active = False
         self.paused = False
         self.route_state = "IDLE"
@@ -168,6 +176,20 @@ class GpsLongRangeGoalManager:
         self.current_goal_is_final = False
         self.advance_requested = False
         self.owned_goal_ids = OrderedDict()
+        self.keepout = None
+        footprint = rospy.get_param('/move_base/global_costmap/footprint',
+                                    [[.8, .4], [.8, -.4], [-.8, -.4], [-.8, .4]])
+        if isinstance(footprint, str):
+            footprint = ast.literal_eval(footprint)
+        padding = float(rospy.get_param('/move_base/global_costmap/footprint_padding', .1))
+        resolution = float(rospy.get_param('/move_base/global_costmap/resolution', .1))
+        # Derive waypoint clearance from the existing padded footprint and grid,
+        # without changing airport boundaries, goal acceptance or costmap limits.
+        self.keepout_route_clearance = max(
+            math.hypot(abs(x)+padding, abs(y)+padding) for x, y in footprint
+        ) + resolution*math.sqrt(2)/2 + .01
+        self.keepout_sub = rospy.Subscriber(
+            "/gps/keepout/state", String, self.keepout_callback, queue_size=1)
 
         self.action_goal_pub = rospy.Publisher(
             self.action_goal_topic,
@@ -245,6 +267,10 @@ class GpsLongRangeGoalManager:
             SetBool,
             self.set_paused_callback,
         )
+        self.clear_route_service = rospy.Service(
+            rospy.get_param("~clear_route_service", "/gps/long_range/clear_route"),
+            Trigger, self.clear_route_callback,
+        )
         self.timer = rospy.Timer(
             rospy.Duration(1.0 / self.update_rate),
             self.timer_callback,
@@ -262,6 +288,8 @@ class GpsLongRangeGoalManager:
             self.advance_distance,
             self.max_final_goal_distance,
         )
+        rospy.loginfo("GPS keepout waypoint clearance from existing footprint/grid: %.3f m",
+                      self.keepout_route_clearance)
 
     @staticmethod
     def _optional_float_param(name):
@@ -359,10 +387,22 @@ class GpsLongRangeGoalManager:
             self.owned_goal_ids.popitem(last=False)
 
     def _send_next_segment_locked(self, current_x, current_y, stamp):
-        segment = self.route.next_segment(current_x, current_y)
+        try:
+            segment = self.route.next_segment(current_x, current_y)
+        except ValueError as exc:
+            cancel = self._cancel_message_locked()
+            self._deactivate_route_locked("KEEPOUT_BLOCKED", str(exc))
+            if cancel is not None:
+                self.cancel_pub.publish(cancel)
+            rospy.logwarn("GPS keepout route unavailable: %s", exc)
+            return
+        # A paused final segment is geometrically unchanged on resume, but
+        # actionlib and the limiter retain cancellation history by GoalID.
+        # Every dispatch therefore needs a new identity, including final goals.
+        self.dispatch_counter += 1
         goal_id = make_route_goal_id(
             self.route_token,
-            segment.index,
+            self.dispatch_counter,
             segment.is_final,
         )
         pose = self._pose(
@@ -411,6 +451,8 @@ class GpsLongRangeGoalManager:
 
     def _publish_route_status_locked(self, current_x=None, current_y=None):
         payload = {
+            "frame_id": self.frame_id,
+            "route_id": self.route_token or "",
             "active": self.route_active,
             "paused": self.paused,
             "state": self.route_state,
@@ -473,6 +515,59 @@ class GpsLongRangeGoalManager:
                 String(data=json.dumps(payload, sort_keys=True))
             )
 
+    def _new_route(self, final_x, final_y, current_x, current_y):
+        geometry = getattr(self, "keepout", None)
+        options = dict(lookahead_distance=self.lookahead_distance,
+                       advance_distance=self.advance_distance)
+        if geometry is not None and geometry.active:
+            geometry.path((current_x, current_y), (final_x, final_y))
+            return KeepoutGoalRoute(final_x, final_y, geometry=geometry, **options)
+        return RollingGoalRoute(final_x, final_y, **options)
+
+    def keepout_callback(self, msg):
+        if KeepoutGeometry is None:
+            return
+        try:
+            state = json.loads(msg.data)
+            if state.get("frame_id") != self.frame_id:
+                return
+            geometry = KeepoutGeometry.from_state(
+                state, route_clearance=getattr(self, 'keepout_route_clearance', 0.))
+        except (ValueError, TypeError, KeyError) as exc:
+            rospy.logwarn("Ignoring invalid keepout geometry: %s", exc)
+            return
+        with self.lock:
+            self.keepout = geometry
+            if not self.route_active or self.route is None:
+                return
+            try:
+                x, y = self._odom_xy_locked(rospy.Time.now())
+                route = self._new_route(self.route.final_x, self.route.final_y, x, y)
+                route.segment_index = self.route.segment_index
+                self.route = route
+                self.current_goal_is_final = False
+                if not self.paused:
+                    self._send_next_segment_locked(x, y, rospy.Time.now())
+            except ValueError as exc:
+                cancel = self._cancel_message_locked()
+                self._deactivate_route_locked("KEEPOUT_BLOCKED", str(exc))
+                if cancel is not None:
+                    self.cancel_pub.publish(cancel)
+
+    def clear_route_callback(self, _request):
+        """Discard a retained route on an explicit replacement request.
+
+        Ordinary action cancellations during pause intentionally retain the
+        route. This separate request prevents resuming it before a new goal.
+        """
+        with self.lock:
+            cancel = self._cancel_message_locked() if self.route_active else None
+            self._deactivate_route_locked(
+                "CANCELED", "retained route cleared for an explicit new GPS goal")
+        if cancel is not None:
+            self.cancel_pub.publish(cancel)
+        return TriggerResponse(success=True, message="retained GPS route cleared")
+
     def set_paused_callback(self, request):
         """Pause move_base while retaining the final GPS route."""
         cancel = None
@@ -503,8 +598,8 @@ class GpsLongRangeGoalManager:
                 message="GPS navigation paused; final route retained",
             )
 
-        now = rospy.Time.now()
         with self.lock:
+            now = rospy.Time.now()
             if not self.paused:
                 return SetBoolResponse(
                     success=True,
@@ -561,8 +656,8 @@ class GpsLongRangeGoalManager:
             self._reject_new_goal("GPS origin is unavailable; resend after GPS is ready")
             return
 
-        now = rospy.Time.now()
         with self.lock:
+            now = rospy.Time.now()
             try:
                 current_x, current_y = self._odom_xy_locked(now)
             except ValueError as exc:
@@ -599,14 +694,15 @@ class GpsLongRangeGoalManager:
             return
 
         with self.lock:
+            try:
+                route = self._new_route(final_x, final_y, current_x, current_y)
+            except ValueError as exc:
+                self._reject_new_goal(str(exc))
+                return
             self.route_counter += 1
+            self.dispatch_counter = 0
             self.route_token = "{}-{}".format(now.to_nsec(), self.route_counter)
-            self.route = RollingGoalRoute(
-                final_x,
-                final_y,
-                lookahead_distance=self.lookahead_distance,
-                advance_distance=self.advance_distance,
-            )
+            self.route = route
             self.route_active = True
             self.final_latitude = latitude
             self.final_longitude = longitude
@@ -716,8 +812,8 @@ class GpsLongRangeGoalManager:
 
     def timer_callback(self, _event):
         cancel = None
-        now = rospy.Time.now()
         with self.lock:
+            now = rospy.Time.now()
             if self.paused:
                 return
             if not self.route_active:
@@ -737,15 +833,17 @@ class GpsLongRangeGoalManager:
                         current_y,
                     )
                 elif not self.current_goal_is_final:
-                    final_inside_horizon = self.route.final_is_within_horizon(
-                        current_x,
-                        current_y,
-                    )
-                    if (
-                        self.advance_requested
-                        or final_inside_horizon
-                        or self.route.should_advance(current_x, current_y)
-                    ):
+                    try:
+                        advance = (
+                            self.advance_requested
+                            or self.route.final_is_within_horizon(current_x, current_y)
+                            or self.route.should_advance(current_x, current_y)
+                        )
+                    except ValueError as exc:
+                        cancel = self._cancel_message_locked()
+                        self._deactivate_route_locked("KEEPOUT_BLOCKED", str(exc))
+                        advance = False
+                    if advance:
                         self._send_next_segment_locked(
                             current_x,
                             current_y,

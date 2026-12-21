@@ -31,19 +31,21 @@ namespace autolabor_driver{
 
         // 查询车辆状态
         reqMsg.msg_type = Autocan::Vcu::BatteryPercent;
-        telemetry_info_req_queue_.push(reqMsg);
+        info_req_queue_.push(reqMsg);
         reqMsg.msg_type = Autocan::Vcu::RemainSec;
-        telemetry_info_req_queue_.push(reqMsg);
+        info_req_queue_.push(reqMsg);
         reqMsg.msg_type = Autocan::Vcu::RemainCapacity;
-        telemetry_info_req_queue_.push(reqMsg);
+        info_req_queue_.push(reqMsg);
         reqMsg.msg_type = Autocan::Vcu::BatteryVoltage;
-        telemetry_info_req_queue_.push(reqMsg);
+        info_req_queue_.push(reqMsg);
         reqMsg.msg_type = Autocan::Vcu::BatteryCurrent;
-        telemetry_info_req_queue_.push(reqMsg);
-        for (const uint8_t msg_type : m2_safety_status_types()) {
-            reqMsg.msg_type = msg_type;
-            safety_info_req_queue_.push(reqMsg);
-        }
+        info_req_queue_.push(reqMsg);
+        reqMsg.msg_type = Autocan::Vcu::HardEmergency;
+        info_req_queue_.push(reqMsg);
+        reqMsg.msg_type = Autocan::Vcu::SoftEmergency;
+        info_req_queue_.push(reqMsg);
+        reqMsg.msg_type = Autocan::Vcu::GamepadEmergency;
+        info_req_queue_.push(reqMsg);
     }
 
     void M2Driver::ask_robot_param(const ros::TimerEvent &){
@@ -67,95 +69,18 @@ namespace autolabor_driver{
     }
 
     void M2Driver::ask_robot_info(const ros::TimerEvent &){
-        const double next_interval_sec =
-            status_query_schedule_.next_interval_sec();
-        if (next_interval_sec <= 0.0) {
-            ROS_FATAL("M2 status query interval schedule is invalid");
-            ask_info_timer_.stop();
-            return;
-        }
-        // Reset the next deadline on every tick.  The deterministic bounded
-        // jitter prevents the request stream from phase-locking to a VCU
-        // broadcast cycle while retaining a known average attempt rate.
-        ask_info_timer_.setPeriod(ros::Duration(next_interval_sec), true);
-        if (safety_info_req_queue_.empty() || telemetry_info_req_queue_.empty()) {
-            return;
-        }
-        // M2 is the sole owner of periodic VCU status queries.  Use four safety
-        // fields (hard/soft/gamepad emergency and common running state).  Keep
-        // retrying the current field until a matching reply arrives, but bound
-        // attempts so one unavailable field cannot starve the other three.
-        // After all four fields advance, spend one tick on rotating telemetry.
-        // Every timer tick still contains at most one request.
-        const std::size_t safety_slots = safety_info_req_queue_.size();
-        if (safety_query_retry_.should_advance()) {
-            if (safety_query_retry_.exhausted()) {
-                ROS_WARN_THROTTLE(
-                    2.0,
-                    "M2 safety query 0x%02X received no matching reply after "
-                    "%zu attempts; advancing to preserve fair fail-closed polling",
-                    static_cast<unsigned int>(
-                        safety_query_retry_.pending_msg_type()),
-                    safety_query_retry_.attempts());
-            }
-            const autolabor_canbus_driver::CanBusMessage completed_req =
-                safety_info_req_queue_.front();
-            safety_info_req_queue_.pop();
-            safety_info_req_queue_.push(completed_req);
-            ++completed_safety_fields_;
-            safety_query_retry_.reset();
-        }
-
         autolabor_canbus_driver::CanBusService srv;
-        if (!safety_query_retry_.active() &&
-                completed_safety_fields_ >= safety_slots) {
-            const autolabor_canbus_driver::CanBusMessage telemetry_req =
-                telemetry_info_req_queue_.front();
-            srv.request.requests.push_back(telemetry_req);
-            telemetry_info_req_queue_.pop();
-            telemetry_info_req_queue_.push(telemetry_req);
-            completed_safety_fields_ = 0;
-            if (!canbus_client_.call(srv)) {
-                ROS_WARN_THROTTLE(
-                    1.0,
-                    "M2 chassis-telemetry query failed; cached telemetry will "
-                    "remain unchanged");
-            }
-            return;
-        }
-
-        const autolabor_canbus_driver::CanBusMessage next_req =
-            safety_info_req_queue_.front();
-        if (!safety_query_retry_.active()) {
-            safety_query_retry_.begin(next_req.msg_type);
-        }
-        srv.request.requests.push_back(next_req);
-        safety_query_retry_.record_attempt();
-        if (!canbus_client_.call(srv)) {
-            ROS_WARN_THROTTLE(
-                1.0,
-                "M2 chassis-status query failed; coverage freshness gates "
-                "will remain fail-closed");
-        }
+        autolabor_canbus_driver::CanBusMessage nextReq = info_req_queue_.front();
+        srv.request.requests.push_back(nextReq);
+        canbus_client_.call(srv);
+        // 如果需要，将请求放回队尾
+        info_req_queue_.pop();
+        info_req_queue_.push(nextReq);
     }
 
     void M2Driver::handle_canbus_msg(const autolabor_canbus_driver::CanBusMessage::ConstPtr &msg) {
         if(msg->node_type == Autocan::Vcu::Type)
         {
-            const auto safety_types = m2_safety_status_types();
-            const bool is_safety_status = std::find(
-                safety_types.begin(), safety_types.end(), msg->msg_type
-            ) != safety_types.end();
-            if (is_safety_status && msg->payload.empty()) {
-                ROS_WARN_THROTTLE(
-                    1.0,
-                    "Malformed VCU safety response 0x%02X: empty payload",
-                    static_cast<unsigned int>(msg->msg_type));
-                return;
-            }
-            if (is_safety_status) {
-                safety_query_retry_.observe(msg->msg_type);
-            }
             switch (msg->msg_type) {
                 case Autocan::Vcu::MaxSpeed:
                     chassis_parameter_.max_speed = autolabor::build_from_little_endian<float>(msg->payload.data());
@@ -245,11 +170,7 @@ namespace autolabor_driver{
                     // Keep the legacy *_stuck message fields for ROS API
                     // compatibility, but label protocol bit2 accurately in
                     // the diagnostic and retain all three raw status bytes.
-                    // The VCU can repeat the same fault frame at tens of Hz.
-                    // Preserve both the warning and the published status, but
-                    // keep a persistent hardware state from flooding logs.
-                    ROS_WARN_THROTTLE(5.0,
-                             "VCU ControllerMonitor (0x23) raw=[0x%02X 0x%02X 0x%02X]: "
+                    ROS_WARN("VCU ControllerMonitor (0x23) raw=[0x%02X 0x%02X 0x%02X]: "
                              "TCU{emergency=%u timeout=%u current_overlimit=%u brake=%u} "
                              "LECU{emergency=%u timeout=%u current_overlimit=%u brake=%u} "
                              "RECU{emergency=%u timeout=%u current_overlimit=%u brake=%u}; "
@@ -580,13 +501,7 @@ namespace autolabor_driver{
         // 读取参数
         privateNodeHandle.param<std::string>("odom_frame", odom_frame_, std::string("odom"));
         privateNodeHandle.param<std::string>("base_frame", base_frame_, std::string("base_link"));
-        privateNodeHandle.param<double>("poller_rate_hz", poller_rate_hz_, 1.0);
-        privateNodeHandle.param<double>(
-            "status_query_rate_limit_hz", status_query_rate_limit_hz_, 3.0);
-        privateNodeHandle.param<double>(
-            "status_query_jitter_fraction", status_query_jitter_fraction_, 0.20);
-        privateNodeHandle.param<int>(
-            "status_query_max_attempts", status_query_max_attempts_, 4);
+        privateNodeHandle.param<int>("poller_rate_hz", poller_rate_hz_,1.0);
         privateNodeHandle.param<int>("pub_odom_hz", pub_odom_hz_, 10);
         privateNodeHandle.param<bool>("publish_tf", publish_tf_, false);
         privateNodeHandle.param<bool>("is_odom_child_baselink", is_odom_child_baselink_, false);
@@ -594,7 +509,7 @@ namespace autolabor_driver{
         sync_timeout_ = 1;  // 超时时间设置为1s
         // can消息访问
         canbus_client_ = nodeHandle.serviceClient<autolabor_canbus_driver::CanBusService>("canbus_server");
-        canbus_msg_subscriber_ = nodeHandle.subscribe("/canbus_msg", 1000, &M2Driver::handle_canbus_msg, this);
+        canbus_msg_subscriber_ = nodeHandle.subscribe("/canbus_msg", 100, &M2Driver::handle_canbus_msg, this);
         // 接收控制指令
         twist_subscriber_ = nodeHandle.subscribe("/cmd_vel", 10, &M2Driver::handle_twist_msg, this);
         ackerman_subscriber_ = nodeHandle.subscribe("/ackerman_vel", 10, &M2Driver::handle_ackerman_msg, this);
@@ -614,31 +529,7 @@ namespace autolabor_driver{
         chassis_parameter_server_ = privateNodeHandle.advertiseService("chassis_parameter", &M2Driver::handle_get_chassis_parameters, this);
         // 查询定时器
         ask_parameters_timer_ = nodeHandle.createTimer(ros::Duration(1.0 / 20.0), &M2Driver::ask_robot_param, this);
-        const std::size_t status_query_slots =
-            safety_info_req_queue_.size() + 1;
-        const double status_query_rate_hz = m2_status_query_rate_hz(
-            poller_rate_hz_, status_query_slots, status_query_rate_limit_hz_);
-        if (status_query_rate_hz <= 0.0 || status_query_max_attempts_ < 1 ||
-                status_query_max_attempts_ > 10 ||
-                !safety_query_retry_.set_max_attempts(
-                    static_cast<std::size_t>(status_query_max_attempts_)) ||
-                !status_query_schedule_.configure(
-                    status_query_rate_hz, status_query_jitter_fraction_)) {
-            ROS_FATAL("M2 status polling rates must be finite and positive and "
-                      "max attempts must be in [1, 10], with jitter in [0, 0.45]");
-            return;
-        }
-        ROS_INFO("M2 chassis status: %.3f requested rounds/s, %.3f mean paced "
-                 "attempts/s (limit %.3f, jitter +/-%.1f%%), up to %d attempts "
-                 "for each of %zu safety fields, then one of %zu telemetry fields",
-                 poller_rate_hz_, status_query_rate_hz,
-                 status_query_rate_limit_hz_,
-                 status_query_jitter_fraction_ * 100.0,
-                 status_query_max_attempts_,
-                 safety_info_req_queue_.size(), telemetry_info_req_queue_.size());
-        ask_info_timer_ = nodeHandle.createTimer(
-            ros::Duration(status_query_schedule_.next_interval_sec()),
-            &M2Driver::ask_robot_info, this);
+        ask_info_timer_ = nodeHandle.createTimer(ros::Duration(1.0 / poller_rate_hz_ ), &M2Driver::ask_robot_info, this);
         // 里程计发送定时器
         send_odom_timer_ = nodeHandle.createTimer(ros::Duration(1.0 / pub_odom_hz_), &M2Driver::send_odom, this);
         // 开启线程循环

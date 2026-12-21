@@ -23,7 +23,6 @@ global_costmap:
       sensor_frame: base_link
       data_type: LaserScan
       topic: /scan                 # 关键修改 1：加上根目录斜杠，确保订阅全局话题
-      expected_update_rate: 0.3    # 主 MID360 数据中断时 fail closed
       marking: true
       clearing: true
       obstacle_range: 5.0

@@ -3,110 +3,90 @@ set -euo pipefail
 
 WORKSPACE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PACKAGE_ROOT="${WORKSPACE_ROOT}/src/application/autolabor_fod_vision"
-PRIVATE_SETUP="${PRIVATE_SETUP:-${WORKSPACE_ROOT}/.deps/setup.bash}"
-ENV_DIR="${FOD_YOLO_ENV:-${WORKSPACE_ROOT}/.venv/fod_yolo}"
+ENV_DIR="${FOD_YOLO_ENV:-$HOME/python_env/fod_yolo}"
 PYTHON_BIN="${PYTHON_BIN:-/usr/bin/python3}"
-PYPI_INDEX_URL="${FOD_PYPI_INDEX_URL:-https://mirrors.ustc.edu.cn/pypi/simple}"
-TORCH_WHEEL="${FOD_TORCH_WHEEL:-${WORKSPACE_ROOT}/.deps/wheels/torch-2.0.0+nv23.05-cp38-cp38-linux_aarch64.whl}"
-TORCHVISION_WHEEL="${FOD_TORCHVISION_WHEEL:-${WORKSPACE_ROOT}/.deps/wheels/torchvision-0.15.1-cp38-cp38-linux_aarch64.whl}"
-ULTRALYTICS_CONFIG="${NVIDIA_FOD_ULTRALYTICS_ROOT:-${WORKSPACE_ROOT}/ultralytics_yolo11_custom}"
-
-if [[ -r "$ULTRALYTICS_CONFIG/ultralytics/__init__.py" ]]; then
-  ULTRALYTICS_ROOT="$(readlink -f -- "$ULTRALYTICS_CONFIG")"
-elif [[ "${ULTRALYTICS_CONFIG##*/}" == ultralytics &&
-        -r "$ULTRALYTICS_CONFIG/__init__.py" ]]; then
-  ULTRALYTICS_PACKAGE="$(readlink -f -- "$ULTRALYTICS_CONFIG")"
-  ULTRALYTICS_ROOT="${ULTRALYTICS_PACKAGE%/ultralytics}"
-else
-  echo "Project-local Ultralytics source is missing: $ULTRALYTICS_CONFIG" >&2
-  exit 2
-fi
-
-if [[ -f "$PRIVATE_SETUP" ]]; then
-  source "$PRIVATE_SETUP"
-else
-  source /opt/ros/noetic/setup.bash
-fi
+PYPI_INDEX_URL="${FOD_PYPI_INDEX_URL:-https://pypi.org/simple}"
+# Ignore unrelated ~/.local packages, including possible CPU-only torch wheels.
+export PYTHONNOUSERSITE=1
 
 if [[ "$("${PYTHON_BIN}" -c 'import sys; print("%d.%d" % sys.version_info[:2])')" != "3.8" ]]; then
   echo "ROS Noetic on this computer expects Python 3.8." >&2
   exit 2
 fi
-
-if [[ ! -x "${ENV_DIR}/bin/python3" ]] ||
-   ! "${ENV_DIR}/bin/python3" -m pip --version >/dev/null 2>&1 ||
-   ! grep -q '^include-system-site-packages = true$' "${ENV_DIR}/pyvenv.cfg" 2>/dev/null; then
-  # ROS Noetic Python modules remain visible while FOD application packages
-  # stay isolated from the navigation environment.
-  "${PYTHON_BIN}" -m venv --clear --system-site-packages "${ENV_DIR}"
+if [[ ! -e "${ENV_DIR}" ]]; then
+  "${PYTHON_BIN}" -m venv --system-site-packages "${ENV_DIR}"
+elif [[ ! -x "${ENV_DIR}/bin/python3" ]] ||
+     ! grep -q '^include-system-site-packages = true$' "${ENV_DIR}/pyvenv.cfg"; then
+  echo "Existing environment is not a system-site-packages venv: ${ENV_DIR}" >&2
+  echo "Select a new FOD_YOLO_ENV; existing files have been preserved." >&2
+  exit 2
 fi
+PYTHON="${ENV_DIR}/bin/python3"
+"${PYTHON}" -m pip install --index-url "${PYPI_INDEX_URL}" pip==25.0.1 setuptools==75.3.4 wheel==0.45.1
 
-"${ENV_DIR}/bin/python3" -m pip install --upgrade pip==25.0.1 setuptools wheel
-if ! "${ENV_DIR}/bin/python3" - <<'PY' >/dev/null 2>&1
-import torch
-import torchvision
-
-assert torch.__version__.startswith("2.0.0+nv23.05")
-assert torchvision.__version__.startswith("0.15.1")
-PY
+if ! "${PYTHON}" - <<'PYTORCH'
+import torch, torchvision
+assert torch.cuda.is_available()
+boxes = torch.tensor([[0., 0., 10., 10.]], device="cuda")
+assert torchvision.ops.nms(boxes, torch.ones(1, device="cuda"), .5).is_cuda
+print("Reusing CUDA torch", torch.__version__, "torchvision", torchvision.__version__)
+PYTORCH
 then
-  for wheel in "$TORCH_WHEEL" "$TORCHVISION_WHEEL"; do
-    if [[ ! -f "$wheel" ]]; then
-      echo "Missing Jetson ARM64 wheel: $wheel" >&2
-      exit 3
+  if [[ "$(uname -m)" == aarch64 ]]; then
+    # NVIDIA's 23.05 wheel targets JetPack 5.1.x, Python 3.8 and CUDA 11.4.
+    if ! grep -q '^# R35 ' /etc/nv_tegra_release; then
+      echo "This ARM bootstrap targets JetPack 5.1.x / L4T 35. Select wheels for this host's JetPack." >&2
+      exit 2
     fi
-  done
-  "${ENV_DIR}/bin/python3" -m pip install \
-    --no-deps --force-reinstall \
-    "$TORCH_WHEEL" "$TORCHVISION_WHEEL"
+    TORCH_WHEEL="${FOD_TORCH_WHEEL:-https://developer.download.nvidia.com/compute/redist/jp/v511/pytorch/torch-2.0.0+nv23.05-cp38-cp38-linux_aarch64.whl}"
+    "${PYTHON}" -m pip install --no-deps "${TORCH_WHEEL}"
+    if [[ -n "${FOD_TORCHVISION_WHEEL:-}" ]]; then
+      "${PYTHON}" -m pip install --no-deps "${FOD_TORCHVISION_WHEEL}"
+    else
+      TV_SOURCE="${XDG_CACHE_HOME:-$HOME/.cache}/autolabor-torchvision-0.15.1"
+      if [[ ! -d "${TV_SOURCE}" ]]; then
+        git clone --depth 1 --branch v0.15.1 https://github.com/pytorch/vision.git "${TV_SOURCE}"
+      fi
+      "${PYTHON}" -m pip install --index-url "${PYPI_INDEX_URL}" numpy==1.24.4 pillow typing-extensions sympy networkx jinja2 filelock
+      CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}" FORCE_CUDA=1 \
+        TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-8.7}" MAX_JOBS="${BUILD_JOBS:-4}" \
+        BUILD_VERSION=0.15.1 "${PYTHON}" -m pip install --no-deps --no-build-isolation "${TV_SOURCE}"
+    fi
+  else
+    "${PYTHON}" -m pip install torch==2.4.1 torchvision==0.19.1 \
+      --index-url https://download.pytorch.org/whl/cu121
+  fi
 fi
-"${ENV_DIR}/bin/python3" -m pip install \
-  --index-url "${PYPI_INDEX_URL}" \
-  --requirement "${PACKAGE_ROOT}/requirements-yolo.txt"
-"${ENV_DIR}/bin/python3" -m pip check
 
+# Pin the actual CUDA builds so ultralytics cannot replace them with CPU wheels.
+"${PYTHON}" - <<'PYCONSTRAINTS' > "${ENV_DIR}/cuda-constraints.txt"
+from importlib.metadata import version
+for package in ("torch", "torchvision"):
+    print("{}=={}".format(package, version(package)))
+PYCONSTRAINTS
+"${PYTHON}" -m pip install --index-url "${PYPI_INDEX_URL}" \
+  --constraint "${ENV_DIR}/cuda-constraints.txt" \
+  --requirement "${PACKAGE_ROOT}/requirements-yolo.txt"
+# JetPack exposes graphsurgeon through system-site-packages but may omit ONNX.
+if "${PYTHON}" -c 'from importlib.metadata import version; version("onnx-graphsurgeon")' 2>/dev/null; then
+  "${PYTHON}" -m pip install --index-url "${PYPI_INDEX_URL}" \
+    --constraint "${ENV_DIR}/cuda-constraints.txt" onnx==1.15.0 protobuf==3.20.3
+fi
+"${PYTHON}" -m pip check
+
+source /opt/ros/noetic/setup.bash
 if [[ -f "${WORKSPACE_ROOT}/devel/setup.bash" ]]; then
   source "${WORKSPACE_ROOT}/devel/setup.bash"
 fi
-
-export AUTOLABOR_FOD_ULTRALYTICS_ROOT="$ULTRALYTICS_ROOT"
-export PYTHONPATH="$ULTRALYTICS_ROOT${PYTHONPATH:+:$PYTHONPATH}"
-
-"${ENV_DIR}/bin/python3" - <<'PY'
-import os
-from pathlib import Path
-
-import cv2
-import rospy
-import torch
-import torchvision
+"${PYTHON}" - <<'PYVERIFY'
+import cv2, rospy, torch, torchvision, ultralytics
 from cv_bridge import CvBridge
-import ultralytics
-from ultralytics import YOLO
-from ultralytics.nn.modules import GAM_Attention
-
-expected = Path(os.environ["AUTOLABOR_FOD_ULTRALYTICS_ROOT"]).resolve() / "ultralytics"
-actual = Path(ultralytics.__file__).resolve()
-try:
-    actual.relative_to(expected)
-except ValueError as error:
-    raise SystemExit(
-        "Ultralytics import conflict: {} is outside {}".format(actual, expected)
-    ) from error
-
-print("torch={}".format(torch.__version__))
-print("torchvision={}".format(torchvision.__version__))
-print("opencv={}".format(cv2.__version__))
-print("ultralytics={} ({})".format(ultralytics.__version__, actual))
-print("custom_gam={}".format(GAM_Attention.__name__))
-print("cuda_available={}".format(torch.cuda.is_available()))
-if torch.cuda.is_available():
-    print("cuda_device={}".format(torch.cuda.get_device_name(0)))
-elif os.environ.get("FOD_ALLOW_CPU", "0") != "1":
-    raise SystemExit(
-        "CUDA is unavailable. Set FOD_ALLOW_CPU=1 only for an intentional CPU setup."
-    )
-print("ROS/cv_bridge/project-local-ultralytics imports: OK")
-PY
+print("torch={} torchvision={} opencv={} ultralytics={}".format(
+    torch.__version__, torchvision.__version__, cv2.__version__, ultralytics.__version__))
+assert torch.cuda.is_available(), "CUDA is required for this environment"
+boxes = torch.tensor([[0., 0., 10., 10.]], device="cuda")
+assert torchvision.ops.nms(boxes, torch.ones(1, device="cuda"), .5).is_cuda
+print("CUDA device={}, CUDA NMS and ROS/cv_bridge imports: OK".format(torch.cuda.get_device_name(0)))
+PYVERIFY
 
 echo "FOD YOLO environment is ready: ${ENV_DIR}"

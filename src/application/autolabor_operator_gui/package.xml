@@ -2,7 +2,7 @@
 <package format="2">
   <name>autolabor_operator_gui</name>
   <version>0.1.0</version>
-  <description>Qt5 and librviz console for indoor FAST-LIO navigation.</description>
+  <description>Qt5 and librviz operator console for Autolabor GPS navigation.</description>
 
   <maintainer email="robot@example.com">robot</maintainer>
   <license>MIT</license>
@@ -10,12 +10,17 @@
   <buildtool_depend>catkin</buildtool_depend>
 
   <depend>actionlib_msgs</depend>
-  <depend>autolabor_coverage</depend>
   <depend>autolabor_canbus_driver</depend>
   <depend>autolabor_fod_msgs</depend>
+  <depend>autolabor_gps_keepout</depend>
+  <depend>autolabor_operator_msgs</depend>
   <depend>diagnostic_msgs</depend>
   <depend>dynamic_reconfigure</depend>
+  <depend>hikrobot_mvs_camera</depend>
   <depend>geometry_msgs</depend>
+  <depend>tf2</depend>
+  <depend>tf2_ros</depend>
+  <depend>visualization_msgs</depend>
   <depend>nav_msgs</depend>
   <depend>roscpp</depend>
   <depend>roslib</depend>
@@ -23,14 +28,14 @@
   <depend>sensor_msgs</depend>
   <depend>std_msgs</depend>
   <depend>std_srvs</depend>
-  <depend>sweeper_mcp</depend>
-  <depend>tf2_ros</depend>
 
   <build_depend>qtbase5-dev</build_depend>
   <build_export_depend>qtbase5-dev</build_export_depend>
-  <exec_depend>qtbase5-dev</exec_depend>
+  <exec_depend>libqt5concurrent5</exec_depend>
+  <exec_depend>libqt5widgets5</exec_depend>
   <exec_depend>robot_diagnostics</exec_depend>
-  <exec_depend>robot_bringup</exec_depend>
+  <exec_depend>rosbag</exec_depend>
+  <test_depend>rostest</test_depend>
 
   <export/>
 </package>

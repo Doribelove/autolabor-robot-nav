@@ -5,7 +5,9 @@
   <arg name="localization_source" default="fast_lio"/>
   <arg name="start_rviz" default="true"/>
   <arg name="planner_frequency" default="1.0"/>
-  <arg name="odom_topic" default="$(eval '/gps/odom' if arg('localization_source') == 'gps' else '/Odometry')"/>
+  <!-- FAST_LIO supplies pose through TF but does not populate /Odometry twist.
+       Use chassis velocity feedback for TEB in FAST_LIO modes. -->
+  <arg name="odom_topic" default="$(eval '/gps/odom' if arg('localization_source') == 'gps' else '/odom')"/>
   <arg name="cmd_vel_topic" default="/cmd_vel"/>
   <arg name="xy_goal_tolerance" default="$(eval 0.5 if arg('localization_source') == 'gps' else 0.5)"/>
   <arg name="yaw_goal_tolerance" default="$(eval 6.283 if arg('localization_source') == 'gps' else 0.3)"/>
@@ -17,7 +19,7 @@
   <arg name="weight_kinematics_forward_drive" default="$(eval 20.0 if arg('localization_source') == 'gps' else 500.0)"/>
   <arg name="teb_profile_file" default=""/>
   
-  <!-- <arg name="map_file" default="/home/slam/arena_ws/src/arena-rosnav-3D/simulator_setup/maps/small_warehouse/map.yaml"/>
+  <!-- <arg name="map_file" default="/home/robot/arena_ws/src/arena-rosnav-3D/simulator_setup/maps/small_warehouse/map.yaml"/>
 -->  
   
   <param name="use_sim_time" value="false"/>
@@ -44,8 +46,6 @@
     <arg name="teb_profile_file" value="$(arg teb_profile_file)"/>
     <arg name="planner_frequency" value="$(arg planner_frequency)"/>
   </include>
-
-  <node pkg="eval" name="viz_path" type="viz_path.py" />
 
   <node if="$(arg start_rviz)"
         name="rviz"

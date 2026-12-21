@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import json
 import math
+import re
+import termios
+import threading
+import time
 
 import rospy
 import serial
@@ -9,7 +14,7 @@ import tf2_ros
 from geometry_msgs.msg import PoseStamped, TransformStamped
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import NavSatFix, NavSatStatus
-from std_msgs.msg import Float64
+from std_msgs.msg import Float64, String
 from tf.transformations import euler_from_quaternion, quaternion_from_euler
 
 
@@ -28,6 +33,59 @@ def parse_nmea_lat_lon(lat_value, lat_dir, lon_value, lon_dir):
         lon = -lon
 
     return lat, lon
+
+
+def parse_gga_quality(sentence):
+    """Read display-only GGA diagnostics from the original bytes, including no-fix rows."""
+    unknown = {"fix_quality": None, "satellites": None, "differential_age_s": None}
+    # Never accept checksum damage masked by the navigation reader's UTF-8 decoding.
+    body, _, checksum = sentence.rstrip(b"\r\n").partition(b"*")
+    if not re.fullmatch(rb"[0-9A-Fa-f]{2}", checksum) or not body.isascii():
+        return unknown
+    actual = 0
+    for byte in body[1:]:
+        actual ^= byte
+    if actual != int(checksum, 16):
+        return unknown
+
+    fields = body.split(b",")
+    if len(fields) != 15 or fields[0] not in (b"$GNGGA", b"$GPGGA"):
+        return unknown
+    quality, satellites, age = fields[6], fields[7], fields[13]
+    if len(quality) != 1 or not quality.isdigit():
+        return unknown
+    if satellites and not re.fullmatch(rb"\d{1,3}", satellites):
+        return unknown
+    if fields[1] and not re.fullmatch(rb"\d{6}(?:\.\d+)?", fields[1]):
+        return unknown
+    for value in (fields[8], age):
+        if value and not re.fullmatch(rb"\d+(?:\.\d+)?", value):
+            return unknown
+    for value in (fields[9], fields[11]):
+        if value and not re.fullmatch(rb"[+-]?\d+(?:\.\d+)?", value):
+            return unknown
+    age_s = float(age) if age else None
+    if age_s is not None and not math.isfinite(age_s):
+        return unknown
+
+    # A receiver may legitimately send empty position fields with quality zero.
+    if quality != b"0":
+        if fields[3] not in (b"N", b"S") or fields[5] not in (b"E", b"W"):
+            return unknown
+        for value, pattern, limit in (
+            (fields[2], rb"\d{4}(?:\.\d+)?", 9000),
+            (fields[4], rb"\d{5}(?:\.\d+)?", 18000),
+        ):
+            if not re.fullmatch(pattern, value):
+                return unknown
+            coord = float(value)
+            if coord > limit or coord % 100 >= 60:
+                return unknown
+    return {
+        "fix_quality": int(quality),
+        "satellites": int(satellites) if satellites else None,
+        "differential_age_s": age_s,
+    }
 
 
 def parse_gga(line):
@@ -131,13 +189,7 @@ def parse_uniheadinga(line):
 def gps_to_xy(lat, lon, origin_lat, origin_lon):
     radius = 6378137.0
     d_lat = math.radians(lat - origin_lat)
-    longitude_delta = lon - origin_lon
-    # Adjacent points can straddle +180/-180; keep the shorter east/west arc.
-    if longitude_delta > 180.0:
-        longitude_delta -= 360.0
-    elif longitude_delta < -180.0:
-        longitude_delta += 360.0
-    d_lon = math.radians(longitude_delta)
+    d_lon = math.radians(lon - origin_lon)
     ref_lat = math.radians(origin_lat)
     x = radius * d_lon * math.cos(ref_lat)
     y = radius * d_lat
@@ -458,6 +510,74 @@ def yaw_from_quaternion(q):
     return euler_from_quaternion([q.x, q.y, q.z, q.w])[2]
 
 
+class HeadingContinuation:
+    """Integrate measured chassis yaw between fixed GNSS heading anchors.
+
+    The anchor age is never refreshed by wheel data. A missing wheel interval
+    invalidates continuation until another accepted GNSS heading arrives.
+    Queries are read-only, so repeated pose/TF calculations cannot integrate
+    the same motion twice.
+    """
+
+    def __init__(self, timeout=3.0, wheel_timeout=0.5):
+        self.timeout = timeout
+        self.wheel_timeout = wheel_timeout
+        self.lock = threading.Lock()
+        self.anchor_stamp = None
+        self.yaw = None
+        self.yaw_stamp = None
+        self.wheel_stamp = None
+        self.wheel_rate = None
+        self.continuous = False
+
+    def observe_wheel(self, stamp, rate):
+        with self.lock:
+            if not math.isfinite(stamp) or not math.isfinite(rate):
+                self.continuous = False
+                self.wheel_stamp = None
+                self.wheel_rate = None
+                return
+            if self.wheel_stamp is not None and stamp <= self.wheel_stamp:
+                if stamp < self.wheel_stamp:
+                    self.continuous = False
+                    self.wheel_stamp = stamp
+                    self.wheel_rate = rate
+                return
+            if self.continuous:
+                dt = stamp - self.yaw_stamp
+                if (dt < 0.0 or stamp - self.wheel_stamp > self.wheel_timeout):
+                    self.continuous = False
+                else:
+                    self.yaw = math.atan2(
+                        math.sin(self.yaw + 0.5 * (self.wheel_rate + rate) * dt),
+                        math.cos(self.yaw + 0.5 * (self.wheel_rate + rate) * dt),
+                    )
+                    self.yaw_stamp = stamp
+            self.wheel_stamp = stamp
+            self.wheel_rate = rate
+
+    def observe_heading(self, stamp, yaw):
+        with self.lock:
+            self.anchor_stamp = stamp
+            self.yaw = yaw
+            self.yaw_stamp = stamp
+            self.continuous = (
+                math.isfinite(yaw)
+                and self.wheel_stamp is not None
+                and 0.0 <= stamp - self.wheel_stamp <= self.wheel_timeout
+            )
+
+    def predict(self, stamp):
+        with self.lock:
+            if (not self.continuous or self.timeout <= 0.0
+                    or not 0.0 <= stamp - self.anchor_stamp <= self.timeout
+                    or not 0.0 <= stamp - self.wheel_stamp <= self.wheel_timeout
+                    or stamp < self.yaw_stamp):
+                return None
+            yaw = self.yaw + self.wheel_rate * (stamp - self.yaw_stamp)
+            return math.atan2(math.sin(yaw), math.cos(yaw))
+
+
 class GpsLocalizationNode:
     def __init__(self):
         self.port = rospy.get_param("~port", "/dev/ttyUSB1")
@@ -516,6 +636,11 @@ class GpsLocalizationNode:
         self.wheel_twist_timeout = validate_float_parameter(
             "~wheel_twist_timeout",
             rospy.get_param("~wheel_twist_timeout", 0.5),
+            minimum=0.0,
+        )
+        self.heading_continuation_timeout = validate_float_parameter(
+            "~heading_continuation_timeout",
+            rospy.get_param("~heading_continuation_timeout", 3.0),
             minimum=0.0,
         )
         self.rmc_speed_timeout = validate_float_parameter(
@@ -595,15 +720,6 @@ class GpsLocalizationNode:
             rospy.get_param("~heading_recovery_samples", 3),
             minimum=1,
         )
-        self.heading_jump_guard = HeadingJumpGuard(
-            enabled=self.heading_jump_guard_enabled,
-            jump_threshold_rad=math.radians(self.heading_jump_threshold_deg),
-            recovery_tolerance_rad=math.radians(
-                self.heading_recovery_tolerance_deg
-            ),
-            recovery_samples=self.heading_recovery_samples,
-            max_prediction_dt=self.heading_rate_max_dt,
-        )
         self.gps_antenna_offset_x = float(rospy.get_param("~gps_antenna_offset_x", -0.3))
         self.gps_antenna_offset_y = float(rospy.get_param("~gps_antenna_offset_y", -0.05))
         self.gps_correction_alpha = float(rospy.get_param("~gps_correction_alpha", 0.0))
@@ -613,53 +729,20 @@ class GpsLocalizationNode:
         self.pose_pub = rospy.Publisher(self.pose_topic, PoseStamped, queue_size=10)
         self.odom_pub = rospy.Publisher(self.odom_topic, Odometry, queue_size=10)
         self.fix_pub = rospy.Publisher(self.fix_topic, NavSatFix, queue_size=10)
+        self.gga_quality_pub = rospy.Publisher("/gps/gga_quality", String, queue_size=1, latch=False)
         self.heading_pub = rospy.Publisher(self.heading_topic, Float64, queue_size=10)
+        self.tf_broadcaster = tf2_ros.TransformBroadcaster()
+
+        self.ser = None
+        self._reset_stream_state()
+        self.latest_wheel_odom = None
+        self.latest_wheel_odom_stamp = None
         self.wheel_odom_sub = None
         if self.use_wheel_odom or self.use_wheel_twist:
             self.wheel_odom_sub = rospy.Subscriber(
-                self.wheel_odom_topic,
-                Odometry,
-                self.wheel_odom_cb,
-                queue_size=10,
+                self.wheel_odom_topic, Odometry, self.wheel_odom_cb, queue_size=10
             )
 
-        self.tf_broadcaster = tf2_ros.TransformBroadcaster()
-
-        self.last_x = None
-        self.last_y = None
-        self.last_stamp = None
-        self.last_altitude = 0.0
-        self.last_yaw = self.initial_yaw
-        self.last_linear_speed = 0.0
-        self.last_gps_speed = None
-        self.last_gps_course_deg = None
-        self.last_rmc_stamp = None
-        self.latest_heading = None
-        self.latest_heading_stamp = None
-        self.latest_navigation_heading_yaw = None
-        self.previous_heading_yaw = None
-        self.previous_heading_stamp = None
-        self.filtered_heading_rate = None
-        self.filtered_heading_rate_stamp = None
-        self.filtered_x = None
-        self.filtered_y = None
-        self.latest_wheel_odom = None
-        self.latest_wheel_odom_stamp = None
-        self.last_wheel_x = None
-        self.last_wheel_y = None
-        self.last_wheel_yaw = None
-        self.local_x = None
-        self.local_y = None
-        self.local_yaw = self.initial_yaw
-
-        self.ser = serial.Serial(self.port, self.baud_rate, timeout=self.serial_timeout)
-        rospy.loginfo(
-            "GPS localization reading %s at %d baud; direct frame %s -> %s",
-            self.port,
-            self.baud_rate,
-            self.map_frame,
-            self.base_frame,
-        )
         rospy.loginfo(
             "GPS antenna offset in %s frame: x=%.3f m, y=%.3f m",
             self.base_frame,
@@ -687,6 +770,50 @@ class GpsLocalizationNode:
                 self.heading_recovery_tolerance_deg,
             )
 
+    def _reset_stream_state(self):
+        # Keep the map origin and the independent wheel subscription. A new
+        # serial stream cannot inherit a heading anchor or a motion baseline.
+        self.heading_continuation = HeadingContinuation(
+            self.heading_continuation_timeout,
+            # Continuation always needs bounded wheel measurement intervals,
+            # even if a legacy configuration disabled twist expiry with zero.
+            self.wheel_twist_timeout or 0.5,
+        )
+        self.heading_jump_guard = HeadingJumpGuard(
+            enabled=self.heading_jump_guard_enabled,
+            jump_threshold_rad=math.radians(self.heading_jump_threshold_deg),
+            recovery_tolerance_rad=math.radians(
+                self.heading_recovery_tolerance_deg
+            ),
+            recovery_samples=self.heading_recovery_samples,
+            max_prediction_dt=self.heading_rate_max_dt,
+        )
+        self.last_x = None
+        self.last_y = None
+        self.last_stamp = None
+        self.last_altitude = 0.0
+        self.last_yaw = self.initial_yaw
+        self.last_linear_speed = 0.0
+        self.last_gps_speed = None
+        self.last_gps_course_deg = None
+        self.last_rmc_stamp = None
+        self.latest_heading = None
+        self.latest_heading_stamp = None
+        self.latest_navigation_heading_yaw = None
+        self.previous_heading_yaw = None
+        self.previous_heading_stamp = None
+        self.filtered_heading_rate = None
+        self.filtered_heading_rate_stamp = None
+        self.filtered_x = None
+        self.filtered_y = None
+        self.position_recovery = None
+        self.last_wheel_x = None
+        self.last_wheel_y = None
+        self.last_wheel_yaw = None
+        self.local_x = None
+        self.local_y = None
+        self.local_yaw = self.initial_yaw
+
     @staticmethod
     def parse_csv_param(value):
         if value in (None, ""):
@@ -701,6 +828,9 @@ class GpsLocalizationNode:
             self.latest_wheel_odom_stamp = msg.header.stamp
         else:
             self.latest_wheel_odom_stamp = rospy.Time.now()
+        self.heading_continuation.observe_wheel(
+            self.latest_wheel_odom_stamp.to_sec(), msg.twist.twist.angular.z
+        )
 
     def heading_is_usable(self, heading):
         return heading_solution_is_usable(
@@ -740,6 +870,7 @@ class GpsLocalizationNode:
             wheel_yaw_rate,
         )
         self.latest_navigation_heading_yaw = heading_yaw
+        self.heading_continuation.observe_heading(stamp.to_sec(), heading_yaw)
 
         if guard_state == "rejected":
             rospy.logwarn(
@@ -824,6 +955,22 @@ class GpsLocalizationNode:
             self.heading_required_solution_status,
             self.heading_required_position_types,
         )
+        if state in ("ok", "stale"):
+            continued_yaw = self.heading_continuation.predict(stamp.to_sec())
+            if continued_yaw is not None:
+                # If wheel feedback disappears before the fixed sample's
+                # original expiry, hold the most recent navigation yaw rather
+                # than jumping backwards to that sample's older orientation.
+                self.latest_navigation_heading_yaw = continued_yaw
+                if state == "stale":
+                    rospy.logwarn_throttle(
+                        1.0,
+                        "Dual-antenna heading continuation using measured chassis yaw: "
+                        "fixed heading age=%.3f sec, limit=%.1f sec",
+                        stamp.to_sec() - sample_sec,
+                        self.heading_continuation_timeout,
+                    )
+                return continued_yaw
         if self.heading_source in STRICT_DUAL_ANTENNA_HEADING_SOURCES:
             if state == "missing":
                 rospy.logwarn_throttle(2.0, "Waiting for a valid dual-antenna heading")
@@ -954,10 +1101,11 @@ class GpsLocalizationNode:
 
         return self.local_x, self.local_y, self.local_yaw
 
-    def filter_position(self, raw_x, raw_y, speed_mps):
+    def filter_position(self, raw_x, raw_y, speed_mps, sample_sec=None):
         if self.filtered_x is None or self.filtered_y is None:
             self.filtered_x = raw_x
             self.filtered_y = raw_y
+            self.position_recovery = None
             return self.filtered_x, self.filtered_y
 
         dx = raw_x - self.filtered_x
@@ -965,6 +1113,34 @@ class GpsLocalizationNode:
         distance = math.hypot(dx, dy)
 
         if self.max_fix_jump > 0.0 and distance > self.max_fix_jump:
+            # Comparing every fix only with the held position used to reject
+            # ALL later fixes after a relocation or accumulated filter lag.
+            # Keep rejecting isolated jumps, but recover from a coherent new
+            # stream. This changes the filter anchor, never the ENU/map origin.
+            # Monotonic receipt time prevents a wall-clock adjustment or a
+            # burst of queued samples from satisfying the observation period.
+            now = time.monotonic() if sample_sec is None else sample_sec
+            candidate = getattr(self, "position_recovery", None)
+            if (candidate is None
+                    or not 0.0 < now - candidate["last_sec"] <= 1.0
+                    or math.hypot(raw_x - candidate["x"], raw_y - candidate["y"])
+                    > self.max_fix_jump):
+                candidate = {"first_sec": now, "count": 0}
+            candidate.update(x=raw_x, y=raw_y, last_sec=now,
+                             count=candidate["count"] + 1)
+            self.position_recovery = candidate
+            if candidate["count"] >= 5 and now - candidate["first_sec"] >= 0.5:
+                rospy.logwarn(
+                    "GPS position filter recovered after %d coherent fixes over %.2f s: "
+                    "old=(%.3f, %.3f) current=(%.3f, %.3f) correction=%.3f m; map origin unchanged",
+                    candidate["count"], now - candidate["first_sec"],
+                    self.filtered_x, self.filtered_y, raw_x, raw_y, distance,
+                )
+                self.filtered_x, self.filtered_y = raw_x, raw_y
+                self.position_recovery = None
+                # A position correction is not measured vehicle motion.
+                self.last_x = self.last_y = self.last_stamp = None
+                return self.filtered_x, self.filtered_y
             rospy.logwarn_throttle(
                 2.0,
                 "GPS fix jump rejected: raw=(%.3f, %.3f) filtered=(%.3f, %.3f) jump=%.3f m",
@@ -976,6 +1152,7 @@ class GpsLocalizationNode:
             )
             return self.filtered_x, self.filtered_y
 
+        self.position_recovery = None
         is_stationary = (
             speed_mps is not None
             and abs(speed_mps) < self.stationary_speed_threshold
@@ -1113,15 +1290,61 @@ class GpsLocalizationNode:
         self.tf_broadcaster.sendTransform(tf_msg)
 
     def spin(self):
-        rate = rospy.Rate(self.publish_rate)
+        # Limit ROS position output, not serial ingestion. GGA and RMC may
+        # each arrive at 10 Hz; sleeping after either sentence backlogs the
+        # shared stream, including the dual-antenna heading messages.
+        publish_period = 1.0 / self.publish_rate
+        next_publish_sec = None
+        previous_sample_sec = None
+        outage_start = None
         while not rospy.is_shutdown():
-            raw = self.ser.readline().decode("utf-8", errors="ignore").strip()
+            # Resolve the configured by-id path again on every open. Linux
+            # can assign a different ttyUSB number after a brief disconnect.
+            try:
+                if self.ser is None:
+                    self.ser = serial.Serial(self.port, self.baud_rate, timeout=self.serial_timeout)
+                    rospy.loginfo(
+                        "GNSS serial opened: %s at %d baud, waiting for data (%s -> %s)",
+                        self.port, self.baud_rate, self.map_frame, self.base_frame,
+                    )
+                sentence = self.ser.readline()
+            except (serial.SerialException, OSError, termios.error) as exc:
+                if self.ser is not None:
+                    self.close()
+                    self._reset_stream_state()
+                    next_publish_sec = previous_sample_sec = None
+                if rospy.is_shutdown():
+                    break
+                if outage_start is None:
+                    outage_start = time.monotonic()
+                rospy.logwarn_throttle(
+                    5.0, "GNSS serial unavailable (%s): %s. Retrying every 0.5 s.",
+                    self.port, exc,
+                )
+                # Wall time also advances when ROS time is paused.
+                time.sleep(0.5)
+                continue
+            if not sentence:  # An ordinary read timeout is not a USB disconnect.
+                continue
+            raw = sentence.decode("utf-8", errors="ignore").strip()
+            # Independent of fix validity, position throttling and heading quality.
+            if raw.startswith(("$GNGGA", "$GPGGA")):
+                quality = parse_gga_quality(sentence)
+                quality["stamp"] = rospy.Time.now().to_sec()
+                try:
+                    self.gga_quality_pub.publish(String(data=json.dumps(quality, allow_nan=False)))
+                except rospy.ROSException as exc:
+                    rospy.logwarn_throttle(5.0, "GGA diagnostics unavailable: %s", exc)
             heading = parse_uniheadinga(raw)
             if heading is not None:
                 self.handle_heading(heading, rospy.Time.now())
                 continue
 
-            parsed = parse_nmea_fix(raw)
+            try:
+                parsed = parse_nmea_fix(raw)
+            except (ValueError, IndexError):
+                rospy.logwarn_throttle(2.0, "Ignoring malformed GNSS position sentence")
+                continue
             if parsed is None:
                 continue
 
@@ -1144,6 +1367,27 @@ class GpsLocalizationNode:
                 altitude = self.last_altitude
             else:
                 self.last_altitude = altitude
+
+            # Consume every RMC speed/course and altitude update above, even
+            # when this position is between output slots. Keep a fixed cadence
+            # with 1% timing slack (1 ms at 10 Hz) so input jitter does not
+            # halve the output rate. This never sleeps or delays serial input.
+            sample_sec = stamp.to_sec()
+            if previous_sample_sec is not None and sample_sec < previous_sample_sec:
+                next_publish_sec = None
+            previous_sample_sec = sample_sec
+            if (
+                next_publish_sec is not None
+                and sample_sec < next_publish_sec - 0.01 * publish_period
+            ):
+                continue
+            if next_publish_sec is None:
+                next_publish_sec = sample_sec + publish_period
+            else:
+                elapsed_slots = max(
+                    1, math.floor((sample_sec - next_publish_sec) / publish_period) + 1
+                )
+                next_publish_sec += elapsed_slots * publish_period
 
             # /gps/fix remains available for diagnostics and goal conversion
             # even while strict heading policy suppresses navigation pose.
@@ -1175,7 +1419,6 @@ class GpsLocalizationNode:
                     2.0,
                     "Suppressing GPS navigation pose/odom/TF until a fresh, valid dual-antenna heading is available",
                 )
-                rate.sleep()
                 continue
 
             gps_yaw, gps_linear_speed, gps_angular_speed = self.update_motion(
@@ -1200,13 +1443,21 @@ class GpsLocalizationNode:
                 linear_speed,
                 gps_angular_speed,
             )
-            rate.sleep()
+
+            if outage_start is not None:
+                rospy.loginfo(
+                    "GNSS navigation pose restored on %s after %.2f s",
+                    self.port, time.monotonic() - outage_start,
+                )
+                outage_start = None
 
     def close(self):
-        try:
-            self.ser.close()
-        except Exception:
-            pass
+        port, self.ser = self.ser, None
+        if port is not None:
+            try:
+                port.close()
+            except (serial.SerialException, OSError, termios.error) as exc:
+                rospy.logwarn("GNSS serial close failed (%s): %s", self.port, exc)
 
 
 if __name__ == "__main__":

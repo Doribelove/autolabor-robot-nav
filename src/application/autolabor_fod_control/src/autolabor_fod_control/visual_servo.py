@@ -12,10 +12,9 @@ from typing import Optional, Sequence, Tuple
 
 ACQUIRE = "ACQUIRE"
 APPROACH = "APPROACH"
-REACQUIRE = "REACQUIRE"
-EDGE_ARMED = "EDGE_ARMED"
-LOSS_CONFIRM = "LOSS_CONFIRM"
-STEER_SETTLE = "STEER_SETTLE"
+TRACK_WAIT = "TRACK_WAIT"
+BLIND_ADVANCE = "BLIND_ADVANCE"
+MAX_RECOVERY_TARGET_RANGE_M = 10.0
 
 
 @dataclass(frozen=True)
@@ -29,11 +28,10 @@ class PixelDetection:
     height: float
     anchor_u: float
     anchor_v: float
+    track_id: int = 0
     depth_valid: bool = False
-    depth_m: float = float("nan")
-    depth_mad_m: float = float("nan")
-    depth_sample_count: int = 0
-    depth_valid_fraction: float = 0.0
+    depth_m: float = 0.0
+    range_m: float = 0.0
 
     @property
     def area(self) -> float:
@@ -46,24 +44,51 @@ class AssociationConfig:
     max_anchor_distance_ratio: float = 0.18
     min_area_ratio: float = 0.35
     max_area_ratio: float = 2.80
-    duplicate_min_iou: float = 0.80
-    duplicate_max_anchor_distance_ratio: float = 0.02
-    duplicate_max_depth_delta_m: float = 0.15
 
 
 @dataclass(frozen=True)
 class TargetMachineConfig:
     acquire_frames: int = 6
-    bottom_fraction: float = 0.88
-    bottom_center_tolerance_fraction: float = 0.05
-    bottom_confirm_frames: int = 6
-    min_approach_distance_m: float = 0.10
-    min_vertical_progress_fraction: float = 0.06
-    loss_confirm_frames: int = 5
-    loss_confirm_min_sec: float = 0.20
-    early_loss_grace_frames: int = 20
-    early_loss_max_frames: int = 60
+    recovery_region_top_fraction: float = 0.50
+    recovery_region_width_fraction: float = 0.60
+    tracking_loss_grace_sec: float = 0.30
+    recovery_loss_grace_sec: float = 0.0
     filter_alpha: float = 0.35
+    roi_top_fraction: float = 0.0
+    roi_bottom_fraction: float = 1.0
+    select_nearest_by_depth: bool = False
+
+    def __post_init__(self):
+        if not 0.0 <= self.roi_top_fraction < self.roi_bottom_fraction <= 1.0:
+            raise ValueError("visual ROI must satisfy 0 <= top < bottom <= 1")
+        if not 0.0 <= self.recovery_region_top_fraction < 1.0:
+            raise ValueError("recovery region top must be within the ground ROI")
+        if not 0.0 < self.recovery_region_width_fraction <= 1.0:
+            raise ValueError("recovery region width must be within the image")
+        if not 0.0 <= self.tracking_loss_grace_sec <= 1.50:
+            raise ValueError("tracking loss grace must be between 0 and 1.50 seconds")
+        if not 0.0 <= self.recovery_loss_grace_sec <= 1.50:
+            raise ValueError("recovery loss grace must be between 0 and 1.50 seconds")
+
+    def recovery_region(self, image_width, image_height, target_u):
+        half_width = self.recovery_region_width_fraction * image_width * 0.5
+        top = self.roi_top_fraction + self.recovery_region_top_fraction * (
+            self.roi_bottom_fraction - self.roi_top_fraction)
+        return (max(0.0, target_u - half_width), top * (image_height - 1),
+                min(image_width - 1.0, target_u + half_width),
+                self.roi_bottom_fraction * (image_height - 1))
+
+    def in_recovery_region(self, detection, image_width, image_height, target_u):
+        left, top, right, bottom = self.recovery_region(image_width, image_height, target_u)
+        return (left <= detection.anchor_u <= right
+                and top <= detection.anchor_v <= bottom + 1.0)
+
+    def vertical_fraction(self, anchor_v, image_height):
+        # Full-frame coordinates remain authoritative on ROS topics. Only
+        # approach speed and acquisition use the visible ground band.
+        q = anchor_v / float(image_height - 1)
+        return (q - self.roi_top_fraction) / (
+            self.roi_bottom_fraction - self.roi_top_fraction)
 
 
 @dataclass(frozen=True)
@@ -74,7 +99,7 @@ class TargetDecision:
     filtered_u: Optional[float]
     filtered_v: Optional[float]
     acquired: bool = False
-    enter_steer_settle: bool = False
+    enter_blind_advance: bool = False
     fault: str = ""
 
 
@@ -205,6 +230,11 @@ def validate_detection(
     )
     if not _finite(values):
         raise ValueError("detection contains a non-finite value")
+    if detection.depth_valid and (
+        not _finite((detection.depth_m, detection.range_m))
+        or min(detection.depth_m, detection.range_m) <= 0.0
+    ):
+        raise ValueError("detection depth is marked valid but has no positive finite distance")
     if not 0.0 <= detection.confidence <= 1.0:
         raise ValueError("detection confidence is outside [0, 1]")
     if detection.width <= 0.0 or detection.height <= 0.0:
@@ -222,6 +252,19 @@ def validate_detection(
         and -tolerance <= detection.anchor_v <= image_height - 1 + tolerance
     ):
         raise ValueError("detection anchor lies outside the image")
+
+
+def recovery_depth_allowed(detection: PixelDetection) -> bool:
+    """Exclude measured distant objects, without turning depth holes into loss.
+
+    range_m is the camera-to-target distance derived from registered optical
+    depth. Check both fields before any invalid-depth pixel fallback. Missing
+    depth still cannot acquire a new ZED target, but may track a locked one.
+    """
+    return not detection.depth_valid or not (
+        detection.depth_m > MAX_RECOVERY_TARGET_RANGE_M
+        or detection.range_m > MAX_RECOVERY_TARGET_RANGE_M
+    )
 
 
 def intersection_over_union(first: PixelDetection, second: PixelDetection) -> float:
@@ -272,144 +315,130 @@ def matching_detections(
     return tuple(item[1] for item in scored)
 
 
-def duplicate_observation_group(
-    candidates: Sequence[PixelDetection],
-    image_width: int,
-    image_height: int,
-    config: AssociationConfig,
-) -> bool:
-    """Return true only when every candidate is the same physical footprint.
+def _overlapping_tracks(first, second):
+    """Two ZED tracks may cover one small object during an ID change."""
+    offset = math.hypot(first.anchor_u - second.anchor_u, first.anchor_v - second.anchor_v)
+    iou = intersection_over_union(first, second)
+    if first.depth_valid and second.depth_valid:
+        return (offset <= 12.0 and iou >= .30
+                and abs(first.depth_m - second.depth_m) <= .20
+                and abs(first.range_m - second.range_m) <= .20)
+    # A stereo hole needs stronger pixel agreement, not a synthetic depth.
+    return offset <= 6.0 and iou >= .60
 
-    Class-aware detector NMS can occasionally publish two nearly identical
-    boxes for one object under different class names. Treating that as two
-    targets makes a locked controller abort even though its geometric target
-    did not change. This gate deliberately requires pairwise high overlap,
-    near-identical anchors, and motion-grade depths that agree; two merely
-    nearby targets therefore remain ambiguous and fail closed.
+
+def same_target_observations(previous, candidates, other_ids=()):
+    """Reconnect one real observation after an ID/class change, not a bystander.
+
+    Known neighbouring identities are excluded. A new identity must be the
+    only plausible box near the last observation; no held box is generated.
     """
-
-    if len(candidates) < 2 or image_width <= 1 or image_height <= 1:
-        return False
-    diagonal = math.hypot(float(image_width), float(image_height))
-    for index, first in enumerate(candidates):
-        if (
-            not first.depth_valid
-            or not math.isfinite(first.depth_m)
-            or first.depth_m <= 0.0
-        ):
-            return False
-        for second in candidates[index + 1 :]:
-            if (
-                not second.depth_valid
-                or not math.isfinite(second.depth_m)
-                or second.depth_m <= 0.0
-            ):
-                return False
-            if intersection_over_union(first, second) < config.duplicate_min_iou:
-                return False
-            anchor_distance_ratio = math.hypot(
-                first.anchor_u - second.anchor_u,
-                first.anchor_v - second.anchor_v,
-            ) / diagonal
-            if anchor_distance_ratio > config.duplicate_max_anchor_distance_ratio:
-                return False
-            if (
-                abs(first.depth_m - second.depth_m)
-                > config.duplicate_max_depth_delta_m
-            ):
-                return False
-    return True
-
-
-def depth_rejection_reason(
-    detection: PixelDetection,
-    min_depth_m: float,
-    max_depth_m: float,
-    min_sample_count: int,
-    min_valid_fraction: float,
-    max_mad_m: float,
-) -> str:
-    """Return an empty string only for a motion-grade depth measurement."""
-
-    if not detection.depth_valid:
-        return "registered depth is unavailable"
-    if not _finite(
-        (detection.depth_m, detection.depth_mad_m, detection.depth_valid_fraction)
-    ):
-        return "depth measurement contains a non-finite value"
-    if not min_depth_m <= detection.depth_m <= max_depth_m:
-        return "depth %.3fm is outside %.3f..%.3fm" % (
-            detection.depth_m,
-            min_depth_m,
-            max_depth_m,
-        )
-    if detection.depth_sample_count < min_sample_count:
-        return "depth has %d samples, requires %d" % (
-            detection.depth_sample_count,
-            min_sample_count,
-        )
-    if detection.depth_valid_fraction < min_valid_fraction:
-        return "depth valid fraction %.3f is below %.3f" % (
-            detection.depth_valid_fraction,
-            min_valid_fraction,
-        )
-    if detection.depth_mad_m > max_mad_m:
-        return "depth MAD %.3fm exceeds %.3fm" % (
-            detection.depth_mad_m,
-            max_mad_m,
-        )
-    return ""
-
-
-def nearest_depth_target(
-    candidates: Sequence[PixelDetection],
-    preferred: Optional[PixelDetection] = None,
-    preferred_hysteresis_m: float = 0.0,
-    image_width: int = 0,
-    image_height: int = 0,
-    association: Optional[AssociationConfig] = None,
-) -> Optional[PixelDetection]:
-    """Select the closest valid-depth target, stabilizing a pending lock.
-
-    Hysteresis applies only while acquiring. Once the phase machine locks an
-    object it continues normal spatial association and never jumps to another
-    object merely because their depths cross.
-    """
-
-    ranked = sorted(
-        (
-            item
-            for item in candidates
-            if item.depth_valid and math.isfinite(item.depth_m) and item.depth_m > 0.0
-        ),
-        key=lambda item: item.depth_m,
-    )
-    if not ranked:
-        return None
-    closest = ranked[0]
-    if (
-        preferred is None
-        or preferred_hysteresis_m <= 0.0
-        or image_width <= 1
-        or image_height <= 1
-    ):
-        return closest
-    matches = matching_detections(
-        preferred,
-        ranked,
-        image_width,
-        image_height,
-        association or AssociationConfig(),
-    )
-    if matches and matches[0].depth_m <= closest.depth_m + preferred_hysteresis_m:
-        return matches[0]
-    return closest
+    # An exact/reused ID must not bypass the range limit or refresh GPS-memory
+    # visibility with a far background object.
+    candidates = tuple(d for d in candidates if recovery_depth_allowed(d))
+    exact = tuple(d for d in candidates if d.track_id == previous.track_id)
+    if exact:
+        return exact
+    matches = []
+    for d in candidates:
+        if d.track_id <= 0 or d.track_id in other_ids:
+            continue
+        ratio = d.area / max(previous.area, 1.0)
+        limit = max(48.0, min(100.0, 1.5 * max(
+            math.hypot(previous.width, previous.height), math.hypot(d.width, d.height))))
+        if not .2 <= ratio <= 5.0 or math.hypot(
+                d.anchor_u-previous.anchor_u, d.anchor_v-previous.anchor_v) > limit:
+            continue
+        if (d.depth_valid and previous.depth_valid
+                and abs(d.range_m-previous.range_m) > .75):
+            continue
+        matches.append(d)
+    return tuple(matches) if len(matches) == 1 else ()
 
 
 def horizontal_error(anchor_u: float, target_u: float, image_width: int) -> float:
     if image_width <= 1 or not _finite((anchor_u, target_u)):
         raise ValueError("horizontal error inputs are invalid")
     return (anchor_u - target_u) / (0.5 * float(image_width))
+
+
+def off_center_steering_curvature(curvature, error, wheelbase_m, max_curvature, gain):
+    """Scale the requested front-wheel angle as the locked target moves off centre."""
+    start_error, full_error = 0.30, 0.45  # fractions of half the image width
+    if abs(error) <= start_error or gain == 1.0:
+        return curvature
+    weight = min(1.0, (abs(error) - start_error) / (full_error - start_error))
+    angle = math.atan(abs(curvature) * wheelbase_m) * (1.0 + weight * (gain - 1.0))
+    if angle >= math.atan(max_curvature * wheelbase_m):
+        return math.copysign(max_curvature, curvature)
+    return math.copysign(math.tan(angle) / wheelbase_m, curvature)
+
+
+class EdgeTurnCarry:
+    """Ease out of one established turn for a far-off-centre pickup."""
+
+    MIN_IMAGE_ERROR = 0.70  # fraction of half the image width
+    MIN_LATERAL_M = 0.50
+    DISTANCE_M = 0.25
+    MAX_SECONDS = 1.20
+
+    def __init__(self, used=False):
+        self.state = "spent" if used else "ready"
+        self.curvature = 0.0
+        self.valid_until = 0.0
+        self.started_at = 0.0
+        self.distance_m = 0.0
+        self.previous_xy = None
+
+    def observe(self, filtered_error, raw_error, lateral_m, requested, previous_command, valid_until):
+        if self.state not in ("ready", "armed") or lateral_m is None:
+            return
+        if (min(abs(filtered_error), abs(raw_error)) < self.MIN_IMAGE_ERROR
+                or filtered_error * raw_error <= 0.0 or abs(lateral_m) < self.MIN_LATERAL_M
+                or requested * lateral_m <= 0.0 or requested * previous_command <= 0.0):
+            return
+        # Carry only a turn the controller has already sent in this direction.
+        self.curvature = math.copysign(min(abs(requested), abs(previous_command)), requested)
+        self.valid_until = valid_until
+        self.state = "armed"
+
+    def cancel(self):
+        if self.state == "carrying":
+            self.state = "spent"
+        elif self.state == "armed":
+            self.state = "ready"
+
+    def apply(self, requested, previous_command, xy, now):
+        if self.state not in ("armed", "carrying"):
+            return requested
+        # Stereo projection can change sign by a fraction of a pixel at centre.
+        opposite_turn = requested * self.curvature < 0.0 and abs(requested) >= 0.10 * abs(self.curvature)
+        if xy is None or opposite_turn:
+            self.cancel()
+            return requested
+        if self.state == "armed":
+            if now > self.valid_until:
+                self.state = "ready"
+                return requested
+            # A small fluctuation while still turning is not a release.
+            if abs(requested) >= 0.75 * abs(self.curvature):
+                return requested
+            if previous_command * self.curvature <= 0.0:
+                self.cancel()
+                return requested
+            self.curvature = math.copysign(min(abs(self.curvature), abs(previous_command)), self.curvature)
+            if abs(requested) >= abs(self.curvature):
+                return requested
+            self.state = "carrying"
+            self.started_at = now
+        else:
+            self.distance_m += math.dist(self.previous_xy, xy)
+        self.previous_xy = xy
+        if self.distance_m >= self.DISTANCE_M or now - self.started_at >= self.MAX_SECONDS:
+            self.state = "spent"
+            return requested
+        remaining = self.curvature * (1.0 - self.distance_m / self.DISTANCE_M)
+        return remaining if abs(remaining) > abs(requested) else requested
 
 
 def curvature_from_pixel_error(
@@ -644,22 +673,21 @@ def advance_confirmation_window(
 
 
 class MotionLease:
-    """Fail closed when the healthy control loop stops renewing a command."""
+    """Retain a command until an explicit stop or the task's absolute deadline.
 
-    def __init__(self, lease_sec: float):
-        if not math.isfinite(lease_sec) or lease_sec <= 0.0:
-            raise ValueError("lease_sec must be finite and positive")
-        self.lease_sec = float(lease_sec)
+    There is no control-update/heartbeat expiry. A delayed control tick does
+    not erase the last command or prevent its next update.
+    """
+
+    def __init__(self):
         self.linear_x = 0.0
         self.curvature = 0.0
-        self.lease_deadline = None
         self.absolute_deadline = None
         self.expired_reason = ""
 
     def stop(self) -> None:
         self.linear_x = 0.0
         self.curvature = 0.0
-        self.lease_deadline = None
         self.absolute_deadline = None
 
     def set(
@@ -678,14 +706,10 @@ class MotionLease:
             raise ValueError("motion command has no live absolute deadline")
         if self.expired_reason:
             raise RuntimeError(self.expired_reason)
-        # The command timer normally detects lease expiry in sample().  Check
-        # the old deadlines here as well so a delayed control loop cannot race
-        # the timer and resurrect a command by renewing it after expiry.
+        # The task deadline remains fixed even after a delayed update.
         if self.linear_x > 0.0:
             if self.absolute_deadline is None or now >= self.absolute_deadline:
                 self.expired_reason = "absolute motion deadline expired"
-            elif self.lease_deadline is None or now >= self.lease_deadline:
-                self.expired_reason = "control heartbeat lease expired"
             if self.expired_reason:
                 self.stop()
                 raise RuntimeError(self.expired_reason)
@@ -695,7 +719,6 @@ class MotionLease:
         self.linear_x = float(linear_x)
         self.curvature = float(curvature)
         self.absolute_deadline = float(absolute_deadline)
-        self.lease_deadline = min(now + self.lease_sec, absolute_deadline)
 
     def sample(self, now: float) -> Tuple[float, float, str]:
         if not math.isfinite(now):
@@ -703,8 +726,6 @@ class MotionLease:
         if self.linear_x > 0.0:
             if self.absolute_deadline is None or now >= self.absolute_deadline:
                 self.expired_reason = "absolute motion deadline expired"
-            elif self.lease_deadline is None or now >= self.lease_deadline:
-                self.expired_reason = "control heartbeat lease expired"
             if self.expired_reason:
                 self.stop()
         return self.linear_x, self.curvature, self.expired_reason
@@ -730,7 +751,7 @@ def renew_motion_lease_now(
 
 
 class TargetPhaseMachine:
-    """Lock one object and make blind-zone entry a one-way guarded transition."""
+    """Lock one object, then finish one measured advance after its loss."""
 
     def __init__(
         self,
@@ -743,17 +764,17 @@ class TargetPhaseMachine:
 
     def reset(self) -> None:
         self.state = ACQUIRE
-        self.reason = "waiting for one stable depth-selected target"
+        self.reason = "waiting for one stable target"
         self.pending = None
         self.pending_hits = 0
         self.locked = None
         self.filtered_u = None
         self.filtered_v = None
-        self.acquired_v_fraction = None
-        self.maximum_v_fraction = None
-        self.bottom_hits = 0
         self.missing_frames = 0
         self.loss_started_stamp = None
+        self.recovery_ready = False
+        self.other_track_ids = set()
+        self.overlap_track_ids = set()
 
     def _decision(self, **kwargs) -> TargetDecision:
         return TargetDecision(
@@ -780,22 +801,52 @@ class TargetPhaseMachine:
         image_width: int,
         image_height: int,
     ) -> Tuple[Optional[PixelDetection], str]:
+        if self.config.select_nearest_by_depth:
+            matches = self.target_candidates(candidates)
+            if len(matches) > 1:
+                return None, "duplicate observations for the locked target ID"
+            return (matches[0] if matches else None), ""
         matches = matching_detections(
             self.locked, candidates, image_width, image_height, self.association
         )
         if len(matches) == 1:
             return matches[0], ""
         if len(matches) > 1:
-            if duplicate_observation_group(
-                matches, image_width, image_height, self.association
-            ):
-                # matching_detections already ranks continuity with the
-                # previous lock. All alternatives proved to be the same
-                # physical footprint, so retaining its first match cannot
-                # jump to a different geometric target.
-                return matches[0], ""
             return None, "multiple detections match the locked target"
         return None, ""
+
+    def _remember_neighbours(self, selected, candidates):
+        # Compare boxes from the SAME frame, even when the vehicle has moved.
+        # An ID seen separately at any time remains a neighbour until reset.
+        for d in candidates:
+            if (d.track_id <= 0 or d.track_id == selected.track_id
+                    or d.track_id in self.other_track_ids):
+                continue
+            if _overlapping_tracks(selected, d):
+                self.overlap_track_ids.add(d.track_id)
+            else:
+                self.overlap_track_ids.discard(d.track_id)
+                self.other_track_ids.add(d.track_id)
+
+    def target_candidates(self, candidates):
+        """Keep the selected identity through approach, loss and blind travel."""
+        if not self.config.select_nearest_by_depth or self.locked is None:
+            return tuple(candidates)
+        matches = same_target_observations(self.locked, candidates, self.other_track_ids)
+        if len(matches) != 1:
+            return matches
+        current = matches[0]
+        if current.track_id == self.locked.track_id:
+            self._remember_neighbours(current, candidates)
+        elif current.track_id in self.overlap_track_ids:
+            # A duplicate may take over immediately, but not after drifting
+            # away from the object. Leave ordinary unseen-ID matching intact.
+            offset = math.hypot(current.anchor_u - self.locked.anchor_u,
+                                current.anchor_v - self.locked.anchor_v)
+            if offset > 24.0 or (current.depth_valid and self.locked.depth_valid and
+                                 abs(current.depth_m - self.locked.depth_m) > .30):
+                return ()
+        return matches
 
     def _update_locked(self, target: PixelDetection) -> None:
         self.locked = target
@@ -815,12 +866,26 @@ class TargetPhaseMachine:
         if image_width <= 1 or image_height <= 1 or approach_distance_m < 0.0:
             return self._decision(fault="target state-machine input is invalid")
 
+        candidates = tuple(d for d in candidates if recovery_depth_allowed(d))
         if self.state == ACQUIRE:
+            if self.config.select_nearest_by_depth:
+                eligible = [d for d in candidates if d.track_id > 0 and d.depth_valid
+                            and math.isfinite(d.range_m) and d.range_m > 0]
+                # Choose nearest once, then confirm that same object across
+                # frames. Range/confidence jitter must not alternate targets.
+                matches = (same_target_observations(self.pending, eligible, self.other_track_ids)
+                           if self.pending is not None else ())
+                pending = matches[0] if len(matches) == 1 else None
+                chosen = pending or min(eligible, key=lambda d: (d.range_m, d.track_id), default=None)
+                if chosen is not None:
+                    self._remember_neighbours(chosen, eligible)
+                candidates = (chosen,) if chosen is not None else ()
             if len(candidates) != 1:
                 self.pending = None
                 self.pending_hits = 0
                 self.reason = (
-                    "no eligible target"
+                    ("waiting for a target with valid registered depth"
+                     if self.config.select_nearest_by_depth else "no eligible target")
                     if not candidates
                     else "multiple eligible targets; motion remains inhibited"
                 )
@@ -830,13 +895,11 @@ class TargetPhaseMachine:
                 self.pending = candidate
                 self.pending_hits = 1
             else:
-                matches = matching_detections(
-                    self.pending,
-                    (candidate,),
-                    image_width,
-                    image_height,
-                    self.association,
-                )
+                if self.config.select_nearest_by_depth:
+                    matches = same_target_observations(self.pending, (candidate,), self.other_track_ids)
+                else:
+                    matches = matching_detections(
+                        self.pending, (candidate,), image_width, image_height, self.association)
                 if len(matches) == 1:
                     self.pending = candidate
                     self.pending_hits += 1
@@ -851,163 +914,48 @@ class TargetPhaseMachine:
                 return self._decision()
             self.locked = self.pending
             self._set_filtered(self.locked, reset=True)
-            self.acquired_v_fraction = self.filtered_v / float(image_height - 1)
-            self.maximum_v_fraction = self.acquired_v_fraction
+            self.recovery_ready = self.config.in_recovery_region(
+                self.locked, image_width, image_height, target_u)
             self.state = APPROACH
             self.reason = "target locked; visual approach active"
             return self._decision(acquired=True)
 
-        if self.state not in (
-            APPROACH,
-            REACQUIRE,
-            EDGE_ARMED,
-            LOSS_CONFIRM,
-        ):
+        if self.state not in (APPROACH, TRACK_WAIT):
             return self._decision()
 
+        candidates = self.target_candidates(candidates)
         matched, ambiguity = self._associate(candidates, image_width, image_height)
         if ambiguity:
             return self._decision(fault=ambiguity)
 
         if matched is not None:
             self._update_locked(matched)
-            q = self.filtered_v / float(image_height - 1)
-            raw_q = matched.anchor_v / float(image_height - 1)
-            self.maximum_v_fraction = max(self.maximum_v_fraction, q)
+            self.recovery_ready = self.recovery_ready or self.config.in_recovery_region(
+                matched, image_width, image_height, target_u)
             self.missing_frames = 0
             self.loss_started_stamp = None
-
-            if self.state == LOSS_CONFIRM:
-                center_error_px = abs(self.filtered_u - target_u)
-                raw_center_error_px = abs(matched.anchor_u - target_u)
-                if (
-                    q < self.config.bottom_fraction
-                    or raw_q < self.config.bottom_fraction
-                    or center_error_px
-                    > self.config.bottom_center_tolerance_fraction * image_width
-                    or raw_center_error_px
-                    > self.config.bottom_center_tolerance_fraction * image_width
-                ):
-                    return self._decision(
-                        fault="target reappeared outside the armed bottom-center gate"
-                    )
-                self.state = EDGE_ARMED
-                self.reason = "target reacquired before blind transition"
-                return self._decision()
-
-            if self.state == REACQUIRE:
+            if self.state == TRACK_WAIT:
                 self.state = APPROACH
-                self.reason = "locked target reacquired"
-
-            center_error_px = abs(self.filtered_u - target_u)
-            raw_center_error_px = abs(matched.anchor_u - target_u)
-            vertical_progress = q - self.acquired_v_fraction
-            ready = (
-                q >= self.config.bottom_fraction
-                and raw_q >= self.config.bottom_fraction
-                and center_error_px
-                <= self.config.bottom_center_tolerance_fraction * image_width
-                and raw_center_error_px
-                <= self.config.bottom_center_tolerance_fraction * image_width
-                and approach_distance_m >= self.config.min_approach_distance_m
-                and vertical_progress >= self.config.min_vertical_progress_fraction
-            )
-            if ready:
-                self.bottom_hits += 1
+                self.reason = "same locked target reacquired; resuming visual approach"
             else:
-                self.bottom_hits = 0
-
-            if self.state == EDGE_ARMED:
-                # EMA is useful for smooth steering, but the last real pixel
-                # observation must independently remain in the blind-entry
-                # gate.  Otherwise a single large raw jump could be hidden by
-                # filtering immediately before disappearance.
-                if raw_q < self.config.bottom_fraction:
-                    return self._decision(
-                        fault="armed target moved upward out of the bottom gate"
-                    )
-                if raw_center_error_px > (
-                    self.config.bottom_center_tolerance_fraction * image_width
-                ):
-                    return self._decision(
-                        fault="armed target moved laterally out of the safe gate"
-                    )
-                self.reason = "bottom gate armed; waiting for expected disappearance"
-                return self._decision()
-
-            if self.bottom_hits >= self.config.bottom_confirm_frames:
-                self.state = EDGE_ARMED
-                self.reason = "bottom gate armed; waiting for expected disappearance"
-            else:
-                self.reason = "visual approach active"
+                self.reason = ("target entered recovery region; disappearance will start recovery"
+                               if self.recovery_ready else "approaching recovery region")
             return self._decision()
 
-        # No spatial match.  A fresh detector frame reached this branch, so it
-        # represents target absence rather than detector-topic timeout.
-        if self.state == APPROACH:
-            # A dropout may be tolerated for steering continuity, but it must
-            # never count as part of the consecutive bottom-entry proof.
-            self.bottom_hits = 0
-            if not candidates:
-                self.missing_frames += 1
-                if self.missing_frames <= self.config.early_loss_grace_frames:
-                    self.reason = (
-                        "target briefly missing %d/%d; holding visual command"
-                        % (
-                            self.missing_frames,
-                            self.config.early_loss_grace_frames,
-                        )
-                    )
-                    return self._decision()
-            else:
-                # A different visible object is not a detector dropout and
-                # must stop immediately rather than using the grace window.
-                self.missing_frames = 1
-            self.state = REACQUIRE
-            self.reason = "target lost before bottom gate; stopped for reacquisition"
-            return self._decision()
-
-        if self.state == REACQUIRE:
-            self.missing_frames += 1
-            if self.missing_frames >= self.config.early_loss_max_frames:
-                return self._decision(
-                    fault="target was lost before reaching the bottom gate"
-                )
-            self.reason = "waiting to reacquire locked target %d/%d" % (
-                self.missing_frames,
-                self.config.early_loss_max_frames,
-            )
-            return self._decision()
-
-        if self.state == EDGE_ARMED:
-            if candidates:
-                return self._decision(
-                    fault="locked target disappeared while another target remained visible"
-                )
-            self.state = LOSS_CONFIRM
-            self.missing_frames = 1
+        # The region is latched for this identity, so edge jitter never disarms
+        # it. Its first absence commits one odometry-only crossing; subsequent
+        # boxes cannot restart distance, select another object or veto finish.
+        self.missing_frames += 1
+        if self.loss_started_stamp is None:
             self.loss_started_stamp = frame_stamp
-            self.reason = "expected bottom disappearance; confirming with fresh frames"
-            return self._decision()
-
-        if self.state == LOSS_CONFIRM:
-            if candidates:
-                return self._decision(
-                    fault="another target appeared during blind-zone confirmation"
-                )
-            self.missing_frames += 1
-            elapsed = max(0.0, frame_stamp - self.loss_started_stamp)
-            if (
-                self.missing_frames >= self.config.loss_confirm_frames
-                and elapsed >= self.config.loss_confirm_min_sec
-            ):
-                self.state = STEER_SETTLE
-                self.reason = "target disappearance confirmed; settling steering"
-                return self._decision(enter_steer_settle=True)
-            self.reason = "confirming disappearance %d/%d" % (
-                self.missing_frames,
-                self.config.loss_confirm_frames,
-            )
-            return self._decision()
-
+        if (self.recovery_ready and frame_stamp-self.loss_started_stamp
+                >= self.config.recovery_loss_grace_sec):
+            self.state = BLIND_ADVANCE
+            self.reason = "recovery-region target disappeared; completing one measured crossing"
+            return self._decision(enter_blind_advance=True)
+        if self.recovery_ready or frame_stamp - self.loss_started_stamp < self.config.tracking_loss_grace_sec:
+            self.reason = "brief target dropout before recovery region; retaining approach"
+        else:
+            self.state = TRACK_WAIT
+            self.reason = "target lost outside recovery region; waiting for the same target"
         return self._decision()

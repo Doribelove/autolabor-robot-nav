@@ -2,44 +2,29 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROBOT_WS="${ROBOT_WS:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+ROBOT_WS="$(cd "$SCRIPT_DIR/.." && pwd)"
 ROS_SETUP="${ROS_SETUP:-/opt/ros/noetic/setup.bash}"
-WORKSPACE_SETUP="${WORKSPACE_SETUP:-$ROBOT_WS/devel/setup.bash}"
-PRIVATE_SETUP="${PRIVATE_SETUP:-$ROBOT_WS/.deps/setup.bash}"
 MODE="${1:-fast_lio}"
 GPS_NAV_MAX_SPEED_ARG="${2:-}"
 GPS_TEB_PROFILE_ARG="${3:-}"
 TERMINAL_MODE="${TERMINAL_MODE:-auto}"
 CLEAN_START="${CLEAN_START:-true}"
 NAV_START_RVIZ="${NAV_START_RVIZ:-true}"
-NAVIGATION_LAUNCH_FILE="${NAVIGATION_LAUNCH_FILE:-navigation_arena.launch}"
-CAN_PORT="${CAN_PORT:-/dev/ttyUSB0}"
-GPS_PORT="${GPS_PORT:-/dev/ttyUSB1}"
-LIVOX_CONFIG_FILE="${LIVOX_CONFIG_FILE:-}"
+# Use the confirmed adapters on this AGX; ttyUSB numbering changes on reconnect.
+CAN_PORT="${CAN_PORT:-/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_B400CG51-if00-port0}"
+GPS_PORT="${GPS_PORT:-/dev/serial/by-id/usb-FTDI_USB_Serial_Converter_FTENXUUR-if00-port0}"
 GPS_BAUD_RATE="${GPS_BAUD_RATE:-115200}"
 FAST_LIO_GPS_YAW_OFFSET_DEG="${FAST_LIO_GPS_YAW_OFFSET_DEG:-0.0}"
-case "$(uname -m)" in
-  aarch64|arm64)
-    DEFAULT_FAST_LIO_SYSTEM_LIBRARY_DIR="/lib/aarch64-linux-gnu"
-    ;;
-  x86_64|amd64)
-    DEFAULT_FAST_LIO_SYSTEM_LIBRARY_DIR="/lib/x86_64-linux-gnu"
-    ;;
-  *)
-    DEFAULT_FAST_LIO_SYSTEM_LIBRARY_DIR="/lib"
-    ;;
-esac
-FAST_LIO_SYSTEM_LIBRARY_DIR="${FAST_LIO_SYSTEM_LIBRARY_DIR:-$DEFAULT_FAST_LIO_SYSTEM_LIBRARY_DIR}"
-FAST_LIO_NAV_MAX_VEL_X="${FAST_LIO_NAV_MAX_VEL_X:-1.2}"
-FAST_LIO_NAV_MAX_VEL_X_BACKWARDS="${FAST_LIO_NAV_MAX_VEL_X_BACKWARDS:-1.2}"
-GPS_NAV_MAX_VEL_X="${GPS_NAV_MAX_VEL_X:-1.5}"
-GPS_NAV_MAX_VEL_X_BACKWARDS="${GPS_NAV_MAX_VEL_X_BACKWARDS:-1.0}"
+FAST_LIO_SYSTEM_LIBRARY_DIR="${FAST_LIO_SYSTEM_LIBRARY_DIR:-/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)}"
+GPS_NAV_MAX_VEL_X="${GPS_NAV_MAX_VEL_X:-1.8}"
+GPS_NAV_MAX_VEL_X_BACKWARDS="${GPS_NAV_MAX_VEL_X_BACKWARDS:-$GPS_NAV_MAX_VEL_X}"
 GPS_USE_WHEEL_ODOM="${GPS_USE_WHEEL_ODOM:-false}"
 GPS_USE_WHEEL_TWIST="${GPS_USE_WHEEL_TWIST:-true}"
 GPS_WHEEL_TWIST_TIMEOUT="${GPS_WHEEL_TWIST_TIMEOUT:-0.5}"
 GPS_RMC_SPEED_TIMEOUT="${GPS_RMC_SPEED_TIMEOUT:-1.0}"
 GPS_HEADING_SOURCE="${GPS_HEADING_SOURCE:-dual_antenna}"
 GPS_HEADING_TIMEOUT="${GPS_HEADING_TIMEOUT:-1.0}"
+GPS_HEADING_CONTINUATION_TIMEOUT="${GPS_HEADING_CONTINUATION_TIMEOUT:-3.0}"
 GPS_ODOM_STARTUP_TIMEOUT="${GPS_ODOM_STARTUP_TIMEOUT:-120.0}"
 GPS_HEADING_REQUIRED_SOLUTION_STATUS="${GPS_HEADING_REQUIRED_SOLUTION_STATUS:-SOL_COMPUTED}"
 GPS_HEADING_REQUIRED_POSITION_TYPES="${GPS_HEADING_REQUIRED_POSITION_TYPES:-NARROW_INT}"
@@ -64,6 +49,7 @@ GPS_XY_GOAL_TOLERANCE="${GPS_XY_GOAL_TOLERANCE:-0.3}"
 GPS_GOAL_SLOWDOWN_ENABLED="${GPS_GOAL_SLOWDOWN_ENABLED:-true}"
 GPS_GOAL_SPEED_CAP_ENABLED="${GPS_GOAL_SPEED_CAP_ENABLED:-false}"
 GPS_GOAL_COMFORTABLE_DECEL="${GPS_GOAL_COMFORTABLE_DECEL:-0.4}"
+GPS_GOAL_APPROACH_TIME="${GPS_GOAL_APPROACH_TIME:-0.0}"
 GPS_GOAL_MIN_APPROACH_SPEED="${GPS_GOAL_MIN_APPROACH_SPEED:-0.15}"
 GPS_GOAL_HARD_STOP_DISTANCE="${GPS_GOAL_HARD_STOP_DISTANCE:-0.2}"
 GPS_GOAL_CMD_TIMEOUT="${GPS_GOAL_CMD_TIMEOUT:-0.5}"
@@ -73,35 +59,22 @@ GPS_GOAL_NEAR_TIMEOUT="${GPS_GOAL_NEAR_TIMEOUT:-15.0}"
 GPS_GOAL_NEAR_MAX_REGRESSION="${GPS_GOAL_NEAR_MAX_REGRESSION:-0.5}"
 GPS_LONG_RANGE_GOAL_ENABLED="${GPS_LONG_RANGE_GOAL_ENABLED:-true}"
 GPS_LONG_RANGE_LOOKAHEAD_DISTANCE="${GPS_LONG_RANGE_LOOKAHEAD_DISTANCE:-15.0}"
-GPS_LONG_RANGE_ADVANCE_DISTANCE="${GPS_LONG_RANGE_ADVANCE_DISTANCE:-5.0}"
+# Replace before the 6.5 m cruise TEB horizon shrinks to the intermediate goal.
+GPS_LONG_RANGE_ADVANCE_DISTANCE="${GPS_LONG_RANGE_ADVANCE_DISTANCE:-8.0}"
 GPS_LONG_RANGE_MAX_LOOKAHEAD_DISTANCE="${GPS_LONG_RANGE_MAX_LOOKAHEAD_DISTANCE:-18.0}"
 GPS_LONG_RANGE_MAX_FINAL_DISTANCE="${GPS_LONG_RANGE_MAX_FINAL_DISTANCE:-1000.0}"
 GPS_LONG_RANGE_ODOM_TIMEOUT="${GPS_LONG_RANGE_ODOM_TIMEOUT:-1.0}"
 GPS_LONG_RANGE_MOVE_BASE_STATUS_TIMEOUT="${GPS_LONG_RANGE_MOVE_BASE_STATUS_TIMEOUT:-2.0}"
 GPS_LONG_RANGE_UPDATE_RATE="${GPS_LONG_RANGE_UPDATE_RATE:-10.0}"
-GPS_GEOFENCE_ENABLED="${GPS_GEOFENCE_ENABLED:-true}"
-GPS_GEOFENCE_FILE="${GPS_GEOFENCE_FILE:-$ROBOT_WS/src/scripts/robot_bringup/config/gps_geofences.yaml}"
 FOD_RECOVERY_STANDBY_ENABLED="${FOD_RECOVERY_STANDBY_ENABLED:-true}"
 FOD_RECOVERY_EXTERNAL_ESTOP_OVERRIDE="${FOD_RECOVERY_EXTERNAL_ESTOP_OVERRIDE:-false}"
-FOD_RECOVERY_BLIND_DISTANCE_M="${FOD_RECOVERY_BLIND_DISTANCE_M:-0.50}"
+FOD_RECOVERY_BLIND_DISTANCE_M="${FOD_RECOVERY_BLIND_DISTANCE_M:-0.80}"
 FOD_RECOVERY_TRANSITION_TIMEOUT="${FOD_RECOVERY_TRANSITION_TIMEOUT:-12.0}"
-DUAL_LIDAR_MODE="${DUAL_LIDAR_MODE:-auto}"
-DUAL_LIDAR_FRONT_PORT="${DUAL_LIDAR_FRONT_PORT:-/dev/serial/by-path/platform-3610000.xhci-usb-0:4.4:1.0-port0}"
-DUAL_LIDAR_REAR_PORT="${DUAL_LIDAR_REAR_PORT:-/dev/serial/by-path/platform-3610000.xhci-usb-0:4.3:1.0-port0}"
-DUAL_LIDAR_CENTER_DISTANCE_M="${DUAL_LIDAR_CENTER_DISTANCE_M:-0.92}"
-DUAL_LIDAR_ENHANCED_CLOUD_TOPIC="${DUAL_LIDAR_ENHANCED_CLOUD_TOPIC:-/cloud_registered_body_enhanced}"
-DUAL_LIDAR_USE_FOR_SCAN="${DUAL_LIDAR_USE_FOR_SCAN:-true}"
-DUAL_LIDAR_AVAILABLE=false
-MID360_AVOIDANCE_SENSOR_X="${MID360_AVOIDANCE_SENSOR_X:-0.20}"
-MID360_AVOIDANCE_SENSOR_Y="${MID360_AVOIDANCE_SENSOR_Y:-0.0}"
-MID360_AVOIDANCE_SENSOR_Z="${MID360_AVOIDANCE_SENSOR_Z:-1.0}"
-MID360_AVOIDANCE_SENSOR_ROLL="${MID360_AVOIDANCE_SENSOR_ROLL:-0.0}"
-MID360_AVOIDANCE_SENSOR_PITCH="${MID360_AVOIDANCE_SENSOR_PITCH:-0.0}"
-MID360_AVOIDANCE_SENSOR_YAW="${MID360_AVOIDANCE_SENSOR_YAW:-0.0}"
-MID360_AVOIDANCE_MIN_HEIGHT="${MID360_AVOIDANCE_MIN_HEIGHT:-0.40}"
-MID360_AVOIDANCE_MAX_HEIGHT="${MID360_AVOIDANCE_MAX_HEIGHT:-0.8}"
-MID360_AVOIDANCE_RANGE_MIN="${MID360_AVOIDANCE_RANGE_MIN:-0.5}"
-MID360_AVOIDANCE_RANGE_MAX="${MID360_AVOIDANCE_RANGE_MAX:-12.0}"
+FOD_CAMERA_DRIVER="${FOD_CAMERA_DRIVER:-${OPERATOR_CAMERA_DRIVER:-hikrobot}}"
+FILTER_REMOVE_ABOVE_Z="${FILTER_REMOVE_ABOVE_Z:-0.1}"
+FILTER_NEAR_RADIUS="${FILTER_NEAR_RADIUS:-0.4}"
+FILTER_NEAR_MIN_Z="${FILTER_NEAR_MIN_Z:--0.1}"
+FILTER_NEAR_MAX_Z="${FILTER_NEAR_MAX_Z:-0.1}"
 
 PIDS=()
 SPLIT_TERMINALS=0
@@ -112,11 +85,12 @@ usage() {
   echo "Usage:"
   echo "  $0 fast_lio"
   echo "  $0 fast_lio_gps"
+  echo "  $0 fast_lio_indoor [max_speed_mps] # LiDAR navigation without GNSS"
   echo "  $0 gps [max_speed_mps] [cruise|obstacle]"
   echo "  $0 --print-gps-yaw"
   echo
   echo "Examples:"
-  echo "  $0 gps                       # 1.5 m/s, high-speed cruise TEB profile"
+  echo "  $0 gps                       # request 1.8 m/s forward/reverse, capped to chassis"
   echo "  $0 gps 2.0 cruise            # open-road high-speed cruise profile"
   echo "  $0 gps 1.0 obstacle          # dense static-obstacle avoidance profile"
   echo
@@ -124,15 +98,13 @@ usage() {
   echo "  TERMINAL_MODE=auto|split|same   # auto opens split terminals when possible"
   echo "  CLEAN_START=true|false          # kill old nodes from this bringup before starting"
   echo "  NAV_START_RVIZ=true|false       # false when using the embedded operator GUI RViz"
-  echo "  CAN_PORT=/dev/ttyUSB0"
-  echo "  GPS_PORT=/dev/ttyUSB1"
+  echo "  CAN_PORT=$CAN_PORT"
+  echo "  GPS_PORT=$GPS_PORT"
   echo "  GPS_BAUD_RATE=115200"
   echo "  FAST_LIO_GPS_YAW_OFFSET_DEG=0.0"
-  echo "  FAST_LIO_SYSTEM_LIBRARY_DIR=$DEFAULT_FAST_LIO_SYSTEM_LIBRARY_DIR # isolate FAST_LIO from the MVS SDK libusb"
-  echo "  FAST_LIO_NAV_MAX_VEL_X=1.2       # FAST_LIO forward planner limit"
-  echo "  FAST_LIO_NAV_MAX_VEL_X_BACKWARDS=1.2 # FAST_LIO reverse planner limit"
-  echo "  GPS_NAV_MAX_VEL_X=1.5       # overridden by the optional gps speed argument"
-  echo "  GPS_NAV_MAX_VEL_X_BACKWARDS=1.0 # never raised by the gps speed argument"
+  echo "  FAST_LIO_SYSTEM_LIBRARY_DIR=$FAST_LIO_SYSTEM_LIBRARY_DIR # isolate FAST_LIO from the MVS SDK libusb"
+  echo "  GPS_NAV_MAX_VEL_X=1.8       # overridden by the optional gps speed argument"
+  echo "  GPS_NAV_MAX_VEL_X_BACKWARDS=1.8 # defaults to forward limit; speed argument can lower it"
   echo "  GPS_TEB_PROFILE=cruise|obstacle # used when the third argument is omitted"
   echo "  GPS_USE_WHEEL_ODOM=false        # gps mode uses GPS position directly by default"
   echo "  GPS_USE_WHEEL_TWIST=true        # publish fresh signed chassis twist in /gps/odom"
@@ -140,6 +112,7 @@ usage() {
   echo "  GPS_RMC_SPEED_TIMEOUT=1.0       # s; discard cached RMC speed/course after this"
   echo "  GPS_HEADING_SOURCE=dual_antenna"
   echo "  GPS_HEADING_TIMEOUT=1.0"
+  echo "  GPS_HEADING_CONTINUATION_TIMEOUT=3.0 # s from last fixed heading; measured wheel yaw only (0 disables)"
   echo "  GPS_ODOM_STARTUP_TIMEOUT=120.0  # s; wait for strict dual-antenna heading to become fixed"
   echo "  GPS_HEADING_REQUIRED_SOLUTION_STATUS=SOL_COMPUTED"
   echo "  GPS_HEADING_REQUIRED_POSITION_TYPES=NARROW_INT"
@@ -162,48 +135,31 @@ usage() {
   echo "  GPS_GOAL_SLOWDOWN_ENABLED=true   # keep the GPS command safety relay enabled"
   echo "  GPS_GOAL_SPEED_CAP_ENABLED=false # do not add a forward-speed cap near the final goal"
   echo "  GPS_GOAL_COMFORTABLE_DECEL=0.4   # m/s^2; used only when the speed cap is enabled"
+  echo "  GPS_GOAL_APPROACH_TIME=0.0      # s; optional proportional terminal approach (0 disables)"
   echo "  GPS_GOAL_MIN_APPROACH_SPEED=0.15 # m/s outside the limiter hard-stop radius"
   echo "  GPS_GOAL_HARD_STOP_DISTANCE=0.2  # m; must be below TEB goal tolerance"
-  echo "  GPS_GOAL_NEAR_COMMIT_DISTANCE=1.0 # m; arm bounded final approach"
-  echo "  GPS_GOAL_NEAR_TIMEOUT=15.0        # s; lock stopped if final approach never completes"
-  echo "  GPS_GOAL_NEAR_MAX_REGRESSION=0.5 # m; lock stopped if vehicle moves away after commit"
+  echo "  GPS_GOAL_NEAR_COMMIT_DISTANCE=1.0 # m; start tracking final maneuver progress"
+  echo "  GPS_GOAL_NEAR_TIMEOUT=15.0        # s without measured movement/turn progress"
+  echo "  GPS_GOAL_NEAR_MAX_REGRESSION=0.5 # m; maneuver log threshold, no distance-based stop"
   echo "  GPS_LONG_RANGE_GOAL_ENABLED=true  # roll distant GPS targets through bounded move_base goals"
   echo "  GPS_LONG_RANGE_LOOKAHEAD_DISTANCE=15.0 # m; rolling subgoal horizon"
-  echo "  GPS_LONG_RANGE_ADVANCE_DISTANCE=5.0    # m; replace an intermediate goal this early"
+  echo "  GPS_LONG_RANGE_ADVANCE_DISTANCE=8.0    # m; replace before the cruise TEB horizon shrinks"
   echo "  GPS_LONG_RANGE_MAX_LOOKAHEAD_DISTANCE=18.0 # m; guard for the 40 x 40 m rolling map"
   echo "  GPS_LONG_RANGE_MAX_FINAL_DISTANCE=1000.0 # m; reject likely coordinate mistakes beyond this"
-  echo "  GPS_GEOFENCE_ENABLED=true      # load local GPS forbidden polygons into both costmaps"
-  echo "  GPS_GEOFENCE_FILE=.../gps_geofences.yaml # persistent multi-region fence file"
   echo "  FOD_RECOVERY_STANDBY_ENABLED=true # start safe GPS/FOD arbiter and disabled visual controller"
   echo "  FOD_RECOVERY_EXTERNAL_ESTOP_OVERRIDE=false # keep CAN/VCU safety gates active"
-  echo "  FOD_RECOVERY_BLIND_DISTANCE_M=0.50 # m; post-loss straight crossing distance"
+  echo "  FOD_RECOVERY_BLIND_DISTANCE_M=0.80 # m; post-loss straight crossing distance"
   echo "  FOD_RECOVERY_TRANSITION_TIMEOUT=12.0 # s; maximum wait for confirmed chassis stop"
-  echo "  DUAL_LIDAR_MODE=auto|on|off     # auto starts both LD19 only when both USB paths exist"
-  echo "  DUAL_LIDAR_FRONT_PORT=...       # stable by-path for the front LD19"
-  echo "  DUAL_LIDAR_REAR_PORT=...        # stable by-path for the rear LD19"
-  echo "  DUAL_LIDAR_CENTER_DISTANCE_M=0.92"
-  echo "  DUAL_LIDAR_ENHANCED_CLOUD_TOPIC=/cloud_registered_body_enhanced"
-  echo "  DUAL_LIDAR_USE_FOR_SCAN=true    # merge live dual LD19 scans into MoveBase /scan"
-  echo "  MID360_AVOIDANCE_SENSOR_X=0.20  # MID360 pose in base_link"
-  echo "  MID360_AVOIDANCE_SENSOR_Y=0.0"
-  echo "  MID360_AVOIDANCE_SENSOR_Z=1.0"
-  echo "  MID360_AVOIDANCE_SENSOR_ROLL=0.0"
-  echo "  MID360_AVOIDANCE_SENSOR_PITCH=0.0"
-  echo "  MID360_AVOIDANCE_SENSOR_YAW=0.0"
-  echo "  MID360_AVOIDANCE_MIN_HEIGHT=0.40"
-  echo "  MID360_AVOIDANCE_MAX_HEIGHT=0.8"
-  echo "  MID360_AVOIDANCE_RANGE_MIN=0.5"
-  echo "  MID360_AVOIDANCE_RANGE_MAX=12.0"
+  echo "  FILTER_REMOVE_ABOVE_Z=0.1 # FAST-LIO modes; GPS direct scan keeps chassis height 0.25..1.5 m"
+  echo "  FILTER_NEAR_RADIUS=0.4"
+  echo "  FILTER_NEAR_MIN_Z=-0.1"
+  echo "  FILTER_NEAR_MAX_Z=0.1"
 }
 
 is_positive_number() {
   local value="$1"
   [[ "$value" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
   awk -v value="$value" 'BEGIN { exit !(value > 0.0) }'
-}
-
-is_number() {
-  [[ "$1" =~ ^[+-]?[0-9]+([.][0-9]+)?$ ]]
 }
 
 is_nonnegative_number() {
@@ -223,24 +179,13 @@ min_number() {
   }'
 }
 
-clamp_navigation_speed_to_chassis_limit() {
+clamp_gps_speed_to_chassis_limit() {
+  [[ "$MODE" == "gps" || "$MODE" == "fast_lio_indoor" ]] || return 0
+
   local service_name="/m2_driver/chassis_parameter"
   local deadline=$((SECONDS + 15))
   local response=""
   local chassis_max_speed=""
-  local planner_label=""
-  local requested_forward=""
-  local requested_backward=""
-
-  if [[ "$MODE" == "gps" ]]; then
-    planner_label="GPS"
-    requested_forward="$GPS_NAV_MAX_VEL_X"
-    requested_backward="$GPS_NAV_MAX_VEL_X_BACKWARDS"
-  else
-    planner_label="FAST_LIO"
-    requested_forward="$FAST_LIO_NAV_MAX_VEL_X"
-    requested_backward="$FAST_LIO_NAV_MAX_VEL_X_BACKWARDS"
-  fi
 
   while (( SECONDS < deadline )); do
     if rosservice info "$service_name" >/dev/null 2>&1; then
@@ -257,28 +202,21 @@ clamp_navigation_speed_to_chassis_limit() {
 
   if ! is_positive_number "$chassis_max_speed"; then
     echo "Unable to read a valid max_speed from $service_name after 15 seconds." >&2
-    echo "Refusing to start $planner_label navigation with an unchecked planner/chassis speed mismatch." >&2
+    echo "Refusing to start GPS navigation with a planner/chassis speed mismatch." >&2
     return 1
   fi
 
-  local capped_forward
-  local capped_backward
-  capped_forward="$(min_number "$requested_forward" "$chassis_max_speed")"
-  capped_backward="$(min_number "$requested_backward" "$chassis_max_speed")"
-  if [[ "$MODE" == "gps" ]]; then
-    GPS_NAV_MAX_VEL_X="$capped_forward"
-    GPS_NAV_MAX_VEL_X_BACKWARDS="$capped_backward"
-  else
-    FAST_LIO_NAV_MAX_VEL_X="$capped_forward"
-    FAST_LIO_NAV_MAX_VEL_X_BACKWARDS="$capped_backward"
-  fi
+  local requested_forward="$GPS_NAV_MAX_VEL_X"
+  local requested_backward="$GPS_NAV_MAX_VEL_X_BACKWARDS"
+  GPS_NAV_MAX_VEL_X="$(min_number "$GPS_NAV_MAX_VEL_X" "$chassis_max_speed")"
+  GPS_NAV_MAX_VEL_X_BACKWARDS="$(min_number "$GPS_NAV_MAX_VEL_X_BACKWARDS" "$chassis_max_speed")"
 
   echo "==> M2 chassis-reported max speed: $chassis_max_speed m/s"
-  if [[ "$capped_forward" != "$requested_forward" ||
-        "$capped_backward" != "$requested_backward" ]]; then
-    echo "==> $planner_label planner speed capped to chassis: forward=$capped_forward m/s, backward=$capped_backward m/s"
+  if [[ "$GPS_NAV_MAX_VEL_X" != "$requested_forward" ||
+        "$GPS_NAV_MAX_VEL_X_BACKWARDS" != "$requested_backward" ]]; then
+    echo "==> GPS planner speed capped to chassis: forward=$GPS_NAV_MAX_VEL_X m/s, backward=$GPS_NAV_MAX_VEL_X_BACKWARDS m/s"
   else
-    echo "==> $planner_label planner speed is within chassis limit: forward=$capped_forward m/s, backward=$capped_backward m/s"
+    echo "==> GPS planner speed is within chassis limit: forward=$GPS_NAV_MAX_VEL_X m/s, backward=$GPS_NAV_MAX_VEL_X_BACKWARDS m/s"
   fi
 }
 
@@ -383,119 +321,8 @@ make_writable() {
     echo "Run this in a local terminal, then start bringup again:" >&2
     echo "  sudo chmod 666 $dev" >&2
     echo "For a persistent fix, add the robot user to the device group and relogin:" >&2
-    echo "  sudo usermod -aG dialout slam" >&2
+    echo "  sudo usermod -aG dialout robot" >&2
     exit 3
-  fi
-}
-
-start_optional_dual_lidar() {
-  DUAL_LIDAR_AVAILABLE=false
-
-  if [[ "$DUAL_LIDAR_MODE" == "off" ]]; then
-    echo "==> dual LD19 avoidance: disabled; /scan will use MID360 only"
-    return 0
-  fi
-
-  local missing_ports=()
-  [[ -e "$DUAL_LIDAR_FRONT_PORT" ]] || missing_ports+=("front=$DUAL_LIDAR_FRONT_PORT")
-  [[ -e "$DUAL_LIDAR_REAR_PORT" ]] || missing_ports+=("rear=$DUAL_LIDAR_REAR_PORT")
-  if (( ${#missing_ports[@]} )); then
-    if [[ "$DUAL_LIDAR_MODE" == "on" ]]; then
-      echo "Dual LD19 mode is forced on, but a configured device is missing: ${missing_ports[*]}" >&2
-      return 1
-    fi
-    echo "==> dual LD19 avoidance: not connected; /scan will use MID360 only"
-    return 0
-  fi
-
-  local front_device
-  local rear_device
-  front_device="$(readlink -f "$DUAL_LIDAR_FRONT_PORT")"
-  rear_device="$(readlink -f "$DUAL_LIDAR_REAR_PORT")"
-  if [[ "$front_device" == "$rear_device" ]]; then
-    echo "Front and rear LD19 paths resolve to the same device: $front_device" >&2
-    if [[ "$DUAL_LIDAR_MODE" == "on" ]]; then
-      return 1
-    fi
-    echo "==> dual LD19 avoidance: invalid port pair; /scan will use MID360 only"
-    return 0
-  fi
-
-  if [[ ! -w "$DUAL_LIDAR_FRONT_PORT" || ! -w "$DUAL_LIDAR_REAR_PORT" ]]; then
-    if [[ "$DUAL_LIDAR_MODE" == "on" ]]; then
-      make_writable "$DUAL_LIDAR_FRONT_PORT"
-      make_writable "$DUAL_LIDAR_REAR_PORT"
-    else
-      echo "==> dual LD19 avoidance: USB ports are not writable; /scan will use MID360 only"
-      echo "    Add the user to dialout or set DUAL_LIDAR_MODE=on after fixing permissions." >&2
-      return 0
-    fi
-  fi
-
-  echo "==> dual LD19 avoidance: connected (front=$front_device, rear=$rear_device)"
-  start_launch "Optional front/rear LD19 avoidance scan" \
-    autolabor_dual_lidar dual_ld19_fused.launch \
-    front_port:="$DUAL_LIDAR_FRONT_PORT" \
-    rear_port:="$DUAL_LIDAR_REAR_PORT" \
-    lidar_center_distance_m:="$DUAL_LIDAR_CENTER_DISTANCE_M" \
-    front_topic:=/dual_lidar/front/scan_raw \
-    rear_topic:=/dual_lidar/rear/scan_raw \
-    output_topic:=/dual_lidar/scan \
-    target_frame:=base_link \
-    publish_static_tf:=true \
-    start_rviz:=false \
-    driver_required:=false \
-    fusion_required:=false
-
-  if wait_topics "/dual_lidar/scan" 15.0; then
-    DUAL_LIDAR_AVAILABLE=true
-    echo "==> dual LD19 avoidance: live on /dual_lidar/scan"
-    return 0
-  fi
-
-  echo "==> dual LD19 avoidance: no fused scan; /scan will use MID360 only" >&2
-  if [[ "$DUAL_LIDAR_MODE" == "on" ]]; then
-    return 1
-  fi
-}
-
-start_optional_cloud_enhancer() {
-  if [[ "$DUAL_LIDAR_AVAILABLE" != "true" ]]; then
-    return 0
-  fi
-
-  start_launch "Optional dual LD19 visualization cloud" \
-    autolabor_dual_lidar cloud_enhancer_only.launch \
-    lidar_scan_topic:=/dual_lidar/scan \
-    enhanced_cloud_topic:="$DUAL_LIDAR_ENHANCED_CLOUD_TOPIC"
-
-  if wait_topics "$DUAL_LIDAR_ENHANCED_CLOUD_TOPIC" 10.0; then
-    echo "==> visualization cloud: live on $DUAL_LIDAR_ENHANCED_CLOUD_TOPIC"
-  else
-    echo "==> visualization cloud did not start; avoidance /scan is unaffected" >&2
-  fi
-}
-
-start_independent_avoidance_scan() {
-  start_launch "Independent MID360 and optional dual-LD19 avoidance" \
-    robot_bringup scan_mid360_avoidance.launch \
-    use_dual_lidar:="$DUAL_LIDAR_USE_FOR_SCAN" \
-    sensor_x:="$MID360_AVOIDANCE_SENSOR_X" \
-    sensor_y:="$MID360_AVOIDANCE_SENSOR_Y" \
-    sensor_z:="$MID360_AVOIDANCE_SENSOR_Z" \
-    sensor_roll:="$MID360_AVOIDANCE_SENSOR_ROLL" \
-    sensor_pitch:="$MID360_AVOIDANCE_SENSOR_PITCH" \
-    sensor_yaw:="$MID360_AVOIDANCE_SENSOR_YAW" \
-    min_height:="$MID360_AVOIDANCE_MIN_HEIGHT" \
-    max_height:="$MID360_AVOIDANCE_MAX_HEIGHT" \
-    range_min:="$MID360_AVOIDANCE_RANGE_MIN" \
-    range_max:="$MID360_AVOIDANCE_RANGE_MAX"
-
-  wait_topics "/mid360/points_avoidance,/mid360/scan,/scan" 45.0
-  if [[ "$DUAL_LIDAR_USE_FOR_SCAN" == "true" ]]; then
-    echo "==> MoveBase avoidance: raw MID360 + fresh optional LD19 -> /scan"
-  else
-    echo "==> MoveBase avoidance: raw MID360 only -> /scan (LD19 fusion disabled)"
   fi
 }
 
@@ -512,12 +339,9 @@ cleanup_existing_nodes() {
 
   local nodes=(
     /all_in_one_planner
-    /avoidance_scan_fusion
     /base_link_to_livox_frame
     /body_to_base_link
     /canbus_driver
-    /dual_laser_fusion
-    /front_lidar_tf
     /fod_navigation_mode
     /fod_visual_servo
     /gps_goal
@@ -525,17 +349,12 @@ cleanup_existing_nodes() {
     /gps_goal_speed_limiter
     /gps_localization
     /laserMapping
-    /ld19_front
-    /ld19_rear
     /livox_lidar_publisher2
-    /livox_custom_to_pointcloud
+    /livox_obstacle_cloud
     /m2_driver
-    /mid360_pointcloud_to_laserscan
     /move_base
     /pointcloud_self_filter
     /pointcloud_to_laserscan
-    /optional_cloud_enhancer
-    /rear_lidar_tf
     /robot_state_publisher
     /rviz
     /spacial_horizon_node
@@ -615,10 +434,7 @@ write_terminal_script() {
     printf 'echo "==> %s"\n' "$label"
     printf 'echo "==> sourcing ROS environment"\n'
     printf 'source %q\n' "$ROS_SETUP"
-    printf 'source %q\n' "$WORKSPACE_SETUP"
-    if [[ -f "$PRIVATE_SETUP" ]]; then
-      printf 'source %q\n' "$PRIVATE_SETUP"
-    fi
+    printf 'source %q\n' "$ROBOT_WS/devel/setup.bash"
     printf 'child_pid=""\n'
     printf 'cleanup_child() {\n'
     printf '  if [[ -n "${child_pid:-}" ]] && kill -0 "$child_pid" >/dev/null 2>&1; then\n'
@@ -799,12 +615,13 @@ check_topic_route() {
   local expected_publisher="${2:-}"
   local expected_subscriber="${3:-}"
   local timeout="${4:-10}"
+  local route_kind="${5:-data}"
   local deadline=$((SECONDS + timeout))
-  local info=""
-  local publishers=""
-  local subscribers=""
-  local publisher_ok=0
-  local subscriber_ok=0
+  local info="" publishers="" subscribers=""
+  local publisher_ok=0 subscriber_ok=0
+  local publisher_count=0 goal_converter_count=0
+  local poll_period=0.2
+  [[ "$route_kind" != "command" ]] || poll_period=0.5
 
   while (( SECONDS < deadline )); do
     info="$(rostopic info "$topic" 2>/dev/null || true)"
@@ -827,88 +644,42 @@ check_topic_route() {
     if [[ -z "$expected_subscriber" ]] || grep -Fxq "$expected_subscriber" <<<"$subscribers"; then
       subscriber_ok=1
     fi
+    case "$route_kind" in
+      command)
+        publisher_count="$(grep -c '^/' <<<"$publishers" || true)"
+        (( publisher_count == 1 )) || publisher_ok=0
+        ;;
+      gps_goal)
+        # Count the project's goal converters, not passive listeners such as
+        # rosbag, the test menu and diagnostics.
+        goal_converter_count="$(grep -Ec '^/(gps_goal|gps_long_range_goal_manager)$' <<<"$subscribers" || true)"
+        (( goal_converter_count == 1 )) || subscriber_ok=0
+        ;;
+    esac
     if (( publisher_ok && subscriber_ok )); then
       return 0
     fi
-    sleep 0.2
+    sleep "$poll_period"
   done
 
   echo "ROS topic route is not connected on $topic." >&2
   echo "Expected publisher: ${expected_publisher:-any}; subscriber: ${expected_subscriber:-any}." >&2
+  if [[ "$route_kind" == "command" ]]; then
+    echo "Expected exactly one publisher ($expected_publisher)." >&2
+  elif [[ "$route_kind" == "gps_goal" ]]; then
+    echo "Expected one GPS goal converter; passive subscribers are allowed." >&2
+  fi
   echo "Observed publishers: ${publishers:-none}" >&2
   echo "Observed subscribers: ${subscribers:-none}" >&2
   return 1
 }
 
-check_single_topic_subscriber() {
-  local topic="$1"
-  local expected_subscriber="$2"
-  local timeout="${3:-10}"
-  local deadline=$((SECONDS + timeout))
-  local info=""
-  local subscribers=""
-  local subscriber_count=0
-
-  while (( SECONDS < deadline )); do
-    info="$(rostopic info "$topic" 2>/dev/null || true)"
-    subscribers="$(awk '
-      /^Subscribers:/ { section = "subscribers"; next }
-      section == "subscribers" && /^[[:space:]]*\*/ { print $2 }
-    ' <<<"$info")"
-    subscriber_count="$(grep -c '^/' <<<"$subscribers" || true)"
-    if (( subscriber_count == 1 )) &&
-       grep -Fxq "$expected_subscriber" <<<"$subscribers"; then
-      return 0
-    fi
-    sleep 0.2
-  done
-
-  echo "GPS goal input route is not exclusive on $topic." >&2
-  echo "Expected exactly one subscriber: $expected_subscriber." >&2
-  echo "Observed subscribers: ${subscribers:-none}" >&2
-  return 1
+check_gps_goal_route() {
+  check_topic_route "$1" "" "$2" "${3:-10}" gps_goal
 }
 
 check_cmd_vel_route() {
-  local topic="${1:-/cmd_vel}"
-  local expected_publisher="${2:-/move_base}"
-  local expected_subscriber="${3:-/m2_driver}"
-  local timeout="${4:-10}"
-  local deadline=$((SECONDS + timeout))
-  local info=""
-  local publishers=""
-  local subscribers=""
-  local publisher_count=0
-
-  while (( SECONDS < deadline )); do
-    info="$(rostopic info "$topic" 2>/dev/null || true)"
-    publishers="$(awk '
-      /^Publishers:/ { section = "publishers"; next }
-      /^Subscribers:/ { section = "subscribers"; next }
-      section == "publishers" && /^[[:space:]]*\*/ { print $2 }
-    ' <<<"$info")"
-    subscribers="$(awk '
-      /^Publishers:/ { section = "publishers"; next }
-      /^Subscribers:/ { section = "subscribers"; next }
-      section == "subscribers" && /^[[:space:]]*\*/ { print $2 }
-    ' <<<"$info")"
-    publisher_count="$(grep -c '^/' <<<"$publishers" || true)"
-    if (( publisher_count == 1 )) &&
-       grep -Fxq "$expected_publisher" <<<"$publishers" &&
-       grep -Fxq "$expected_subscriber" <<<"$subscribers"; then
-      return 0
-    fi
-    sleep 0.5
-  done
-
-  echo "Command velocity route is not connected on $topic." >&2
-  echo "Expected exactly one publisher ($expected_publisher) and subscriber $expected_subscriber." >&2
-  echo "Observed publishers: ${publishers:-none}" >&2
-  echo "Observed subscribers: ${subscribers:-none}" >&2
-  if [[ -n "$info" ]]; then
-    echo "$info" >&2
-  fi
-  return 1
+  check_topic_route "${1:-/cmd_vel}" "${2:-/move_base}" "${3:-/m2_driver}" "${4:-10}" command
 }
 
 check_service_provider() {
@@ -943,7 +714,7 @@ if (( $# > 3 )); then
 fi
 
 case "$MODE" in
-  fast_lio|fast_lio_gps|gps) ;;
+  fast_lio|fast_lio_gps|fast_lio_indoor|gps) ;;
   print-gps-yaw|--print-gps-yaw)
     GPS_INITIAL_YAW="$(resolve_gps_initial_yaw)"
     echo "$GPS_INITIAL_YAW"
@@ -967,45 +738,6 @@ case "$NAV_START_RVIZ" in
     ;;
 esac
 
-case "$DUAL_LIDAR_MODE" in
-  auto|on|off) ;;
-  *)
-    echo "Invalid DUAL_LIDAR_MODE: $DUAL_LIDAR_MODE (use auto, on, or off)" >&2
-    exit 1
-    ;;
-esac
-
-case "$DUAL_LIDAR_USE_FOR_SCAN" in
-  true|false) ;;
-  *)
-    echo "Invalid DUAL_LIDAR_USE_FOR_SCAN: $DUAL_LIDAR_USE_FOR_SCAN (use true or false)" >&2
-    exit 1
-    ;;
-esac
-
-if ! is_positive_number "$DUAL_LIDAR_CENTER_DISTANCE_M"; then
-  echo "Invalid DUAL_LIDAR_CENTER_DISTANCE_M: $DUAL_LIDAR_CENTER_DISTANCE_M" >&2
-  exit 1
-fi
-
-for value_name in \
-  MID360_AVOIDANCE_SENSOR_X MID360_AVOIDANCE_SENSOR_Y MID360_AVOIDANCE_SENSOR_Z \
-  MID360_AVOIDANCE_SENSOR_ROLL MID360_AVOIDANCE_SENSOR_PITCH MID360_AVOIDANCE_SENSOR_YAW \
-  MID360_AVOIDANCE_MIN_HEIGHT MID360_AVOIDANCE_MAX_HEIGHT \
-  MID360_AVOIDANCE_RANGE_MIN MID360_AVOIDANCE_RANGE_MAX; do
-  if ! is_number "${!value_name}"; then
-    echo "Invalid $value_name: ${!value_name}" >&2
-    exit 1
-  fi
-done
-
-if ! awk -v min_h="$MID360_AVOIDANCE_MIN_HEIGHT" -v max_h="$MID360_AVOIDANCE_MAX_HEIGHT" \
-         -v min_r="$MID360_AVOIDANCE_RANGE_MIN" -v max_r="$MID360_AVOIDANCE_RANGE_MAX" \
-         'BEGIN { exit !(min_h < max_h && min_r >= 0.0 && min_r < max_r) }'; then
-  echo "Invalid MID360 avoidance height/range limits." >&2
-  exit 1
-fi
-
 if [[ -n "$GPS_TEB_PROFILE_ARG" ]]; then
   if [[ "$MODE" != "gps" ]]; then
     echo "The optional TEB profile argument is only supported in gps mode." >&2
@@ -1020,7 +752,7 @@ if [[ "$MODE" == "gps" ]]; then
     cruise)
       GPS_TEB_PROFILE_FILE="$ROBOT_WS/config/teb_profiles/gps_cruise.yaml"
       GPS_TEB_PENALTY_EPSILON="${GPS_TEB_PENALTY_EPSILON:-0.03}"
-      GPS_TEB_FORWARD_DRIVE_WEIGHT="${GPS_TEB_FORWARD_DRIVE_WEIGHT:-100.0}"
+      GPS_TEB_FORWARD_DRIVE_WEIGHT="${GPS_TEB_FORWARD_DRIVE_WEIGHT:-5.0}"
       GPS_HEADING_JUMP_GUARD_ENABLED="${GPS_HEADING_JUMP_GUARD_ENABLED:-false}"
       GPS_POSITION_FILTER_ALPHA="${GPS_POSITION_FILTER_ALPHA:-0.70}"
       GPS_GLOBAL_PLANNER_FREQUENCY="${GPS_GLOBAL_PLANNER_FREQUENCY:-0.0}"
@@ -1028,7 +760,7 @@ if [[ "$MODE" == "gps" ]]; then
     obstacle)
       GPS_TEB_PROFILE_FILE="$ROBOT_WS/config/teb_profiles/gps_obstacle.yaml"
       GPS_TEB_PENALTY_EPSILON="${GPS_TEB_PENALTY_EPSILON:-0.03}"
-      GPS_TEB_FORWARD_DRIVE_WEIGHT="${GPS_TEB_FORWARD_DRIVE_WEIGHT:-60.0}"
+      GPS_TEB_FORWARD_DRIVE_WEIGHT="${GPS_TEB_FORWARD_DRIVE_WEIGHT:-5.0}"
       GPS_HEADING_JUMP_GUARD_ENABLED="${GPS_HEADING_JUMP_GUARD_ENABLED:-false}"
       GPS_POSITION_FILTER_ALPHA="${GPS_POSITION_FILTER_ALPHA:-0.25}"
       GPS_GLOBAL_PLANNER_FREQUENCY="${GPS_GLOBAL_PLANNER_FREQUENCY:-1.0}"
@@ -1042,8 +774,8 @@ if [[ "$MODE" == "gps" ]]; then
 fi
 
 if [[ -n "$GPS_NAV_MAX_SPEED_ARG" ]]; then
-  if [[ "$MODE" != "gps" ]]; then
-    echo "The optional max_speed_mps argument is only supported in gps mode." >&2
+  if [[ "$MODE" != "gps" && "$MODE" != "fast_lio_indoor" ]]; then
+    echo "The optional max_speed_mps argument is supported in gps and fast_lio_indoor modes." >&2
     usage >&2
     exit 1
   fi
@@ -1054,18 +786,6 @@ if [[ -n "$GPS_NAV_MAX_SPEED_ARG" ]]; then
   fi
   GPS_NAV_MAX_VEL_X="$GPS_NAV_MAX_SPEED_ARG"
   GPS_NAV_MAX_VEL_X_BACKWARDS="$(min_number "$GPS_NAV_MAX_VEL_X_BACKWARDS" "$GPS_NAV_MAX_SPEED_ARG")"
-fi
-
-if [[ "$MODE" == "fast_lio" || "$MODE" == "fast_lio_gps" ]]; then
-  if ! is_positive_number "$FAST_LIO_NAV_MAX_VEL_X"; then
-    echo "Invalid FAST_LIO_NAV_MAX_VEL_X: $FAST_LIO_NAV_MAX_VEL_X" >&2
-    exit 1
-  fi
-  if ! is_positive_number "$FAST_LIO_NAV_MAX_VEL_X_BACKWARDS"; then
-    echo "Invalid FAST_LIO_NAV_MAX_VEL_X_BACKWARDS: $FAST_LIO_NAV_MAX_VEL_X_BACKWARDS" >&2
-    exit 1
-  fi
-  echo "==> FAST_LIO requested navigation speed limits: forward=$FAST_LIO_NAV_MAX_VEL_X m/s, backward=$FAST_LIO_NAV_MAX_VEL_X_BACKWARDS m/s"
 fi
 
 if [[ "$MODE" == "gps" ]]; then
@@ -1173,6 +893,10 @@ if [[ "$MODE" == "gps" ]]; then
       echo "Invalid GPS_GOAL_MIN_APPROACH_SPEED: $GPS_GOAL_MIN_APPROACH_SPEED" >&2
       exit 1
     fi
+    if ! is_nonnegative_number "$GPS_GOAL_APPROACH_TIME"; then
+      echo "Invalid GPS_GOAL_APPROACH_TIME: $GPS_GOAL_APPROACH_TIME" >&2
+      exit 1
+    fi
     if ! is_positive_number "$GPS_GOAL_CMD_TIMEOUT"; then
       echo "Invalid GPS_GOAL_CMD_TIMEOUT: $GPS_GOAL_CMD_TIMEOUT" >&2
       exit 1
@@ -1206,13 +930,6 @@ if [[ "$MODE" == "gps" ]]; then
       exit 2
       ;;
   esac
-  case "$GPS_GEOFENCE_ENABLED" in
-    true|false) ;;
-    *)
-      echo "Invalid GPS_GEOFENCE_ENABLED: $GPS_GEOFENCE_ENABLED (use true or false)" >&2
-      exit 2
-      ;;
-  esac
   case "$FOD_RECOVERY_STANDBY_ENABLED" in
     true|false) ;;
     *)
@@ -1235,8 +952,8 @@ if [[ "$MODE" == "gps" ]]; then
     fi
     if ! is_positive_number "$FOD_RECOVERY_BLIND_DISTANCE_M" ||
        ! awk -v distance="$FOD_RECOVERY_BLIND_DISTANCE_M" \
-         'BEGIN { exit !(distance <= 0.50) }'; then
-      echo "Invalid FOD_RECOVERY_BLIND_DISTANCE_M: $FOD_RECOVERY_BLIND_DISTANCE_M (use 0 < distance <= 0.50)" >&2
+         'BEGIN { exit !(distance <= 0.80) }'; then
+      echo "Invalid FOD_RECOVERY_BLIND_DISTANCE_M: $FOD_RECOVERY_BLIND_DISTANCE_M (use 0 < distance <= 0.80)" >&2
       exit 2
     fi
     if ! is_positive_number "$FOD_RECOVERY_TRANSITION_TIMEOUT"; then
@@ -1274,9 +991,6 @@ if [[ "$MODE" == "gps" ]]; then
     fi
   fi
   require_file "$GPS_TEB_PROFILE_FILE"
-  if [[ "$GPS_GEOFENCE_ENABLED" == "true" ]]; then
-    require_file "$GPS_GEOFENCE_FILE"
-  fi
   echo "==> GPS TEB profile: $GPS_TEB_PROFILE ($GPS_TEB_PROFILE_FILE)"
   echo "==> GPS requested navigation speed limits: forward=$GPS_NAV_MAX_VEL_X m/s, backward=$GPS_NAV_MAX_VEL_X_BACKWARDS m/s"
   echo "==> GPS odom twist: wheel=$GPS_USE_WHEEL_TWIST, wheel timeout=$GPS_WHEEL_TWIST_TIMEOUT s, RMC timeout=$GPS_RMC_SPEED_TIMEOUT s"
@@ -1290,9 +1004,9 @@ if [[ "$MODE" == "gps" ]]; then
   echo "==> GPS goal distances: TEB tolerance=$GPS_XY_GOAL_TOLERANCE m, relay hard stop=$GPS_GOAL_HARD_STOP_DISTANCE m"
   echo "==> GPS TEB forward-drive weight: $GPS_TEB_FORWARD_DRIVE_WEIGHT"
   if [[ "$GPS_GOAL_SLOWDOWN_ENABLED" == "true" ]]; then
-    echo "==> GPS goal safety relay: enabled; near-goal fence=$GPS_GOAL_NEAR_COMMIT_DISTANCE m/$GPS_GOAL_NEAR_TIMEOUT s/$GPS_GOAL_NEAR_MAX_REGRESSION m regression"
+    echo "==> GPS goal safety relay: enabled; near-goal zone=$GPS_GOAL_NEAR_COMMIT_DISTANCE m, no-progress timeout=$GPS_GOAL_NEAR_TIMEOUT s"
     if [[ "$GPS_GOAL_SPEED_CAP_ENABLED" == "true" ]]; then
-      echo "==> GPS terminal speed cap: enabled; decel=$GPS_GOAL_COMFORTABLE_DECEL m/s^2, minimum approach=$GPS_GOAL_MIN_APPROACH_SPEED m/s"
+      echo "==> GPS terminal speed cap: enabled; decel=$GPS_GOAL_COMFORTABLE_DECEL m/s^2, approach time=$GPS_GOAL_APPROACH_TIME s, minimum approach=$GPS_GOAL_MIN_APPROACH_SPEED m/s"
     else
       echo "==> GPS terminal speed cap: disabled; final-approach TEB commands pass through unchanged"
     fi
@@ -1303,11 +1017,6 @@ if [[ "$MODE" == "gps" ]]; then
     echo "==> GPS rolling goals: lookahead=$GPS_LONG_RANGE_LOOKAHEAD_DISTANCE m, advance=$GPS_LONG_RANGE_ADVANCE_DISTANCE m, max final distance=$GPS_LONG_RANGE_MAX_FINAL_DISTANCE m"
   else
     echo "==> GPS rolling goals: disabled; direct local-map goal conversion is active"
-  fi
-  if [[ "$GPS_GEOFENCE_ENABLED" == "true" ]]; then
-    echo "==> GPS electronic fence: enabled ($GPS_GEOFENCE_FILE)"
-  else
-    echo "==> GPS electronic fence: disabled"
   fi
   if [[ "$FOD_RECOVERY_STANDBY_ENABLED" == "true" ]]; then
     echo "==> FOD recovery standby: enabled; GPS/FOD command arbiter owns /cmd_vel"
@@ -1327,19 +1036,11 @@ if [[ "$MODE" == "gps" ]]; then
 fi
 
 require_file "$ROS_SETUP"
-require_file "$WORKSPACE_SETUP"
+require_file "$ROBOT_WS/devel/setup.bash"
 require_file "$FAST_LIO_SYSTEM_LIBRARY_DIR/libusb-1.0.so.0"
-if [[ -n "$LIVOX_CONFIG_FILE" ]]; then
-  require_file "$LIVOX_CONFIG_FILE"
-fi
 
 source "$ROS_SETUP"
-source "$WORKSPACE_SETUP"
-if [[ -f "$PRIVATE_SETUP" ]]; then
-  # Keep user-space ROS packages (for example pointcloud_to_laserscan under
-  # .deps/sysroot) ahead of the system/workspace prefixes.
-  source "$PRIVATE_SETUP"
-fi
+source "$ROBOT_WS/devel/setup.bash"
 
 cleanup_existing_nodes
 setup_terminal_mode
@@ -1350,71 +1051,71 @@ echo "==> checking CAN device: $CAN_PORT"
 rosrun robot_diagnostics check_can.py _port:="$CAN_PORT" _require_write:=true
 start_launch "CAN chassis driver" robot_bringup can.launch port_name:="$CAN_PORT" publish_tf:=false
 wait_topics "/canbus_msg" 30.0
-clamp_navigation_speed_to_chassis_limit
+clamp_gps_speed_to_chassis_limit
 
-if [[ "$MODE" == "fast_lio" || "$MODE" == "fast_lio_gps" ]]; then
-  if [[ -n "$LIVOX_CONFIG_FILE" ]]; then
-    start_launch "Livox Mid-360 driver" robot_bringup livox_mid360.launch user_config_path:="$LIVOX_CONFIG_FILE"
-  else
-    start_launch "Livox Mid-360 driver" robot_bringup livox_mid360.launch
-  fi
+if [[ "$MODE" == "fast_lio" || "$MODE" == "fast_lio_gps" || "$MODE" == "fast_lio_indoor" ]]; then
+  start_launch "Livox MID360 driver" robot_bringup livox_mid360.launch
   wait_topics "/livox/lidar,/livox/imu" 45.0
-
-  start_optional_dual_lidar
-  start_independent_avoidance_scan
 
   start_fast_lio_launch "FAST_LIO localization" robot_bringup fast_lio.launch
   wait_topics "/Odometry,/cloud_registered_body" 60.0
   check_odom "/Odometry" "camera_init" "body"
 
-  start_optional_cloud_enhancer
+  start_launch "FAST_LIO filtered scan projection" robot_bringup scan_fast_lio.launch \
+    remove_above_z:="$FILTER_REMOVE_ABOVE_Z" \
+    near_radius:="$FILTER_NEAR_RADIUS" \
+    near_min_z:="$FILTER_NEAR_MIN_Z" \
+    near_max_z:="$FILTER_NEAR_MAX_Z"
   check_tf "camera_init" "base_link" 30.0
+  wait_topics "/scan" 45.0
 
-  make_writable "$GPS_PORT"
-  start_launch "GPS fix reader for FAST_LIO goals" robot_bringup gps_localization.launch \
-    port:="$GPS_PORT" \
-    baud_rate:="$GPS_BAUD_RATE" \
-    use_wheel_twist:="$GPS_USE_WHEEL_TWIST" \
-    wheel_twist_timeout:="$GPS_WHEEL_TWIST_TIMEOUT" \
-    rmc_speed_timeout:="$GPS_RMC_SPEED_TIMEOUT" \
-    broadcast_tf:=false
-  wait_topics "/gps/fix" 60.0
+  FAST_LIO_NAV_ARGS=()
+  if [[ "$MODE" == "fast_lio_indoor" ]]; then
+    echo "==> Indoor LiDAR navigation: FAST_LIO supplies pose; GNSS goals are not started"
+    FAST_LIO_NAV_ARGS+=(max_vel_x:="$GPS_NAV_MAX_VEL_X" max_vel_x_backwards:="$GPS_NAV_MAX_VEL_X_BACKWARDS")
+    if [[ "$FOD_RECOVERY_STANDBY_ENABLED" == "true" ]]; then
+      start_launch "Indoor navigation/FOD recovery mode arbiter" autolabor_fod_control gps_visual_recovery_standby.launch \
+        allow_motion:=true retain_gps_route:=false camera_driver:="$FOD_CAMERA_DRIVER" \
+        external_estop_override:="$FOD_RECOVERY_EXTERNAL_ESTOP_OVERRIDE" \
+        blind_distance_m:="$FOD_RECOVERY_BLIND_DISTANCE_M" \
+        transition_timeout_sec:="$FOD_RECOVERY_TRANSITION_TIMEOUT"
+      FAST_LIO_NAV_ARGS+=(output_cmd_vel_topic:=/cmd_vel_gps)
+    fi
+  else
+    make_writable "$GPS_PORT"
+    start_launch "GPS fix reader for FAST_LIO goals" robot_bringup gps_localization.launch \
+      port:="$GPS_PORT" \
+      baud_rate:="$GPS_BAUD_RATE" \
+      use_wheel_twist:="$GPS_USE_WHEEL_TWIST" \
+      wheel_twist_timeout:="$GPS_WHEEL_TWIST_TIMEOUT" \
+      rmc_speed_timeout:="$GPS_RMC_SPEED_TIMEOUT" \
+      broadcast_tf:=false
+    wait_topics "/gps/fix" 60.0
 
-  start_launch "GPS goal converter for FAST_LIO" gps_module gps_goal.launch \
-    frame_id:=camera_init \
-    odom_topic:=/Odometry \
-    goal_yaw_mode:=bearing \
-    yaw_offset_deg:="$FAST_LIO_GPS_YAW_OFFSET_DEG"
+    start_launch "GPS goal converter for FAST_LIO" gps_module gps_goal.launch \
+      frame_id:=camera_init \
+      odom_topic:=/Odometry \
+      goal_yaw_mode:=bearing \
+      yaw_offset_deg:="$FAST_LIO_GPS_YAW_OFFSET_DEG"
+  fi
 
-  check_tf "camera_init" "base_link" 10.0
-  start_launch "Arena navigation" robot_bringup "$NAVIGATION_LAUNCH_FILE" \
+  start_launch "Arena navigation" robot_bringup navigation_arena.launch \
     localization_source:=fast_lio \
-    start_rviz:="$NAV_START_RVIZ" \
-    max_vel_x:="$FAST_LIO_NAV_MAX_VEL_X" \
-    max_vel_x_backwards:="$FAST_LIO_NAV_MAX_VEL_X_BACKWARDS"
+    start_rviz:="$NAV_START_RVIZ" "${FAST_LIO_NAV_ARGS[@]}"
 else
   make_writable "$GPS_PORT"
-  if [[ -n "$LIVOX_CONFIG_FILE" ]]; then
-    start_launch "Livox Mid-360 driver" robot_bringup livox_mid360.launch user_config_path:="$LIVOX_CONFIG_FILE"
-  else
-    start_launch "Livox Mid-360 driver" robot_bringup livox_mid360.launch
-  fi
+  start_launch "Livox MID360 driver" robot_bringup livox_mid360.launch
   wait_topics "/livox/lidar,/livox/imu" 45.0
 
-  start_optional_dual_lidar
-  start_independent_avoidance_scan
-
-  start_fast_lio_launch "FAST_LIO point cloud registration" robot_bringup fast_lio.launch \
-    odom_pub_en:=false \
-    tf_pub_en:=false \
-    body_tf_parent:=base_link \
-    body_tf_child:=body \
-    body_tf_x:=0.211 \
-    body_tf_y:=0.02329 \
-    body_tf_z:=0.95588
-  wait_topics "/cloud_registered_body" 60.0
-
-  start_optional_cloud_enhancer
+  start_fast_lio_launch "FAST_LIO point cloud registration" robot_bringup fast_lio.launch odom_pub_en:=false tf_pub_en:=false
+  # Keep the existing registered clouds for diagnostics, but GPS obstacle
+  # observations must not depend on LIO map matching or integrated velocity.
+  start_launch "MID360 local obstacle scan" robot_bringup scan_livox_direct.launch \
+    start_driver:=false \
+    near_radius:="$FILTER_NEAR_RADIUS" \
+    near_min_z:="$FILTER_NEAR_MIN_Z" \
+    near_max_z:="$FILTER_NEAR_MAX_Z"
+  wait_topics "/scan" 45.0
 
   wait_topics "/odom" 30.0
   start_launch "GPS localization" robot_bringup gps_localization.launch \
@@ -1427,6 +1128,7 @@ else
     rmc_speed_timeout:="$GPS_RMC_SPEED_TIMEOUT" \
     heading_source:="$GPS_HEADING_SOURCE" \
     heading_timeout:="$GPS_HEADING_TIMEOUT" \
+    heading_continuation_timeout:="$GPS_HEADING_CONTINUATION_TIMEOUT" \
     heading_required_solution_status:="$GPS_HEADING_REQUIRED_SOLUTION_STATUS" \
     heading_required_position_types:="$GPS_HEADING_REQUIRED_POSITION_TYPES" \
     heading_jump_guard_enabled:="$GPS_HEADING_JUMP_GUARD_ENABLED" \
@@ -1439,7 +1141,6 @@ else
     heading_min_speed:="$GPS_HEADING_MIN_SPEED" \
     min_course_distance:="$GPS_MIN_COURSE_DISTANCE" \
     initial_yaw:="$GPS_INITIAL_YAW"
-  wait_topics "/gps/fix,/gps/pose,/gps/odom" 60.0
   echo "==> waiting up to $GPS_ODOM_STARTUP_TIMEOUT s for GPS odom; required heading quality: $GPS_HEADING_REQUIRED_SOLUTION_STATUS + $GPS_HEADING_REQUIRED_POSITION_TYPES"
   if ! check_odom "/gps/odom" "camera_init" "base_link" "$GPS_ODOM_STARTUP_TIMEOUT"; then
     echo "GPS localization did not become navigation-ready." >&2
@@ -1472,20 +1173,26 @@ else
     GPS_OUTPUT_CMD_VEL_TOPIC="/cmd_vel_gps"
     start_launch "GPS/FOD recovery mode arbiter" autolabor_fod_control gps_visual_recovery_standby.launch \
       allow_motion:=true \
+      camera_driver:="$FOD_CAMERA_DRIVER" \
       external_estop_override:="$FOD_RECOVERY_EXTERNAL_ESTOP_OVERRIDE" \
       blind_distance_m:="$FOD_RECOVERY_BLIND_DISTANCE_M" \
       transition_timeout_sec:="$FOD_RECOVERY_TRANSITION_TIMEOUT"
   fi
 
-  check_tf "camera_init" "base_link" 10.0
-  start_launch "Arena navigation" robot_bringup "$NAVIGATION_LAUNCH_FILE" \
+  GPS_KEEPOUT_SUPPORT=false
+  if [[ "${GPS_KEEPOUT_ENABLE_SUPPORT:-true}" == "true" ]] && rospack find autolabor_gps_keepout >/dev/null 2>&1; then
+    GPS_KEEPOUT_SUPPORT=true
+  fi
+  start_launch "Arena navigation" robot_bringup navigation_arena.launch \
     localization_source:=gps \
+    gps_keepout_support:="$GPS_KEEPOUT_SUPPORT" \
     start_rviz:="$NAV_START_RVIZ" \
     planner_frequency:="$GPS_GLOBAL_PLANNER_FREQUENCY" \
     teb_profile_file:="$GPS_TEB_PROFILE_FILE" \
     goal_slowdown_enabled:="$GPS_GOAL_SLOWDOWN_ENABLED" \
     goal_speed_cap_enabled:="$GPS_GOAL_SPEED_CAP_ENABLED" \
     goal_slowdown_decel:="$GPS_GOAL_COMFORTABLE_DECEL" \
+    goal_approach_time:="$GPS_GOAL_APPROACH_TIME" \
     goal_slowdown_min_speed:="$GPS_GOAL_MIN_APPROACH_SPEED" \
     goal_slowdown_hard_stop_distance:="$GPS_GOAL_HARD_STOP_DISTANCE" \
     goal_slowdown_cmd_timeout:="$GPS_GOAL_CMD_TIMEOUT" \
@@ -1493,8 +1200,6 @@ else
     goal_near_commit_distance:="$GPS_GOAL_NEAR_COMMIT_DISTANCE" \
     goal_near_timeout:="$GPS_GOAL_NEAR_TIMEOUT" \
     goal_near_max_regression:="$GPS_GOAL_NEAR_MAX_REGRESSION" \
-    gps_geofence_enabled:="$GPS_GEOFENCE_ENABLED" \
-    gps_geofence_file:="$GPS_GEOFENCE_FILE" \
     output_cmd_vel_topic:="$GPS_OUTPUT_CMD_VEL_TOPIC" \
     xy_goal_tolerance:="$GPS_XY_GOAL_TOLERANCE" \
     max_vel_x:="$GPS_NAV_MAX_VEL_X" \
@@ -1505,17 +1210,21 @@ fi
 
 wait_topics "/move_base/status" 45.0
 wait_topics "/move_base/local_costmap/costmap,/move_base/global_costmap/costmap" 45.0
-if [[ "$MODE" == "gps" && "$GPS_LONG_RANGE_GOAL_ENABLED" == "true" ]]; then
-  check_single_topic_subscriber "/gps/goal_fix" "/gps_long_range_goal_manager" 10
+if [[ "$MODE" == "fast_lio_indoor" ]]; then
+  check_topic_route "/move_base_simple/goal" "" "/move_base" 10
+elif [[ "$MODE" == "gps" && "$GPS_LONG_RANGE_GOAL_ENABLED" == "true" ]]; then
+  check_gps_goal_route "/gps/goal_fix" "/gps_long_range_goal_manager" 10
   check_topic_route "/move_base/goal" "/gps_long_range_goal_manager" "/move_base" 10
 else
   check_topic_route "/gps/goal_fix" "" "/gps_goal" 10
   check_topic_route "/move_base_simple/goal" "/gps_goal" "/move_base" 10
 fi
-if [[ "$MODE" == "gps" && "$FOD_RECOVERY_STANDBY_ENABLED" == "true" ]]; then
-  check_service_provider "/gps/long_range/set_paused" "/gps_long_range_goal_manager" 10
+if [[ ( "$MODE" == "gps" || "$MODE" == "fast_lio_indoor" ) && "$FOD_RECOVERY_STANDBY_ENABLED" == "true" ]]; then
+  if [[ "$MODE" == "gps" ]]; then
+    check_service_provider "/gps/long_range/set_paused" "/gps_long_range_goal_manager" 10
+  fi
   check_service_provider "/fod_navigation_mode/set_fod_enabled" "/fod_navigation_mode" 10
-  if [[ "$GPS_GOAL_SLOWDOWN_ENABLED" == "true" ]]; then
+  if [[ "$MODE" == "gps" && "$GPS_GOAL_SLOWDOWN_ENABLED" == "true" ]]; then
     check_cmd_vel_route "/cmd_vel_navigation" "/move_base" "/gps_goal_speed_limiter" 10
     check_cmd_vel_route "/cmd_vel_gps" "/gps_goal_speed_limiter" "/fod_navigation_mode" 10
   else
@@ -1530,7 +1239,7 @@ else
   check_cmd_vel_route "/cmd_vel" "/move_base" "/m2_driver" 10
 fi
 echo "Robot bringup is running in $MODE mode."
-if [[ "$MODE" == "gps" && "$FOD_RECOVERY_STANDBY_ENABLED" == "true" ]]; then
+if [[ ( "$MODE" == "gps" || "$MODE" == "fast_lio_indoor" ) && "$FOD_RECOVERY_STANDBY_ENABLED" == "true" ]]; then
   echo "FOD mode command: $ROBOT_WS/scripts/fod_mode.sh start"
   echo "FOD/GPS status:  $ROBOT_WS/scripts/fod_mode.sh status"
 fi

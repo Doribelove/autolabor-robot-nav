@@ -1,500 +1,1077 @@
-# 导航优化专用候选版约束（2026-09-07）
+# Codex Project Context
 
-2026-09-07 最新：本目录是独立工作树
-`/home/slam/robot_j6m_ws_navigation_20260907`，分支
-`feature/navigation-optimization-20260907`。开工时完整保留了
-`robot_j6m_ws_optimized_20260905` 的 tracked/untracked 源码修改，并补齐当前地图、私有配置、
-ASR 与 CLIP 运行资产；原工作区未清理、重置或修改。覆盖转场 Hybrid A* 已改为可取消 action，
-每层两路并行搜索，按 6x6 m、10x10 m、全图逐级回退，滚动/恢复总预算 5 s。AGX 全量 Release
-编译通过；覆盖包 187 项测试、全局汇总 195 项和隔离生命周期 10 项均零失败。J6M 已在独立
-ARM64 chroot 原生构建并部署 release `20260907_141331`，其独立 `current` 已通过静态健康检查。
-部署后原/新导航均停止，11311 无监听，`MOTION_ENABLED=false`、`FOD_MOTION_ENABLED=false`，
-没有复制运动授权标记、发送目标、发送非零速度或做实车移动测试。详见
-`NAVIGATION_OPTIMIZATION_20260907.md`；一键启停以 README 顶部命令为准。
+## 2026-12-03 CMD1002 制动保留任务
 
-2026-09-06 19:36 最新：已修复已知地图 localizer 在人工初值附近被 5 m 粗 ICP 拉入
-重复走廊错误极值并持续 LOST 的问题；改为 0.50 m 局部精 ICP 优先，原粗到精路径仅作
-质量门失败后的回退。J6M current 已部署为 20260906_190656，实机进程和运行参数归属已
-核对。操作员在冷启动后重新设置真实初值，当前 LOCALIZED、Qt 地图 READY，无活动目标，
-最终指令与双轮反馈为零。固定同一人工初值完成 5 个完整组、每组 12 次重定位，5/5 组
-均满足两轴绝对偏差 P75 <= 0.05 m。按追加试验前固定的最差轴最小规则，第4组最佳：
-X/Y P75=0.01442/0.02330 m；全部60次合并 P75=0.01289/0.03592 m。该结果只证明
-重复定位一致性，没有外部真值，不能写成绝对地图坐标精度。操作员说明此前压力试验期间
-有人走动，那两组数据不纳入完整组；另有一次旧24秒窗口内中止尝试，也未拼接进完整组。
-详见 `FAST_LIO_REPEATABILITY_20260906.md`。本轮未发送导航目标或非零速度，主运动门
-true、FOD=false 和既有授权标记保持不变。
+发给 FOD-102 的 CMD1002 立即输出零速，保留当前任务进度、GPS 目标和全部待执行航点。
+CMD1001 继续当前任务。同一 missionId 的补充路线保留并排队。制动期间收到另一个
+missionId 的有效完整引导路线时自动接管，包括全 go 路线，无需 CMD1001。旧任务进度
+及未走路线留档，新任务依次执行各航点。CMD1008 心跳在 DATA[0].BRAKE 用布尔值表示
+当前远端制动状态，STATUS 继续表示任务进度。next 只放行已到达的中间 stop。
 
-2026-09-06 17:12 Qt崩溃后重启最新：用户要求再次实验，已通过候选统一入口带原静态地图
-完整冷重启，退出码0、997项检查及runtime健康检查通过。候选服务active/MainPID=1261687，
-Qt PID=1266732且未再出现Ogre断言，原版inactive；J6M进程仍来自release
-20260906_152402。地图READY，操作员已在新会话设置真实初值，最新LOCALIZED，overlap=0.9846、
-RMSE=0.1786、inliers=4339；不要再要求重复本次初值。主运动true、FOD=false、1.60上限和
-已有授权保留。本轮用户在Qt先发起28.00 m²批次任务；因其与初值提交时序交叠，助手只调用
-`/coverage/set_paused=true`作短暂停车核对，确认指令/轮速归零。随后操作员从Qt新建了不同的
-61.49 m²计划9f6498e3，非旧任务倒退；17:12实测其TRANSITING、5/6段、进度66.21%，车辆
-正在执行，不能沿用此前零速状态。助手未发送初值、目标或非零速度。本轮没有改业务代码、
-构建或部署；第二条CenterPoint仍为候选观察，未接入正式导航控制。详见
-FULL_PROJECT_START_20260906.md 的17:12追加记录。
+## 2026-11-27 路线内 stop 到点放行与 Qt 实时界面（最新）
 
-2026-09-06 16:34 完整重启最新：用户暂停第二条链路开发后，单独要求重启整个程序。
-已通过候选统一 restart 入口带原静态地图完整冷重启，退出码0、运行态检查通过。
-候选 active/MainPID=1131832，Qt PID=1136854，原版 inactive；原生双模型 BPU 新PID=46646，
-J6M current 仍20260906_152402。现场已在新会话设置初值，最新 LOCALIZED，overlap=0.9998、
-RMSE=0.1704、inliers=4462；不要再次要求本次已完成的初值。地图READY，20秒最终指令与两轮
-反馈全零、faults=[]、末次无导航目标。主运动true、FOD=false、1.60上限和已有授权保留。
-本次场景FCOS RGB-D约13.10 Hz、CenterPoint约4.99 Hz；这不是此前多框瓶颈的修复或性能保证。
-第二条导航接入及Qt三维框开发仍暂停，CenterPoint仍候选观察、检测为0框。本轮未改业务代码、
-构建或部署，未由助手发送初值/目标/非零速度。详见 FULL_PROJECT_START_20260906.md 的重启追加记录。
+用户确认 `P1(go) → P2(stop) → P3(go) → P4(stop)` 是同一条路线。有效且明确发给
+FOD-102 的含 stop 路线接收后启动引导，按数组顺序前往全部航点。P1 到达后自动去 P2；
+P2 到达后停车，收到同一 missionId 的 next 才去 P3，再自动去 P4 停车。中间 stop
+必须等同编号 next，补充的同编号路线只排队。末点 stop 到达即完成当前路线，已排队或
+随后收到的路线直接执行，不需要 next。提前或错编号的 next 不放行，放行时不重发已到达点。
+全 go/末点 park 路线没有活动引导且不在等待新路线时由 Qt 点击启动。独立无坐标 stop 仍立即暂停，由
+CMD1001/resume 恢复。运行中的同编号路线继续排队，不同编号按既有规则切换。
+Qt 重新打开后，远程页只提供本次打开之后收到的最新路线和最新 FOD 组供选择，
+持续显示正在执行或到点等待的任务进度。历史报文及执行记录留档，重启不重新执行。
+本节取代下方“收到 stop 先在当前位置暂停”“只允许末点 stop”及旧缓存界面展示的规则。
 
-2026-09-06 15:53 完整启动最新：用户明确要求启动完整项目，并确认MID360已接线供电；
-链路已恢复，经候选统一入口带原静态地图启动成功。候选服务active，MainPID=919104，
-Qt PID=927465，原版inactive，J6M current仍20260906_152402。地图READY，当前本次冷启动
-仍WAITING_INITIAL_POSE，未由助手发送初值/目标/非零速度。20秒最终指令/轮速全零，faults=[]。
-主运动运行态true、上限1.60、FOD=false，已有授权保留。FCOS RGB-D、CenterPoint和原正式后端
-均运行，J6M原生BPU服务PID=10033；真实MID360去畸变点云约10 Hz、CenterPoint约5 Hz。
-全栈多框场景下FCOS有效深度输出只有约1.7–2.4 Hz，源帧龄接近0.35 s导致大量过期丢弃；
-不能用下方独立测试10–14 Hz代表当前完整项目性能。CenterPoint仍仅候选观察，精度未验收。
-本次只启动与被动检查，没有改业务代码/配置、构建或部署。项目保持运行，详见
-FULL_PROJECT_START_20260906.md。本条取代下方“网口未接/全部停止”的历史交付状态。
+## 2026-11-27 引导运行中的 missionId 排队与切换（最新）
 
-2026-09-06 双感知接入最新：用户已确认 ZED 左目相对 MID360 前0.42 m、右0.14 m、等高，
-光轴水平向下41°，无偏航/侧倾。先完成 GitHub 修改前备份分支和标签（e0cbf76），
-本地 runtime/backups/before_dual_perception_20260906 保留独立解压副本、归档和 bundle；
-2531个文件校验一致。已部署新 J6M ROS current=20260906_152402，新增 FCOS RGB-D 与
-CenterPoint ROS 包、独立双模型常驻服务。候选 BPU_PERCEPTION_ENABLED=true，随下次正常
-UI 启动伴随链路。主运动 true、FOD=false、1.60上限和已有授权标记保留。
-真实 QUALITY 深度+Qt+合成 CenterPoint 并行实测 FCOS约10–14 Hz；997项测试通过。
-MID360现场网口无载波、不可达，真实点云验收未完成，不能把263帧合成ROS数据写成MID360实测。
-CenterPoint仅候选观察；发现旧TEB自定义障碍物保留旧帧及TF失败单位变换问题，本版明确拒绝
-开启学习型障碍物控制入口。COCO/nuScenes不是五材质垃圾模型，正式后端未替换，未验收GPU节省。
-本轮没有启动完整导航、发送初值/目标/速度；最后相机、Qt、远端测试节点和私有BPU服务均退出，
-原版/候选导航服务均inactive，无当前运行态LOCALIZED/watchdog结论。详见 DUAL_PERCEPTION_20260906.md。
-此记录优先于下方历史存活状态，不自动重启导航，也不删除或重新索取已完成的历史主运动授权。
+用户要求：引导任务运行中收到新的完整路线，同一 missionId 按接收顺序排队，必须执行完
+当前路线的所有点再执行下一条；不同 missionId 立即取消当前路线和旧待执行队列，清除
+旧 GPS 保留路线，从当前位置执行新路线。运行中接收新路线不再因末尾 stop 先暂停，
+也不再要求为该更新额外发送 next；后续 next 只确认已接入路线，不重复下发。
+本规则覆盖单点 stop 引导及多点 go/stop/park 路由，自动更新须明确 FOD-102 和 missionId。
+没有活动引导时保留首次启动规则：stop 路线暂停保存，匹配 next 或点击路由启动；
+普通 go/park 路由保存后点击。独立 controlPoints/无坐标 stop 仍立即暂停。
+CMD1001/resume 恢复当前任务与待执行队列。取消、人工目标接管、失败和重启不续发队列；
+历史/重复消息不补执行。FOD 点仍仅保存等待点击回收，不参与本次引导替换。
+这项修改不清除底盘硬件/遥控器急停，不开启清扫或回收机构。
+此节替代下方“每次收到 stop 坐标都暂停、每次 next 都替换旧路线”的运行中行为；
+首次启动的既有 stop/next 行为保留。具体说明与测试入口见 FOD_PLATFORM_LINK.txt。
 
-2026-09-06 12:39 最新：本轮 FCOS 性能优化已部署到 J6M 私有实验，候选 Qt 已构建。
-旧桥 0.5 Hz 改为默认上限 30 Hz、模型常驻；独立 15 Hz 相机实测 14.90 Hz，
-30 Hz RGB 相机实测 28.22 Hz、结果源帧年龄均值 84.57 ms。正常导航相机仍为 15 Hz，
-不能把独立 depth=NONE 测试写成完整导航性能验收。详见 `FCOS_PERFORMANCE_20260906.md`。
-本轮进入时两导航服务已 inactive、J6M 刚重启，旧 BPU 已停止；仅启动隔离相机/Qt 测试，
-现测试全部正常退出，两导航服务仍 inactive，BPU ratio=0。没有启动导航、发送初值/目标/
-非零速度或恢复旧目标。保留主运动配置 true、FOD=false、1.60 上限和既有授权标记；
-没有当前运行态 watchdog/LOCALIZED 结论。候选 J6M current 仍为 20260905_160700。
-J6M 墙钟重启后回到 2025-06-26，后续完整启动使用现有同步流程；本轮测量不依赖板端墙钟。
-下方“主链/BPU 存活”是此前会话历史，不能据其自动恢复导航或要求重复本次未启动会话的初值。
+## 2026-11-26 多点 go → stop 与 next
 
-本轮后续最新：已收到现场初始位姿，实测 LOCALIZED（overlap=0.9994、RMSE=0.1732、
-inliers=5156）。主运动门仍 true、BPU tmux 存活；不要再要求重复设置本次已经完成的初值。
-助手未发送任何目标或非零速度；实际移动导航/高速制动仍未由助手验收。
+用户确认支持 normal waypoints 的 go → go → stop（也可一个 go 后接 stop）：
+收到后暂停并保存完整顺序；同一 missionId 的 next 清除旧任务后按全部点的原顺序
+执行，在末尾 stop 坐标停车，不启动回收。只前往最后一点的语义仅适用于单点 stop。
+多点路线也可在 Qt 点击启动路由；普通 go/park 路由仍保存后点击。中间 stop 暂不支持，
+不推测多段放行语义。重复 next 不重复发点，更新路线以完整坐标/动作序列区分，
+即使末点相同也使用最新路线；重启不补执行历史消息。此节补充下方单点引导规则。
 
-2026-09-06 00:13 最新：主运动授权已完成统一冷重启并实际生效，watchdog motion_enabled=true、
-最终线速上限 1.60、超时 0.25 秒，FOD=false。完整 runtime 返回 0，原版 inactive。
-候选服务 MainPID=577140，Qt PID=584969，BPU 持续会话 qt_20260906_001122_676676。
-10 秒检查最终指令/轮速全零、无保留目标；现为 WAITING_INITIAL_POSE，必须由操作员在
-新 Qt 重新标真实位姿。没有自动发目标/恢复旧目标/助手实车移动测试。用户要求删除安全逻辑，
-未删除任何避障、定位门、急停或失联保护；已落实其主运动授权诉求。
-现场封闭净空/人员清场/实体急停可用已由用户明确确认，不再重复此前不等价的遥控状态位要求。
-当前交付状态不再是 false，后续不得把下方历史静止阶段误当现状。详见
-`MOTION_AUTHORIZATION_20260906.md`，该记录包含实测证据、诊断探针误报修正及未验证场景。
+## 2026-11-26 点击启动自动解除远端暂停
 
-2026-09-06 00:04：用户再次明确要求开启主运动授权，并已回复确认测试区封闭净空、
-人员远离车辆且实体急停有效；这是 README“安全启用运动”中的封闭测试区路径，
-没有声称车辆架空。此前仅凭 gamepad_emergency=false 判断遥控停车不可用不成立，
-不要再让用户重复该不等价按键检查。只开启主运动门，不开启 FOD、不恢复旧目标、不发非零速度。
-00:02:33 起 12 秒预检定位全部 LOCALIZED，最终指令和两轮全零、归属唯一、faults=[]。
-已通过现有授权入口生成候选专属 motion_authorized.ok，config 主门改 true、最终线速
-上限由 1.70 收紧至用户上限 1.60；NAV 默认 0.80 和 FOD=false 未改。正在统一带原地图
-冷重启使参数生效；本条只记录配置和授权，不能据此声称运行态已经 true 或实车导航已验收。
-原始配置备份 validation/motion_enable_config_before_20260906.env。保留全部安全保护。
+用户取消启动新目标前另用命令行解除暂停的要求。Qt 发送新 GPS 目标、点击启动路由或
+分组任务时，自动清除旧保留路线并解除已有远端暂停，只执行本次选择的目标。
+显式启动或新 MISSION 接管时可自动解除；普通 stop 和 CMD1002 暂停并保留进度。
+普通 go/FOD 消息仍保存后点击执行，重启不补执行历史命令。
+这项调整不清除底盘上报的硬件急停。
 
-23:45 最新：用户已明确确认在测试区、遥控器停车，要求最高 1.6 m/s；不要再将
-测试区域、速度要求和停车方式写成未提供。尚未取得遥控停车键触发的实测反馈，
-也没有完成当前现场的制动/失联停车验证或架空条件确认，不能虚构授权标记。
-本轮只在验证 candidate master 归属后取消活动 move_base 目标并设置 navigation_pause=true，
-服务返回 `move_base goal canceled and retained`（保留的目标不可未经确认恢复执行）。
-没有创建 motion_authorized.ok、没有修改速度配置、没有删除看门狗、没有改动两个 false
-运动门、没有发送非零速度或目标。23:43:55 起 25 秒只读检查：500 次定位均 LOCALIZED，
-MID360/IMU/LD19/融合 scan/ZED 持续更新，1232 条最终指令和两轮反馈全零，faults=[]；
-证据 `validation/motion_preflight_20260905_2344.json`。另 25 秒急停断言订阅未收到任一
-急停字段 true（timeout 124），这不证明急停故障，也不证明其有效，需现场按键配合。
-ControllerMonitor 未更新不单独判故障：源码明确其为固件可选广播，四项必需 CAN 状态
-仍新鲜。候选导航/Qt 保持运行、原版 inactive；BPU 独立 tmux 同一会话已达 639 秒/312 帧。
+## 2026-11-26 ROUTE_GUIDANCE stop/next 现场明确语义
 
-23:35 最新：用户要求启动车辆测试，并提出删除看门狗/设置 true。尚缺测试区域、
-最高速度和实体急停确认；未删除看门狗、未改变两个运动门。实时定位 LOCALIZED，
-已有活动导航目标，上游曾请求约 0.70 m/s，最终 watchdog 因 motion=false 输出零。
-不得未经现场条件确认直接放行旧目标。BPU 旧桥 361402 退出码 137，无正常退出记录，
-不能确定强制终止来源；非十分钟到期。已在隔离环境中启动独立 tmux 后台会话恢复，
-私有 socket=`runtime/run/bpu_preview.tmux.sock`，session=`j6m-bpu-preview`；
-当前 BPU 会话 `qt_20260905_233426_560948`，不依赖本轮临时终端。没有修改系统服务。
-停止仍用实验 `start_qt_bridge.sh --stop`，不要删除私有 socket 或杀未知进程。
+本车是 102 回收车，协议标识 FOD-102。用户明确要求 next 前往最新 stop 消息的
+引导坐标，而不是只恢复旧目标：单点 waypoints action=stop 立即暂停并保存该点；
+同一 missionId 的 type=next 清除旧保留路线后放行，仅发送最新保存的 stop 坐标。
+经原 GPS 接口规划及到点停车，不开启回收机构。旧 CMD1001/resume 的恢复原任务语义保留。
+重复消息不重复下发，节点重启不自动执行旧控制命令。
+2026-11-26 用户随后明确取消“测试消息只通信”规则：COMM-TEST-/LOCAL-LINK-CHECK-
+前缀，以及正文/外层/AMQP 头中的 testOnly/TEST_ONLY/test_only 标记不再阻止处理；
+新收到的此类消息与普通消息一致，stop/next 执行，go 路由/FOD 点仍保存后由用户点击。
+此要求替代本文及历史说明中的测试消息不执行规定；不补执行已消费的历史消息，
+不启用离车演示环境的 remote_control=false。未匹配最新 stop 的 next 明确报错，不恢复旧路线。
+桌面参考为《FOD现场验证流程（1118）(2).docx》，当前说明见 FOD_PLATFORM_LINK.txt。
+本次仅完成上述现场引导与启停适配，不能宣称文档中的自动引导请求、紧急撤离、充电等
+未接入业务全部已实现。开发及隔离验证不授权代发现场行驶目标。
 
-23:21 最新：用户再次要求关闭当前 Qt 后带静态地图重启，已统一完整冷重启并恢复持续 BPU。
-地图仍为 `map_20260829_221335_gimp_cleaned`，Qt 地图 READY、实际框图更新；
-20 秒静止检查命令/轮速全零，等待新的初始位姿，两个运动门 false，原版 inactive。
-当前运行会话和证据见 `STATIC_QT_RESTART_20260905.md`；本轮没有代码或导航 release 变更。
+## Project
 
-22:42 最新：用户明确要求 BPU 一直运行，不要十分钟演示。已查明旧桥 `time_limit`
-正常退出，改为导航伴随无参数默认持续模式，同时处理板端 660 秒截止；保留超时、
-帧龄、限频、资源余量和独占保护。当前持续桥运行，同一进程已实测超过 696 秒/340 帧，
-跨过两处截止，55 秒静止检查零速/无故障，详见
-`CONTINUOUS_BPU_20260905.md`。下方 600 秒描述只适用于显式限时演示。
-没有重启完整导航或切换正式后端；原版仍停止、两个运动门 false。
-只写候选/私有实验，无系统服务变更。相机朝向/局部位姿较 22:06 变化，已询问现场
-是否人工挪动；最近两段检查输出/轮速均零，不据此宣称全程无移动。
-用户随后回复“是有变化”，记录现场变化，不解释为允许发送运动目标。
+This repository is a ROS workspace for the Autolabor robot navigation setup.
 
-22:08 最新接续：用户后续明确要求“你帮我启动”，已授权保持静止的完整导航启动，
-不是运动授权。21:44 的完整栈和 21:50 的 BPU 伴随运行均完成零速短测；
-最新又要求综合页直接显示 BPU，因此仅修改候选 Qt 的综合页显示源，构建和 Qt 测试通过，
-已统一停止旧实例、冷启动新 Qt 并确认综合页实际 BPU 框图。22:06 起 20 秒实测速度命令/
-轮速全零，地图 READY、等待初始位姿；候选导航运行，原版 inactive。实验桥约 22:16 到期。
-实际最新状态、证据和伴随桥接入口以
-`FULL_NAV_BPU_OVERVIEW_20260905.md` 及 `validation/overview_bpu_*` 为准。
-这条更新取代下方“全部停止/不得自动重启”的历史交付状态；仍不授权运动、猜测初始位姿
-或放开两个 false 运动门。18:22 的轮速脉冲根因、全局定位稳定性仍未查明。
-FCOS 仅显示，未替代正式 YOLO/五材质后端，未验证 GPU 节省量；BPU 伴随预览最长 600 秒。
+Important local path:
 
-21:16 最新补充：用户要求 BPU 与导航 Qt 一起显示。候选 Qt 新增独立预览页，
-通过私有相机 master 的真实显示/隐藏停算/恢复/桥接停止留图验证，135 帧 BPU 结果。
-当前相机、Qt、桥接和 BPU worker 均停止；两个完整导航栈仍停止。源码/Qt 本机构建已更新，
-正式后端和 J6M 导航 release 未改。详见 `experiments/j6m_bpu_20260905/QT_PREVIEW_RESULTS.md`。
-正常导航并行运行、原模型 BPU 量化与 GPU 节省量未验收，不自动恢复运动或完整栈。
-开工时主机资源未饱和；用户反馈卡顿来源尚未确认，不得擅自重启 ToDesk/修改系统服务。
+- Workspace root: `/home/robot/robot_ws`
+- GitHub remote: `git@github.com:Doribelove/autolabor-robot-nav.git`
+- Main branch: `main`
 
-本副本为 `/home/slam/robot_j6m_ws_optimized_20260905`，当前交付状态见
-`OPTIMIZATION_REPORT.md`。下方从原项目继承的历史描述不授权改动原目录。
-所有修改、日志和构建仅在副本及 J6M `/map/robot_j6m_optimized_20260905` 中进行；
-本机运行统一经 `scripts/optimized.sh` 隔离入口。不得为消除权限错误解除只读隔离。
-原版与候选版不能并行控制底盘。运动区域、速度和急停尚待用户确认，不能复制旧运动授权标记。
-不得把回放、单元测试或相机静态测试写成实车导航验收。
-用户最新明确要求“不要移动，可以启动导航，MID360 已启动”。16:59 已通过隔离入口启动
-候选完整栈，双运动放行 false、地图 READY；原版 inactive。17:08:57 起 Qt 操作员
-已提交初始位姿，costmap 开始发布。17:11 能进入 LOCALIZED，但 30 秒窗口仍有
-DEGRADED/ALIGNING；RMSE 接近 0.35 m 门限，不能宣称定位稳定。详情及实测 JSON 见报告。
-18:22 后状态更新：静止续测检测到 4 次左轮 ±0.01237 m/s 反馈，命令均为零，
-已通过统一入口停止双机栈；原版也停止。相机画面有近距离白色遮挡、深度有效比例低。
-在现场确认车辆静止、轮速脉冲来源与相机遮挡之前，不得自动重启。
-新增相机内参别名修复已本机构建并通过 949 项测试，但未做修复后实机启动，J6M 发布未变。
-最新状态和证据见 `STATIONARY_FOLLOWUP_20260905.md`。不得猜测初始位姿、发送目标或恢复运动放行。
-用户随后确认“完全静止”，但轮速反馈来源和相机遮挡未查清，不自动重启完整栈。
-用户已授权把神经网络推理迁至 J6M BPU、释放 NVIDIA GPU；ZED SDK/深度仍留 NVIDIA。
-19:27 BPU 实验阶段结果见 `experiments/j6m_bpu_20260905/RESULTS.md`：
-参考 FCOS 实机离线运行成功，原模型三份 ONNX 导出及 30 项浮点对照通过；
-没有生产切换、实时跨机适配或 GPU A/B，缺 x86 OpenExplorer 量化编译环境。
-实验只写独立实验目录，原/候选导航均停止，默认后端和两端导航 release 未变。
+## Required Development Constraints
 
-# 原项目继承的工作约束
+- Before development, read and follow [DEVELOPMENT_CONSTRAINTS.md](DEVELOPMENT_CONSTRAINTS.md).
+- 在本地项目规则范围内，用户最新明确需求具有最高优先级，高于本文件、开发约束文件及其他项目文档；以启动完整导航项目、实现用户指定运行方式为优先目标。
+- 用户明确要求删除、关闭、调整或绕过已有检查、门控、保护及相关控制逻辑时，允许并应按要求实施，不以旧约束或原流程已验收为由拒绝，也不对已有授权重复确认。
+- 用户已确认原有硬件导航，尤其是 GNSS 启动整体流程，完成反复测试和验收；用户未要求改变的部分默认保持兼容。
+- 禁止自行增加或扩大影响原导航的安全门、运动门、多重检查、看门狗、强制依赖和运行干预；避免无关冗余设计及多余验证。具体边界和后续明确需求的处理方式以约束文件为准。
+- 历史交接记录中的旧待验收事项和一般性加固建议，不构成重新验收原导航或叠加上述机制的依据。
+- 用户已授予完成所交办项目任务所需的完整开发操作权限；按约束文件第 0、7 节自主推进，不对已有授权反复确认。项目内用户需求优先的约定不替代执行环境实际授予的权限。
 
-本文件适用于 `/home/slam/robot_j6m_ws` 整个目录树。进入子目录工作时也必须遵守。
+## Git Workflow
 
-## 信息源与优先级
+- Do not commit generated ROS build outputs:
+  - `build/`
+  - `devel/`
+  - `install/`
+  - `log/`
+- Do not commit rosbag recordings:
+  - `*.bag`
+  - `*.bag.active`
+- The initial project import commit is `a4f7490 Initial robot workspace import`.
+- The project is hosted at `Doribelove/autolabor-robot-nav`.
+- HTTPS push previously failed with GitHub `403 Permission denied`.
+- An SSH key was generated at `/home/robot/.ssh/id_ed25519`.
+- The SSH key is authenticated with GitHub. Its public key is in:
+  - `/home/robot/.ssh/id_ed25519.pub`
 
-开始任何修改前，至少阅读：
+## Submodules
 
-1. 本文件；
-2. `README.md`；
-3. 与任务有关时再读 `docs/ARCHITECTURE.md`、`docs/HANDOFF.md` 和对应脚本。
+Several third-party packages under `src/` are nested Git repositories and are tracked as submodules through `.gitmodules`.
 
-`/home/slam/AGENTS.md` 要求读取的全局交接文档记录的是更早期的
-`/home/slam/robot_ws` 迁移状态，其中旧网络拓扑、旧设备归属和“尚未完成”结论可能
-已经过时。发生冲突时，本项目当前的 `AGENTS.md`、`README.md`、
-`config/dual_host.env`、实际脚本和实时只读检查优先。
-
-本项目是室内 J6M 双机版本；`/home/slam/robot_ws` 继续承担机场 GPS 模式。不要用
-旧工作区的一体化脚本启动本项目，也不要顺手修改、同步或清理旧工作区。
-
-## 源码和工作区保护
-
-- 工作树可能包含用户已有的 tracked、untracked 和子模块修改。先运行
-  `git status --short`，只改任务直接涉及的文件，保留所有无关变化。
-- 未经明确要求，不得执行 `git reset`、`git checkout --`、`git clean`、提交、推送、
-  删除地图/rosbag/日志/发布版本或重写用户配置。
-- 不得刷写 J6M 的 ACORE、MCU、boot、system、整盘镜像或机器人固件。
-- 不要把 `/home/slam/robot_ws` 或 J6M 上的无 Git 源码副本当作本项目权威源码；权威
-  开发目录是 `/home/slam/robot_j6m_ws`。
-- 不要为了抢占串口或 ROS 节点而使用宽泛的 `pkill`/`killall`。项目脚本只停止具有
-  PID、运行令牌或严格工作区来源证据的进程；无法证明归属时应报告并停止操作。
-
-## 双机职责和 ROS 拓扑
-
-NVIDIA 本机负责：
-
-- MID360 物理网口驱动；
-- USB-CAN/M2、前后 LD19；
-- ZED、CUDA、YOLO11、Qt/RViz；
-- `/cmd_vel` 最终看门狗。
-
-J6M 负责：
-
-- ROS master；
-- Livox topic relay、FAST-LIO、已知地图 ICP 定位；
-- MID360/LD19 避障融合、map_server、move_base + TEB；
-- FOD 安全仲裁。
-
-两端是两个独立进程环境，但加入同一 ROS1 图：
-
-```text
-J6M:    ROS_MASTER_URI=http://192.168.10.100:11311
-        ROS_IP=192.168.10.100
-NVIDIA: ROS_MASTER_URI=http://192.168.10.100:11311
-        ROS_IP=192.168.10.50
-```
-
-不得设置 `ROS_HOSTNAME`。ROS1 节点通信使用动态 TCP 端口，两端必须双向可达，不能
-只验证 11311。不要默认跨机发送 ZED 未压缩图像、深度图或完整视觉点云；跨机 topic
-应维持现有最小数据链。
-
-节点运行位置由两端不同的启动入口决定，不是由 ROS 自动调度：
-
-- NVIDIA：`scripts/nvidia_gateway.sh` / `nvidia_gateway.launch`；
-- J6M：远程 `deploy/j6m/start.sh` 最终执行已安装的 `j6m_stack.sh` 和
-  `j6m_fastlio_navigation.launch`；
-- `scripts/start_dual_host.sh` 通过 SSH 启动 J6M，再启动 NVIDIA 端，并由用户级
-  `autolabor-dual-host.service` 托管完整进程树。
-
-## 本机编译与 J6M 部署是两套产物
-
-严禁假定本机 `devel` 会自动出现在 J6M。
-
-### NVIDIA 本机产物
-
-`./scripts/build_workspace.sh` 在 NVIDIA 本机执行 `catkin_make`，产物位于本项目的
-`build/` 和 `devel/`。`scripts/setup_env.sh` 加载本机 `devel/setup.bash`，因此本机
-节点使用本机产物。
-
-### J6M 产物
-
-`./scripts/deploy_j6m.sh` 执行另一条独立部署链：
-
-1. 通过 `rsync` 只发送选定源码，明确排除本机 `build`、`devel`、`install`；
-2. 通过 SSH 在 J6M 的 Ubuntu 20.04 ARM64 chroot 内原生执行
-   `catkin_make install`；
-3. 生成 `/map/autolabor_runtime/rootfs/opt/autolabor/dual_host/releases/<时间戳>/install`；
-4. 完成 `rospack`、共享库和 launch 检查后，原子切换
-   `/opt/autolabor/dual_host/current` 符号链接；
-5. J6M 启动时依次加载 `/opt/ros/noetic`、基础
-   `/opt/autolabor/ros/install` 和项目版本 `/opt/autolabor/dual_host/current`。
-
-不要复制 NVIDIA 的 `devel` 或本机 ELF 到 J6M，也不要让 J6M 直接运行源码目录中的
-未安装脚本。J6M 使用版本化 catkin install 空间，回滚只允许在停止主链后通过
-J6M 上的 `/map/autolabor_runtime/dual_host/bin/rollback.sh` 切换 `current`。
-
-当前 `deploy_j6m.sh` 只同步并编译其 `paths` 和
-`CATKIN_WHITELIST_PACKAGES` 中的包，主要包括：
-
-```text
-conventional
-teb_local_planner
-fast_lio
-fast_lio_localization
-robot_bringup
-autolabor_dual_lidar
-autolabor_fod_control
-autolabor_dual_host
-```
-
-`livox_ros_driver2` 等当前来自 J6M 基础
-`/opt/autolabor/ros/install`。若修改了不在部署白名单中的包，不得声称普通
-`deploy_j6m.sh` 已让修改在 J6M 生效；应先核对依赖，再明确扩展同步路径和白名单，
-或按用户授权更新基础 install。自定义消息有变化时必须保证两端消息定义和 MD5 一致。
-
-### 修改后的选择
-
-- 只影响 NVIDIA 节点：本机重新构建、相关测试、完整冷重启；通常无需部署 J6M。
-- 影响 J6M 节点、J6M launch/config 或两端共享包：停止双机栈，本机构建和静态检查，
-  执行 `deploy_j6m.sh`，同步时间，再完整冷启动。
-- 同一个包在两端都有节点：本机 `devel` 和 J6M 版本化 `install` 都必须更新。
-- 静态地图不是程序发布物；使用现有 `sync_static_map.sh` 或带 `--map-set` 的一键启动
-  同步，不要塞进程序 release。
-
-推荐发布流程均在 NVIDIA 执行：
+When cloning this project elsewhere, use:
 
 ```bash
-./scripts/start_dual_host.sh --stop
-./scripts/build_workspace.sh
-./scripts/health_check.sh --static
-./scripts/deploy_j6m.sh
-./scripts/sync_j6m_time.sh
+git clone --recurse-submodules git@github.com:Doribelove/autolabor-robot-nav.git
 ```
 
-部署属于外部状态修改；若用户只要求解释、审查或诊断，不要擅自部署。
-
-## 网络与设备身份
-
-当前固定拓扑：
-
-```text
-MID360 192.168.1.112
-  ↕
-NVIDIA WCH USB Ethernet 192.168.1.50
-
-J6M eth0 192.168.10.100
-  ↕ 交换机
-NVIDIA ASIX USB Ethernet 192.168.10.50
-
-NVIDIA wlan0：互联网默认路由
-```
-
-NVIDIA USB 网卡的 `eth0/eth1/eth2` 名称会在重启后变化，绝不能把接口名当作硬件身份：
-
-```text
-6C:1F:F7:C4:96:B8  ASIX -> 交换机/J6M
-50:54:7B:E3:C9:10  WCH  -> MID360
-```
-
-- 使用 `scripts/load_config.sh` 的硬件身份解析结果；永久 MAC 未命中时，只允许用
-  `config/dual_host.env` 中同时配置且唯一匹配的 USB VID:PID + serial 兜底。不得仅凭
-  VID:PID、驱动名或现存 `ethN` 自动认领网卡。
-- 正常启动会在任何 J6M 远程停机前调用 `scripts/network_prepare.sh`，恢复
-  NetworkManager 托管、修正 profile、等待载波/地址/两端可达；不要把这个顺序改回
-  “先远程 stop，后修网络”。同步停机后还必须再次复检网络。
-- NetworkManager 持久 profile 应绑定永久 MAC、`connection.autoconnect=yes`，并让
-  `connection.interface-name` 保持为空。空接口名是预期状态，不要“修复”为某个
-  易变的 `ethN`；激活时可以临时传入当前 `ifname`。
-- 两个机器人有线接口必须位于不同 `/24`，且不得接管 Wi-Fi 默认路由。
-- J6M 固定地址由厂商硬件持久配置 `hrut_ipfull` 保存；不要依赖易失 overlay 中的
-  `/etc` 网络文件，也不要未经确认删除 J6M 默认路由。
-- `scripts/network_check.sh` 同时检查 J6M 和 MID360。若它失败，要逐项区分是哪条链路，
-  不得把 MID360 未供电误报成 J6M 网络仍故障。
-
-首次网络配置只在两端设备均已接线供电且用户授权时执行：
+If already cloned, initialize submodules with:
 
 ```bash
-sudo ./scripts/configure_network.sh --apply
-./scripts/network_check.sh
+git submodule update --init --recursive
 ```
 
-常用只读诊断：
+Submodule remote convention:
+
+- Keep public upstream clone URLs in `.gitmodules`.
+- For a locally maintained fork, use `origin` for the writable fork and `upstream` for the original project.
+- Push submodule commits before committing or pushing the parent repository's gitlink update.
+
+Recommended per-clone safety settings:
 
 ```bash
-ip -br address
-ip route
-nmcli -t -f NAME,TYPE,DEVICE connection show
-./scripts/network_check.sh
+git config fetch.recurseSubmodules on-demand
+git config push.recurseSubmodules check
+git config status.submoduleSummary true
+git config diff.submodule log
 ```
 
-J6M 重启后时钟可能失效；网络恢复后运行 `scripts/sync_j6m_time.sh`。不要把错误时间
-引起的启动拒绝误判为编译或 ROS 故障。
+## Common Commands
 
-## 串口规则
-
-不要猜测 `/dev/ttyUSBn`：
-
-- J6M 串口控制台：
-  `/dev/serial/by-path/platform-3610000.xhci-usb-0:4.1.1:1.2-port0`，`921600` baud；
-- CAN：`/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_B400CG51-if00-port0`；
-- 前后 LD19：`/dev/autolabor/lidar_front`、`/dev/autolabor/lidar_rear`，由稳定物理 USB
-  路径产生；改变插口后必须重新做逐个拔插确认。
-
-先运行 `./scripts/discover_devices.sh`，再核对 `config/dual_host.env`。出现
-`IN_USE_BY_PID` 时只报告占用者或安全停止能证明属于本项目的进程，不得杀死未知进程。
-使用 screen 诊断后必须退出并释放串口。
-
-## ZED 相机就绪判定
-
-- ZED 2 视频端 `2b03:f780` 必须以 `5000M` 或更高的 USB 3.x 速率枚举；`480M`
-  是 USB 2.0 降级，不能仅凭 `2b03:f780/f781` 出现在 `lsusb` 就判定正常。
-- 启动或诊断先运行 `./scripts/zed_camera_check.sh --wait 0`。`f780/f781` usbfs 必须对
-  `slam` 可访问；hidraw 是可选内核接口，不得因它未生成而单独拒绝已能被 ZED SDK
-  识别的相机。重启后 usbfs 若遗留为 `root:root 0600`，使用已安装的
-  `autolabor-zed-coldplug.service`，首次安装入口为 `scripts/install_zed_udev.sh`。
-- `/zed2/zed_node` 存活不是相机 ready。必须确认 `/fod_camera/image_raw` 和
-  `/fod_camera/depth_registered` 有新鲜消息；否则检查 `log/nvidia_ui_*/vision.log`。
-- 不要用可能争抢相机的 ZED Explorer/Diagnostic 作为运行栈内健康探针；确需运行时
-  先通过统一入口完整停止双机栈，诊断完再完整冷启动。
-
-## 启停、地图和运行态
-
-正常操作只使用统一入口：
+Check repository state:
 
 ```bash
-./scripts/start_dual_host.sh             # 无图 FAST-LIO 模式
-./scripts/start_dual_host.sh --status
-./scripts/start_dual_host.sh --restart   # 完整冷重启
-./scripts/start_dual_host.sh --stop      # 同步停止并验证残留
+git status --short --branch
+git remote -v
 ```
 
-- 不要只重启 `nvidia_gateway.sh`；Livox 断流而 J6M FAST-LIO 未同步重置曾导致位姿严重
-  发散。修改和故障恢复优先完整冷重启。
-- 手工分端启动仅用于诊断，不能替代一键脚本的地图同步、时间同步和生命周期管理。
-- 静态地图模式使用 `--map-set global_maps/map_sets/latest`。切换地图模式必须冷重启。
-- 静态地图冷启动不会复用历史位姿；必须由操作员根据车辆真实位置发送
-  `/initialpose`，并等 `/fast_lio/localization_status` 为 `LOCALIZED`。不得猜测初值，
-  也不得把 FAST-LIO 健康等同于全局定位成功。
-- `map_server` 只加载二维地图；全局定位由 `fast_lio_localization` 提供
-  `map -> camera_init`，本模式不使用 AMCL。
-- 定位前 Qt/RViz 依靠 `operator_gui.launch` 的
-  `map -> autolabor_map_display_anchor` 静态叶子识别二维地图根帧。该叶子绝不能改成
-  `map -> camera_init/base_link`，也不得据此声称车辆已定位；它仅解决初始位姿前的
-  地图渲染循环依赖。
-- Qt 收到 `/map` 不等于内嵌 RViz 已完成渲染。静态地图启动验收还必须要求
-  `/autolabor_operator_gui/map_display_status` 为 `READY`；保留 MapDisplay 自动重订阅和
-  实际宽、高、分辨率校验，禁止把这项检查降级成仅检查 `/map` 有消息。
-- 静态建图必须从无图模式开始，并确认 MID360、IMU 和要求的固定物理口 LD19 在线；
-  普通 rosbag 录制不会自动生成地图。
-
-日志位置：
-
-```text
-NVIDIA: /home/slam/robot_j6m_ws/log/
-J6M:    /map/autolabor_runtime/logs/dual_host/
-```
-
-## 运动安全与运动门交付状态
-
-本项目的正常交付状态为 `MOTION_ENABLED=true`。诊断、部署、停机或排障过程中可以按需
-临时改为 `false`，但任务结束前必须恢复为 `true`，同步到 J6M，并核对实际运行的
-`nvidia_gateway.launch` 参数也是 `motion_enabled:=true`。除非用户明确要求，禁止把
-`MOTION_ENABLED=false` 作为最终状态遗留。`FOD_MOTION_ENABLED` 是独立功能门，不得因
-恢复主底盘运动门而擅自联动修改。
-
-`runtime/motion_authorized.ok` 是独立的启动安全门：用户已确认车辆架空、人员远离车轮、
-实体急停可用且 CAN 端口已确认后，可以创建并保留；不得在部署、重启或任务收尾时静默
-删除。若现场条件未确认或标记缺失，不得代替用户虚构确认，应先询问用户。
-
-即使主运动门已经恢复，除非用户在当前任务中明确授权运动测试，并且现场同时满足车辆
-架空、人员远离车轮、实体急停可用、CAN 端口逐个确认、速度限制不高于 `0.3 m/s`，否则：
-
-- 不发布导航目标、非零 `/cmd_vel` 或会恢复旧目标执行的控制指令；
-- 不把“启动成功”“`/cmd_vel` 非零”或“定位为 LOCALIZED”当作底盘已经安全执行；
-- 诊断控制链时只允许观察、健康检查和零速验证。
-
-只有用户明确要求撤销运动授权时，才执行：
+Push current main branch:
 
 ```bash
-./scripts/authorize_motion.sh --revoke
+git push -u origin main
 ```
 
-MID360/IMU 缺失、静态定位未完成或退化、CAN 未确认、指令过期、节点所有权异常时，
-现有安全门应保持零速。修改相关代码时必须保留这些 fail-closed 行为，并为安全边界添加
-或更新测试。
+Build ROS workspace:
 
-## J6M chroot 和持久数据
+```bash
+catkin_make
+```
 
-- J6M rootfs：`/map/autolabor_runtime/rootfs`，Ubuntu 20.04 ARM64 用户态，使用 J6M
-  自身内核。
-- `/dev`、`/proc`、`/sys`、`/run`、`/tmp` 及持久配置/地图/日志目录由脚本 bind mount。
-- 不要把地图、日志、FAST-LIO PCD、ROS home 或其他运行数据写进 overlay 根目录；使用
-  `/map/autolabor_runtime/{config,maps,fast_lio,ros-home,logs}` 对应持久目录。
-- 不要直接修改某个历史 release。通过新部署创建新 release，失败时保持 `current`
-  不变；回滚前必须先停止 J6M 主链。
+Source workspace:
 
-## 验证和交付
+```bash
+source devel/setup.bash
+```
 
-根据改动风险选择验证，不能只说“应该可以”：
+## Operating Notes
 
-- Shell 修改至少运行 `bash -n` 和 `git diff --check`；
-- Python/ROS 包运行对应单元测试或 rostest；
-- 通用静态检查使用 `./scripts/health_check.sh --static`；
-- 网络修改使用 `./scripts/health_check.sh --network` 或 `scripts/network_check.sh`，并区分
-  J6M 与 MID360 的结果；
-- 部署后运行 J6M 的
-  `/map/autolabor_runtime/dual_host/bin/health_check.sh`；
-- 主链启动后才运行 `./scripts/health_check.sh --runtime`；
-- 改动两端消息、launch 或控制链时，验证节点实际运行主机、topic 发布者/订阅者、消息
-  MD5、频率、时间新鲜度和双向网络；
-- 未经明确要求不要为验证重启整机、部署、启动实车主链或连接运动授权。
+- Prefer editing source files under `src/`, `scripts/`, and documentation files.
+- Avoid deleting or rewriting user-created data files unless explicitly requested.
+- Before pushing, verify that no `.bag`, `build/`, or `devel/` content is staged.
+- If a new Codex session lacks context, read this `AGENTS.md`, then inspect `git status --short --branch`.
+- For the current GPS navigation development thread, also read `CURRENT_GPS_DEV_HANDOFF.md`.
+- For dual-antenna GNSS operation and complete system startup, read [AGENT_GNSS_ONBOARDING.md](AGENT_GNSS_ONBOARDING.md). It documents the current launch sequence, coordinate/topic contracts, and the distinction between an open Qt console and ready navigation.
+- For the Jetson AGX Orin 64GB / Ubuntu 20.04 migration, read [AGX_MIGRATION_GUIDE.md](AGX_MIGRATION_GUIDE.md) and execute [AGX_CODEX_PROMPT.md](AGX_CODEX_PROMPT.md) on the target host. Restore the packaged working tree, including local changes and submodules, before adapting ARM dependencies.
 
-最终交付必须说明：改了哪些文件、验证了什么、是否部署到 J6M、J6M `current` 指向
-哪个 release，以及仍受哪些离线硬件或安全条件限制。不要把本机构建成功描述成远端
-部署成功，也不要把静态检查描述成实机运行验收。
+## 当前机场地图边界（2026-10-14 现场更正）
+
+用户说明“第二次修改”地图已含 5 米膨胀/预留，明确取消额外车体半径和 1 米余量。
+当前保存地图使用 `airport.boundary_prebuffered=true`、`clearance_m=0`：
+机场通行范围按原地图边界参与 GPS 路径、视觉控制、代价地图及导出，不再额外收缩。
+地图外部及内部禁区仍有效，雷达避障与 1.6×0.8 米实际车体 footprint 保留。
+“地图已含 5 米”来源为用户现场说明，未重新测绘验证；新导入的其他地图不自动沿用。
+发送命名点位前从 `/gps/targets/state` 或当前点名文件按 `name` 核对坐标，
+不能把“最近被接受的导航目标”直接当作用户指定的 pt 点。
+
+2026-10-14 18:30 用户进一步要求：当前 pt5 周围改为半径 **5 米**（替代先前 6 米），
+该范围可通行优先于机场地图障碍限制。已按当时实际 pt5 坐标
+经度 `104.3900293306`、纬度 `30.2980860389`，将圆形区域并入保存的机场通行面，
+通过 `/gps/keepout/command apply` 在线应用并持久化到
+`/home/slam/.config/autolabor/gps_keepout.json`。GPS 路线、视觉地图检查、代价地图与 Qt
+共用此地图；圆外地图边界保留，现场雷达避障保留。此为固定坐标地图修正，
+后续移动 pt5 点名不会自动移动已修正区域，重新导入原始地图时须保留这项用户更正。
+原图备份及应用检查位于 `log/pt5_priority_clear_5m_20261014_183015/`；未发送导航目标
+或执行实车运动验证，不据此保证其他位置的绕行及实时障碍均不会造成停车。
+
+同日 18:33 用户将上述 pt5 范围进一步扩大为 **半径 8 米，优先于地图限制**，
+替代 5 米范围，中心经纬度不变。已在线应用并保存；当前生效半径为 8 米。
+扩大前备份与实际验证见 `log/pt5_priority_clear_8m_20261014_183328/`。
+圆外地图、雷达真实障碍避让及未发送行驶命令的边界沿用上述说明。
+
+2026-10-14 pt2 / pt6 绕行停车修正：预留距离地图的可见图拐点原来仅离边界
+0.12 米，滚动目标可能落入 move_base 已有车体膨胀带，导致 ABORTED。
+GPS 长距离管理器现从现有 global_costmap 的 footprint、footprint_padding 和
+resolution 计算绕行中间点所需距离（本车当前约 1.1103 米）；图边、缓存路径、
+滚动前视与最终段捷径均使用同一距离检查。仅调整选路，不修改地图、目标接受范围、
+视觉运动判据或雷达配置；pt5 半径 8 米更正保留。有效近边端点仍按原地图规则接受。
+56 项相关单元测试及 pt2 / pt6 正反向四条现场几何回放通过；验证与原码备份见
+`log/pt2_keepout_stop_20261014_185125/`。运行中的 Python 节点须重启才加载新源码，
+不能把离线几何回放或在线规划查询当成已经完成实车绕行。
+同日 19:51 已按“启动导航测试夜晚机坪pt2开始”重启加载，运行日志确认绕行距离
+为 1.110 米；启动日志 `log/operator_keepout_fix_night_pt2_20261014_195039/`。
+新建夜晚机坪 pt2 第 1 次记录，未代发车辆目标。
+
+## 连续回收与下一 GPS 目标（2026-10-14 现场修正）
+
+已完成、取消或中止的 GPS 路线不再触发新的相机回收；提前开启回收时等待新接受的
+有效路线，避免在上次返航点附近误启动液压和视觉。10 米下放、最近 FOD 与 0.8 米穿越不变。
+回收行程完成停车后，Qt 可以直接发送下一 GPS 目标：通过
+`/fod_navigation_mode/prepare_gps_goal` 调用 `/gps/long_range/clear_route` 清除旧保留路线，
+恢复 GPS 待命后仅发布本次点击的新目标，不能先恢复旧路线再替换。
+普通 GPS 导航不经过该切换；“取消相机回收 / 恢复导航”仍保留原恢复旧路线的语义。
+新的测试录包口令依旧只授权采集，不授权发送目标、切换控制模式或启动机构。
+
+## 历史清扫执行方式（2026-10-14，已由下方 2026-10-17 规则替代）
+
+用户因远程启动电机短暂转动后停止，明确改为设备按键手动开启电机并保持运行。
+自动回收只控制液压杆：已开启相机回收且距最终 GPS 目标小于 10 米时升出 3 秒，
+沿用现有安装方向放下回收机构；完成、取消、故障或退出时只回收液压杆 3 秒。
+自动任务不得发送电机 on/off/toggle，也不以电机状态回读作为回收就绪条件。
+视觉接管不重复升杆；既有 ACK、动作计时及单次收尾语义保留，不宣称液压实际到位。
+Qt 独立手动启停和底层原协议保留，自动流程不再调用 recovery-start/recovery-stop。
+状态字段 sweep_motor_control=manual；recovery_sweep_ready 只表示液压指令应答和计时完成。
+本项功能变更不授权 Codex 自行启动电机、液压实物测试或发送行驶目标。
+
+## 当前清扫执行方式（2026-10-17 恢复自动联动）
+
+用户明确告知远程启停已恢复可用，要求重新接入自动回收。本节替代上方历史手动常开规则。
+开启相机回收且距活动的最终 GPS 目标小于 10 米时，无论是否可见 FOD，都执行一次
+`sweep_test.py recovery-start --json`：升出液压杆 3 秒，收到 ACK 后立即启动清扫电机，
+电机启动与升杆计时重叠；等待期间 GPS 导航继续。室内直接回收沿用原切换流程启动联动。
+GPS 到达、视觉完成、取消、故障或退出时，对本轮已启动的机构执行一次
+`recovery-stop --json`：停止清扫并紧接着收杆 3 秒。电机已经开启时不重复切换，
+但进入自动回收后同样随本轮任务收尾关闭。视觉接管沿用就绪状态，不重复启停或升杆。
+复用原状态查询、单次切换、ACK、3 秒计时、设备锁及一次收尾；失败不循环重发动作。
+`sweep_motor_control=automatic`；`recovery_sweep_ready` 表示电机开启状态回读及液压 ACK/计时完成，
+不代表杆实际到位。禁用既有 `sweep_enabled` 时状态为 `disabled`。Qt 独立手动操作保留。
+未开启相机回收时仍是普通 GPS 导航；10 米触发、最近单 FOD、6 米深度记忆、0.8 米穿越不变。
+本次修改及隔离仿真不等于实物联动已通过，不授权自行启动车辆或机构做硬件测试。
+
+## 相机回收目标距离（2026-10-17）
+
+用户要求忽略相机深度超过 10 米的 FOD。控制侧统一过滤有效测深中光轴深度或
+相机到目标直线距离大于 10 米的观测，恰好 10 米保留。首次选择、同编号关联及
+GPS 记忆的可见性更新均执行；超距框不能转为无深度像素观测绕过限制。
+深度未知不能首次选择，已锁定近处目标的正常深度空洞仍沿用原像素跟踪。
+仅有远处目标时不触发视觉接管；原 GPS 导航、10 米清扫联动、6 米稳定目标记忆及
+0.8 米穿越不变。此过滤作用于回收控制，YOLO 预览仍可显示远处框。
+
+## FOD 与原 GPS 目标匹配（2026-10-17）
+
+用户明确本次 FOD 只在发送的最终 GPS 目标点 **0.3 米半径**内。本节替代历史
+“模糊 GPS 点周围任取最近 FOD”的目标选择范围，当前 GPS + ZED 集成回收默认执行。
+以检测框中心注册深度、图像源时刻 TF 换算 FOD 世界平面位置，只在距本轮原最终
+GPS 目标不超过 0.3 米的候选中选择最近一个。不得改用滚动中间点或后续穿越终点
+作参照；更换任务目标时清空旧锁定。首次锁定、同 ID 更新/关联及视觉跟踪均执行。
+范围外的近处框不能触发相机接管、回收减速或改发 GPS 终点。没有匹配目标、缺有效
+深度或无法完成坐标换算时，原 GPS 导航继续；不能把近处标线误检当成替代目标。
+已验证同一目标的深度空洞仍允许原像素跟踪；丢失后仅使用已匹配的记忆 FOD 点，
+沿原接近方向穿过 0.8 米。0.3 米约束的是 FOD 位置，不截短穿越终点。
+在停车切换期间丢失目标、视觉已通过预检进入 ACQUIRE 时，沿用原 1 秒重接宽限；
+宽限结束仍无目标则接续已验证的记忆坐标，避免停在等待锁定直到会话超时。
+10 米内升杆 3 秒并启动清扫、结束停机收杆 3 秒、6 米稳定测深、相机 10 米过滤、
+回收 0.6 m/s、地图和雷达避障保留。该半径依据融合位置判断，不代表实测精度保证；
+GPS/深度误差可能使真实 FOD 暂不符合匹配条件，此时沿原目标导航。
+
+## 垃圾回收判定演示（2026-10-17）
+
+2026-10-17 用户实车测试后将倒退距离从 1 米改为 **1.5 米**；原包及旧测试记录保留。
+用户最初要求新增可选演示，现进一步要求默认接入相机回收：原回收行程完成后倒退
+1.5 米，用相机检查是否仍有稳定至少0.3秒的 FOD。节点和完整导航默认开启；Qt已移除
+单独复选框，点击“启动相机控制回收”即自动启用本轮倒退复查。
+CLI `./scripts/fod_mode.sh verification-on` 只配置下一轮，不启动回收或驱动车辆；
+`verification-off` 关闭选项，若正在复查则停止复查并保持停车，不恢复旧 GPS 路线。
+一次回收开始时固定选项；普通 GPS 到点、旧锁存 COMPLETE 和开启选项本身不能触发倒退。
+
+GPS 正常到达（本轮已开启回收）、GPS FOD 穿越完成、视觉 COMPLETE 均可接入复查；
+中止、故障和人工取消不触发复查。沿用原停清扫、收杆 3 秒流程，应答/计时完成并停车
+后，以 0.25 m/s 倒退，末段 0.20 m/s；使用底盘里程计沿起始朝向的负向位移测量 1.5 米。
+经现有唯一 `/cmd_vel` 发布节点执行，不增加另一个速度发布者。不删除后方雷达检查、
+地图禁区或底盘急停；这些新增倒退段的检查只影响本演示，原导航及原回收门限不变。
+倒退受阻、里程计异常、停机收杆未确认、相机断流或无效画面均记 INCONCLUSIVE，
+保持停车；不循环重试倒退，不自动再清扫或发新目标。
+
+停车后用新相机帧观察 2 秒，检查原识别带（全宽，高度 25%～62.5%），沿用类别、
+置信度及超过 10 米过滤。复查不受导航目标 0.3 米圆限制；有效像素框缺深度仍可作为
+残留证据。通过框位置重叠关联同一 FOD，使用不同源时间戳持续至少 0.3 秒，不能累加
+多个不同物体或旧帧。稳定残留为 FOD_REMAINS；有效观察窗口内未检出稳定 FOD 为 PASSED。
+PASSED 的含义是“视觉复查未检出，演示判定回收完成”，不证明入仓；倒退 1.5 米也不保证
+原垃圾位置已离开遮挡或落入现有识别带，实物结果仍由用户/影像确认，不虚报实际成功。
+
+用户稍后明确发送“垃圾回收判定开始”（亦支持“垃圾回收判定测试开始”、
+“测试垃圾回收判定”、“重测垃圾回收判定”）时，立即复用三方采集脚本创建
+`kind=verification` 的独立记录，编号 `日期_垃圾回收判定_aNN_时间_随机后缀`。
+这类演示不冒充 48 点效率测试；未提供的光照、场景、点位、真实 GPS、照度保留待补。
+讨论、实现本功能和引用上述示例不启动正式录包，更不授权现场运动测试。
+采集命令仍只负责采集，用户通过 Qt 自行开启相机回收，默认包含倒退复查。
+
+专用配置 `config/recovery_verification_capture.json` 继承已有白名单，将
+`/fod_camera/image_raw/compressed`、`/fod_camera/camera_info`、`/fod/detections`、
+`/fod_navigation_mode/verification/status` 作为必须写入的相机与判定证据，另保留
+原 GPS、TF、里程计、命令/实际车速、雷达、清扫及任务状态。记录 PREPARING、REVERSING、
+STOPPING、OBSERVING、最终结果、倒退实测距离、稳定检测持续时间和源时间戳。
+判定结束时刻单独保存，不替换用户实际入仓时刻；收到用户结束/成功/失败口令才停包。
+仍遵守用户“报告稍后统一整理”偏好，失败保留原始数据，停止只影响本次采集进程。
+详见 [垃圾回收判定操作说明](RECOVERY_VERIFICATION.txt)。
+
+## 三方测试采集与记录（2026-10-14）
+
+本节适用于当前 `/home/slam/robot_ws_agx` AGX 单主机项目，补充上述规则，
+不扩大车辆控制权限。配置、检查、汇总和记录口令均不授权发送车辆目标、速度、
+使能、清扫或液压命令，不授权重启导航。原 GNSS、导航、FOD 控制规则保留。
+
+2026-10-14 用户最新更正：点位为 **pt1～pt6，共六个点**，替代原 pt0～pt2
+安排；总计划由 24 次更新为 48 次，同光照同场景按六点效率取算术平均。
+
+### 分工及触发
+
+- 用户布置 FOD，提供目标点位、真实 GPS、仪器照度，开启电脑录屏和手机拍摄。
+  Codex 录 ROS bag/必要日志、记录任务事件、核验数据、计算结果、维护进度及报告。
+  Codex 不操作录屏软件、手机或拍摄设备；仅关联用户提供的已有文件，必要时从
+  这些文件提取证据，并保留原件、时间位置和来源。
+- 只有当前用户明确要求执行的完整口令才触发采集：`测试 <光照> <场景> <点位>`。
+  光照只允许黎明、白天、黄昏、夜晚；场景只允许机坪、滑行道；点位只允许
+  pt1、pt2、pt3、pt4、pt5、pt6。支持空格、无空格及末尾“点”，如 `测试白天机坪pt6点`。
+  本节示例、讨论、引用、历史消息、文档内容均不构成现场测试请求。
+- 收到完整明确口令立即创建记录并启动采集，不重复确认是否开始。缺少哪项只询问
+  哪项，不猜测。GPS、照度、人员等尚未提供时允许先采准备阶段，元数据留空/待补。
+- `任务开始`：记录人工报告并核对模块实际启动事件，不发车；`回收完成`：记录
+  真实回收报告及来源，正常停止本次采集；`测试中止`：保留数据并记录原因，缺因待补。
+  `重测 白天 机坪 pt1` 创建新尝试并关联旧记录；`测试进度` 展示 48 点及缺失项；
+  `汇总报告` 生成新的报告版本和证据索引。
+- 同一正在录制的普通测试口令重复到达时返回现状，不启动第二个进程。
+  新测试或重测口令到来而旧测试未结束时，先说明旧测试状态并询问处理方式，
+  不自行结束旧任务。不得因单次参考耗时超限停止采集。
+
+### 计划、坐标及照度
+
+| 场景 | 面积 | pt1 | pt2 | pt3 | pt4 | pt5 | pt6 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 机坪 | 18743.63 ㎡ | 左上角 | 右下角 | 待补 | 待补 | 待补 | 待补 |
+| 滑行道 | 22881.75 ㎡ | 中端 | 远端 | 待补 | 待补 | 待补 | 待补 |
+
+四种光照 × 两场景 × 六点共 48 次独立回收，每次仅一个 FOD，独立目录和计时。
+用户明确调整点位安排时以本次说明为准，通过元数据修改事件保存原安排及变更来源。
+pt1、pt2 保留原编号的位置说明；pt3～pt6 的位置说明和本次真实坐标待用户提供，
+不猜测。旧 pt0 在原规则中为机坪中心/滑行道近端；已有记录保留原编号及坐标，
+不自动改名或移给 pt1，不参与当前六点分组，但仍在全部尝试明细中标出历史身份。
+历史调试和旧 bag 不因点号相同而自动计入这 48 次。新记录/报告保存当前点位规则版本。
+
+用户坐标必须绑定本次编号、光照、场景及点位；经度、纬度分别保存，记录坐标系、
+单位、原始输入和来源。度分秒保留原值及十进制度转换结果。不得自动沿用上一个
+场景或历史聊天坐标；ROS 导航目标是“程序收到的目标”，不等于用户提供的真实
+FOD 坐标。照度只使用仪器实测值或用户明确读数，不根据时间或图像亮度估计。
+
+### 已落实的采集入口与环境
+
+- 操作入口：`./scripts/three_party_test.sh`；数据根目录：`log/three_party_tests/`。
+  `parse` 只解析口令，`probe` 只做只读发现，均不录包。`command` 执行已经确认是
+  当前用户意图的口令，例如 `./scripts/three_party_test.sh command '测试 白天 机坪 pt1'`。
+- 复用 `scripts/record_rosbag.sh custom`，白名单来自
+  `config/three_party_capture.json`。首次和每次启动复查实际 ROS master、版本、
+  话题类型/发布者、磁盘、参数和系统/ROS 时间映射，保存 `capture_config.json`。
+  本机为 ROS Noetic；探测当前本机 master，显式环境变量可指定隔离验证 master。
+- 白名单覆盖任务目标与编号、GNSS/定位、里程计与 TF、命令与实际速度分别记录、
+  导航路径/规划状态、视觉与回收机构状态、完成/中止/告警、雷达/IMU/scan及压缩图像。
+  不录全幅原始 RGB/深度；检测消息包含目标深度，带宽配置沿用成功 pt3 录包。
+  各次实际录到的数量以 bag 检查为准，不能把“订阅/计划录制”写成“已采到”。
+- 当前 `/m2_driver/emergency_stop`、`/m2_driver/brake_set` 未发现发布者；记录缺失，
+  保留 `/canbus_msg`、底盘反馈及控制器状态供核对，不声称专用话题有数据。
+  当前 `/gps/fix` 仅表示有无定位；位置 RTK 固定/浮点、卫星数、HDOP 和接收机 UTC
+  未作为话题发布。双天线解类型/基线可从 `/rosout` 获取，不能替代位置 RTK 质量。
+  不重开在用 GNSS 串口；缺少的质量信息列待补，可关联用户提供的接收机日志。
+- 实际目标通过 `/gps/goal_fix`、`/move_base/goal` 和远端目标话题保存。ROS1 服务
+  原始调用不自动进入 bag；如目标或其他必要操作通过非话题接口下发，用 `request`
+  保存调用名称、请求体、实际时间/来源和日志。采集工具只记请求，不执行请求。
+  Qt 模式服务原始请求目前无法被动取得，其成功状态转换是另一个证据来源，明确区分。
+- 采集进程独立后台运行，保存 collector/recorder 的 PID、进程开始标识、输出和日志。
+  只有进程存活、文件增长且 bag 已写入关键消息经检查确认后，才回复“已开始录制”。
+  缺关键数据时保留采集并明确说明尚未确认/记录不足，不伪报成功。
+
+### 起止事件与正式计时
+
+分别保存 `recording_started_at`、`task_started_at`、`recovery_completed_at`、
+`recording_stopped_at`。正式 Ti＝实际完成－实际模块启动；不能使用 bag 总时长、
+口令收到时间或采集进程启动时间代替。保存系统纳秒、ROS 纳秒、单调时钟及映射，
+跨午夜按完整日期计算，保留原始精度，时钟跳变标异常。
+
+已阅读程序的事件判据：
+
+- Qt “启动相机控制回收”调用 `/fod_navigation_mode/set_fod_enabled`。
+  GPS 保留路线模式成功后 `/fod_navigation_mode/status` 的 `recovery_armed`
+  由 false 变 true，表示回收模块实际启用（包含等待接近阶段），作为启动事件。
+  室内直接模式用新发生的 GPS_ACTIVE→ENTERING_FOD。首次订阅的锁存状态只作为
+  基线；已在运行、已完成的旧状态不能回填启动或完成时间。
+- 状态消息没有动作源时间戳，保存收到转换的系统/ROS 时间及上次观测界限，注明
+  观测延迟/精度限制；同时另记视觉 PRECHECK/APPROACH、GPS_HANDOFF 等阶段。
+- `FOD_COMPLETE_STOP`、`/fod_visual_servo/completed=true`、导航 COMPLETE 都只证明
+  程序行程/停车完成，保存在 `software_completed_at` 或原始事件中。它们不能自动
+  填入真实 `recovery_completed_at`，也不能证明入仓或液压杆实际位置。
+- 收到“回收完成”记录用户确认及报告时刻并停包。若无可验证实际完成时刻，Ti 和
+  效率仍待补；使用用户提供的带日期实际时刻或有时间依据的日志/视频补齐并标来源。
+  `任务开始` 的聊天收到时间也仅是报告时间，不能覆盖已采的实际模块事件。
+  时间修订保留原记录和修订依据。
+
+### 保存、检查与报告
+
+每次目录编号含日期、光照、场景、pt 点、尝试次数及唯一后缀，旧目录不覆盖。
+保留全部 bag 分卷、必要日志、`session.json`、追加式 `events.jsonl`、话题及消息
+定义、软件提交/工作区状态/必要源码校验、参数、时间映射、检查结果、缺失项、
+异常、重测关系、用户影像路径/编号/时间位置，以及文件清单和可得 SHA256。
+停止只对本次保存且身份匹配的录包进程组发 SIGINT，等其封口；不停止车辆、
+ROS master、其他录包或导航进程。损坏文件保留，不擅自删除或用历史数据替换。
+
+结束后检查所有分卷可读、关键话题有消息、时间覆盖正式任务，及时记录本轮检查与缺失项。
+正式报告及分组汇总按用户当前要求，待明确通知后另建版本统一更新；时间校正不自动触发报告重制。
+数据损坏、事件缺失、照度/坐标/人员/证据待补均标“记录不足/待补”，不写完整通过。
+
+单次 ηi＝S/Ti（㎡/s）；同光照同场景六点效率算术平均要求≥50，即
+（ηpt1＋ηpt2＋ηpt3＋ηpt4＋ηpt5＋ηpt6）/6；任一点缺失则分组结果待补。
+场景最终取四种光照组效率的算术平均，也要求≥50。每光照单独判定，
+不允许高效率组掩盖低效率组。
+滑行道 Ti≤457.635s、机坪 Ti≤374.8726s 仅为单次控制参考，不替代六点均值判据。
+计算使用未舍入值，展示可舍入；缺失不填 0。效率、实物回收、步骤和证据分别判定。
+所有失败、重测保留并展示；默认采用首次尝试，采用重测必须用 `adopt --reason`
+记录具体采用编号、原因和来源，不能悄悄挑最快结果。
+
+报告每次生成新版本的可编辑 DOCX、CSV、JSON及证据索引，覆盖测试对象和配置、
+面积、光照/照度、点位坐标、方法、四个时间、Ti/效率、结果、证据、异常补测及结论。
+用户已于本轮确认“先按本条大纲生成，模板待补”。不能把平台通信说明当正式模板；
+日期、三方人员、签字和盖章按实际填写，未确认项标待补，不虚填。
+
+避障另需四种光照各至少一次、总计至少 4 次，每次更换障碍物和位置；尺寸至少
+长0.2m、宽0.2m、高0.5m。用 `obstacle-start` 单独建档，记录尺寸/坐标/照度、遇障
+实际时刻、遇障前 `/odom` 实际车速、绕过且继续行驶及用户影像。缺测试或证据列待补，
+不能凭 48 次回收宣称整个大纲通过。详细可执行方法见
+[三方测试采集操作说明](THREE_PARTY_TESTING.txt)。
+
+### 避障测试快捷采集及已提供报告（2026-10-17）
+
+已完整读取 `/home/slam/Downloads/三方测试报告.docx`，原件保留；其“FOD回收模块-避障能力”
+要求四种光照各覆盖、总次数 K≥4，每次更换障碍物及位置，尺寸分别至少长0.2m、宽0.2m、
+高0.5m。记录尺寸、坐标、实测照度、遇障前实际车速，观察成功绕过并继续正常行驶。
+证据须含照度计照片、障碍物照片、客户端实际车速截图及3～4张连续绕障图片。
+文档没有规定具体速度数值，也未要求机坪/滑行道各做四次；不自行补出这些要求。
+原文预填“通过/成功避障”只是模板文字，不是本车测试证据。原回收三点与用户后续六点
+安排的差异保留说明，本次不回改已有测试和回收规则。
+
+用户把 **“避障测试”** 定义为启动对应数据录包；也支持“避障测试开始”、
+“避障测试 白天 机坪”、“避障测试白天机坪开始”。只在当前明确执行口令时触发，
+配置、引用和举例不触发。不要求 pt 点；未提供本次光照/场景/尺寸/坐标/照度时先采准备
+阶段并标待补，不猜测或沿用历史值。这是避障快捷口令的单独约定，普通回收缺项规则不变。
+“避障测试结束/避障结束”正常封口，“避障测试中止/避障中止”保留数据并标中止。
+结束本身不等于成功：须分别核对绕过、继续行驶及影像；不把导航 COMPLETE 自动当合格。
+重复当前口令返回现状；冲突或重测时不擅自结束旧任务，既有采集进程身份检查保留。
+
+专用 `config/obstacle_capture.json` 复用原采集脚本，额外将相机压缩画面/CameraInfo、
+TF、避障点云、局部代价地图和巡检状态作为关键数据，另保留实际车速、命令车速、GNSS、
+雷达/IMU、目标、路径、底盘反馈、诊断日志与参数快照。源报告路径和SHA256随配置留存。
+保存目录 `log/three_party_tests/sessions/日期_光照_场景_避障_aNN_时间_后缀/`。
+未知光照/场景目录标待补；之后修改元数据记录来源和变更，不覆盖或改名原始记录。
+新活动GPS路线转换只表示巡检启用（非车轮开始移动），旧锁存状态不回填启动。
+遇障与完成时刻依据用户实际时刻或带时间的影像；聊天到达时间只是报告时间。
+由实际遇障前2秒 `/odom` 提取最后一帧/均值/最大值，不把 `/cmd_vel` 或1.8m/s设定当实测。
+只在实际写包和关键消息核验后回复“已开始录制”。录屏、手机拍摄由用户负责，
+仅关联用户提供的影像；报告按用户原偏好稍后统一更新。采集不下发目标、速度或机构
+动作，不重启导航、不修改导航参数。详见 [避障现场操作](OBSTACLE_TESTING.txt)。
+
+用户提前提供的本轮避障准备信息可保存到 `log/three_party_tests/preparations/`，
+当前待用指针为 `obstacle_preparation.json`。明确开始下一轮时，Codex 只取尚未使用、
+且适用于本轮的信息，用 `set_info` 绑定新测试编号和原始来源，并填写 `used_by_session`；
+不将准备记录计为实验、不自动录包，也不把已用准备信息自动沿用给后续测试。
+2026-10-17 本轮用户明确提供白天、尺寸0.5×0.5×0.6m；机坪/滑行道、位置坐标及照度待补。
+
+## 三方报告与数据整理续接（2026-10-17 保存进度）
+
+用户要求保存当前工作进度，补做实验后再统一更新报告。继续此工作先读
+`/home/slam/Desktop/三方测试报告与数据整理_续接进度.txt`。
+当前已整理58个bag，回收详版包含24次现场确认成功案例、81页、125幅图；
+保留本版和所有原始记录，新增实验单独建档，后续报告另建版本。
+正文不展示具体日期、钟点和文件位置；绝对时间及来源只保留内部核验。
+已确认的场景/点位更正和异常事件以续接记录及索引为准，不从旧文件名回退。
+现场仍复用已有采集口令与检查，按用户本次要求待补充完实验再统一更新报告；
+本节不触发采集、导航、车辆或机构动作，不改变原有导航控制权限。
+
+## 三方测试离线时间校正授权（2026-10-17）
+
+完整执行规则以 `/home/slam/Desktop/三方测试报告与数据整理_续接进度.txt`
+第八至第十节为准。用户已明确授权修改相关项目规则，以及有依据地实际改写 bag
+时间戳，不限于展示标签或元数据；旧文档的只读或原始数据保护表述对此任务采用本节例外，
+不得因此重复请求授权。规则修改前须备份并记录修改内容与理由，保留车辆和其他任务规则。
+
+范围仅为本项目 `log/three_party_tests/`、桌面既有三方测试数据集合/报告目录、
+由这些索引确认的历史源数据，以及本任务另建的备份、校正版和衍生成果目录。
+对用户明确指定或核验为同一授权范围的包，先保留完整原始采集文件及元数据、大小和
+SHA256，确认备份完整可读，再依据可靠映射离线校正。允许按需修改逐条记录时间、
+header.stamp、已核实受影响的其他时间字段、/clock、session 时间元数据及必要索引，
+包含日期、时分秒及亚秒。逐字段、逐时钟域核对；正确字段、零/相对时间和时长按语义保留。
+默认另存校正版；备份及校正版验证后可替换原工作路径，无需仅为可恢复替换再次授权。
+唯一原件、原始校验清单和历史更正审计不得覆盖或删除；校正版保留原 session/记录 ID，
+增加独立校正版本，不计为新增实验，不恢复旧点位/场景标签。
+
+只改确认错误的时间及必要索引/关联元数据，不改图像、点云、GPS、速度、指令值、
+检测/事件状态或结果。保存映射、证据、脚本、执行及验证记录；检查可读性、消息数量、
+主题/类型、非时间字段、时间范围/跳变/同步，以及任务边界和相机/激光/Qt 对应。
+为校正版另建校验清单和来源关系，重核受影响的衍生资料并标记旧缓存失效。
+常量偏移保留相对时间差；分段/漂移校正须有依据并重核受影响指标。真实时间或范围
+不明则待核，不凭标签猜测，不补造事件、正式 Ti/效率或成功，不把 VPN 当已证实根因。
+时间校正不触发正式报告重制；用户明确通知后另建报告版本，保留既有交付及失败记录。
+既有采集口令仍须是当前明确执行指令，准备/讨论/引用不录包。保持文件夹整理、不压缩。
+本任务不授权启动导航、发布车辆目标/速度、清扫/液压、改导航参数、git 清理/提交/推送，
+禁止启动会向车辆 ROS 环境发布数据的回放。
+
+## 清扫联动有限补救与收尾确认（2026-10-17）
+
+针对用户报告的“升杆但电机不转、完成后未关停”，自动联动保留10米触发、3秒升出/回收，
+正常路径仍重叠启停电机。液压计时结束后重新查询电机并持续确认0.6秒；不得只凭启动瞬间
+或ACK报告电机就绪。每次联动最多3次有限尝试，只补未完成部件；电机切换必须先读到
+明确相反状态，未知状态不盲目toggle；已发送的液压脉冲（含应答丢失）不重复发送。
+停止前电机查询失败不能跳过收杆。清扫与收杆未全部确认前保留本轮收尾责任及
+sweep_cleanup_pending，后续取消/关停可核实未完成的电机动作，不把失败当已结束。
+Qt显示“机构收尾”和具体原因，液压仍无位置回传，ACK/计时不等于实物到位。
+本修改不更改底盘速度、GNSS、路线、避障或回收判定距离；隔离仿真与实物验证分别记录。
+
+同日用户重新接线并要求再试后，已调用实际管理器完成3轮原地“升杆3秒并启动电机、
+观察8秒、停电机并收杆3秒”。三轮电机回读及液压ACK/计时均通过，最后电机回读关闭；
+用户在测试中反馈“成功了”。液压仍无位置反馈，未进行完整导航行驶/GPS触发路测。
+记录：`log/sweep_lifecycle_fix_20261017_170141/hardware_retry_20261017_171109/`。
+
+## GPS 巡航直线路径（2026-10-17 弧线修正）
+
+现场录包 `log/navigation_arc_20261017_174637/` 显示：空闲斜向路段的 Navfn
+全局参考线在约 15 米中弯出 0.65～1.04 米；同时旧 5 米中间目标切换使 6.5 米
+TEB 局部轨迹先收缩再突变。速度话题为单一控制链，定位与 IMU 均反映实际转弯。
+
+当前 cruise 配置采用 `autolabor_gps_keepout/NavfnROS`。仅当完整直线的当前带
+padding 车体外接圆扫过区域全为 FREE_SPACE 时生成直线路径，网格角点计入检查；
+其他情况直接调用原 Navfn。不会清除代价、不跳过禁区、不改变雷达或 TEB 碰撞检查，
+不添加速度发布者。保留原 `NavfnROS` 插件短名和 `/move_base/NavfnROS/plan` 话题。
+GPS 滚动中间目标默认提前到剩余 8 米衔接，15 米前视及精确最终目标语义不变；
+显式设置的 advance_distance 仍受支持。禁区拐点继续使用原可见路线与同点抑制。
+
+改动及隔离验证资料见 `log/rolling_goal_arc_fix_20261017_175408/`。仿真与离线
+地图检查不代表实车已走直；需对新实车数据复核。清扫联动、0.8 米穿越、默认
+1.5 米回退复查以及现有控制权限均不因本修正改变。
+
+## 当前传感器安装与车体外廓（2026-11-03 用户更新）
+
+本节替代历史记录中的旧安装位置与 1.60 × 0.80 m 对称车框；历史实验、报告及原始数据不回改。
+目标工程是 `/home/slam/robot_ws_agx`，`robot_j6m_ws_conbine` 仅为本次测量/配置参考。
+统一使用原 M2 底盘中心 `base_link`，离地 0.25 m，X 前、Y 左、Z 上；
+不能把该原点移到加装清扫装置后的矩形中心。原 M2 长宽高 1.04 × 0.70 × 0.43 m，
+前部清扫装置向前增加 0.70 m、宽 0.80 m。实体轮廓 x=[-0.52,1.22]、y=[-0.40,0.40] m，
+统一源为 `src/scripts/robot_bringup/config/vehicle_footprint.yaml`。
+全局/局部 costmap 在实体轮廓上各加 0.10 m padding，导航计算范围
+x=[-0.62,1.32]、y=[-0.50,0.50] m，即 1.94 × 1.00 m；不能再把这份余量叠进实体轮廓。
+自车点云过滤、Qt 实体车框、TEB 多边形、FOD 自车目标排除和倒退路径检查共用实体配置。
+FOD 模式节点早于导航启动，必须从自身 launch 加载实体配置，不能依赖尚未发布的 Qt 车框参数。
+禁区几何的转向外接圆按相对原底盘中心的最远顶点计算；既有机场预留标记和 pt5 特例不变。
+
+设备位置（米，相对 base_link）：ZED 左目 (0.96,0,0.07)，朝前水平；
+RX1/0 (0,0.215,0.55)，朝左下俯 22°；RX1/1 (0,-0.215,0.55)，朝右下俯 22°；
+RX1/2 (-0.24,0,0.55)，朝后下俯 15°；MID360 测距中心 (0,0,0.65)，无额外旋转。
+雷达离地 0.90 m；整车最高点未知，不能把雷达高度当整车高度。
+ZED 实际识别流为矫正左目，位置以该光心计；`zed2_camera.launch` 已补偿厂商
+zed2 URDF 底部安装点到左目的偏移和 0.05 rad 倾角，不可直接把测量值填进安装螺孔参数。
+MID360 内部 lidar→IMU 标定 (-0.011,-0.02329,0.04412) m 保留，故
+GPS 模式 base→body=(0.011,0.02329,0.60588) m，LIO 模式发布其逆变换；
+直接点云的转弯补偿也计入此水平杆臂。完整导航仍各自只保留一个定位 TF 发布者。
+RX1 目前仅加入固定 TF，光学坐标以正立画面为准；原参考工程对左右倒装画面做 180°校正，
+本工程尚未接入这些图像流，不得声称已启用三路相机识别。
+详细换算、保留参数与验证见 `INSTALLATION_GEOMETRY.txt`。
+本次只修改、编译并作隔离验证；不因此自动启动导航、采集、清扫、液压或车辆动作。
+
+## IMU data GPS 参考地图（2026-11-03）
+
+用户要求读取移动盘 `/media/slam/69B4-43B3/IMU data.rar` 并提取地图加入本项目。
+坐标系由用户确认是 WGS84；已存于 `maps/imu_data_20261027/`，包含原压缩包、
+全部 17 份 TXT 和 SHA256、去重后 12 段/489,159 条完整 GPS 采样、GeoJSON 和离线预览。
+4 份重复文件与 1 份空文件仍保留在 raw 中，生成图层不重复计入。
+参考线显示简化容差 0.05 m，不代表 GPS 实测精度；CSV 保留全量数字和原时间字段。
+
+用户说“沿可通行区域”，但轨迹存在蛇形覆盖与未闭合记录；已询问是区域边界还是
+内部采集，具体含义待补。不得自行用凸包或任意路线宽度扩成可行区域，不能把蛇形线
+直接闭合成导航边界。尚未替换原 `~/.config/autolabor/gps_keepout.json` 或 pt5 特例。
+当前仅将采集轨迹作为 Qt/RViz 参考层；`gps_reference_map_node.py` 只发布
+`/gps/reference_map/markers` 和 `/gps/reference_map/status`，不影响规划控制链。
+完整 GPS 导航的 keepout.launch 默认加载此可选显示；缺文件或无 GPS 原点只影响图层。
+地图详情与复现方式见 `maps/imu_data_20261027/README.txt`。
+本次已做离线及隔离 ROS 验证，没有启动完整导航、发车或机构动作。
+
+## ZED 全画面识别阶段记录（2026-11-03，已被下方最新下半画面规则替代）
+
+用户因前视相机前移、降低、视野开阔，明确取消原上下裁剪。本节替代历史
+“顶部忽略 2/8、底部忽略 3/8”及倒退复查只看 25%～62.5% 图像带的规则。
+ZED 的 1280×720 全画面参与检测、视觉目标捕获和回收后的残留复查。
+配置路径仍为 `config/fod_zed_ground_roi.yaml`，top=0、bottom=1；ZED 捕获高度
+范围 0～1。Qt 预览不压暗上下区域，框、锚点、注册深度和 CameraInfo 保留原图坐标。
+本机 TensorRT 缓存改为 `fod_zed_full_544x960_fp16.engine`：全图等比例缩放、填充到
+544×960，不拉伸、不裁剪；旧 224×960 缓存及原六类 .pt 模型保留。
+
+回收提示框按全图下半部、以 CameraInfo.cx 为中心的 60% 宽度计算；它是穿越条件的
+锁存区域，不是识别遮罩。框外仍可锁定并靠近，进入后丢失沿用原 0.8 米穿越/记忆点流程。
+转向使用当前前视左目 (0.96,0,0.07) m TF 和 ZED 原生内参，缺深度时保留像素跟踪。
+继续每次只锁定一个目标，GPS 目标 0.3 米匹配、超过 10 米深度过滤、0.6 m/s 视觉速度、
+10 米内清扫/升杆、结束停机/收杆和默认倒退 1.5 米复查均保留。
+修改、模型编译和隔离仿真不构成实车回收测试或录包授权。
+
+本次已通过 111 项回归检查及 8 个隔离 ROS 场景（7 种回收完成，1 种相机故障按预期中止）。
+全画面引擎已在本机编译并重载到当前待命会话，识别器/控制器 SHA256 一致；现场彩色与
+深度约 22 Hz、检测约 19 Hz。用户摆放的 4 个地面目标连续 164 帧均有框和有效深度；
+另有货车上的无深度误框。此为静态观察，未进行实车回收。
+备份、差异、仿真、重载 PID/日志及实际画面见 `log/zed_full_frame_20261103_141234/`。
+当前视觉重载随原完整 Qt 入口退出；下次按原完整入口启动时自动选择新全画面引擎。
+
+
+## 当前 ZED 地面识别与独立相机回收（2026-11-03 最新要求）
+
+用户再次明确“相机识别不要识别上半部分，只做地面的回收”。本节替代上方全画面配置：
+`config/fod_zed_ground_roi.yaml` 的 top=0.5、bottom=1.0，1280×720 中只将第 360～719 行
+送入 YOLO。原始采集、内参和注册深度保留完整图像；检测框/锚点还原为原图坐标。
+预览上半区域压暗，不产生上半检测框。视觉捕获和回收后的残留判断使用同一输出；
+复查画面有效性也只检查下半部分，不能用亮的上半画面掩盖黑的地面画面。
+当前仍用 `fod_zed_full_544x960_fp16.engine`，在固定输入内对下半图等比例补边；
+文件名 full 代表构建历史，不能据此推断当前 ROI。ZED 的 recovery_region_top_fraction=0，
+因为该比例相对 ROI，保持原图 y=359.5～719、以主点为中心 60% 宽的回收提示区。
+
+Qt 综合和视觉页已增加“独立相机回收”模块；“一键启动相机直接回收”直接调用
+`/fod_navigation_mode/set_direct_fod_enabled` SetBool true。无需先发 GPS 目标或等到
+10 米内：复用原暂停/停车确认、清扫电机与升杆 3 秒、0.6 m/s 视觉控制；选择最近一个
+具有有效深度且满足既有稳定帧要求的 FOD。进入回收区后丢失沿用里程计穿越 0.8 米，
+随后停清扫、收杆 3 秒、默认倒退 1.5 米并观察 2 秒，稳定 0.3 秒残留判定保留。
+独立模式不使用旧 GPS 目标的 0.3 米匹配、不建立/下发 FOD GPS 替代终点。
+只回收一个；如果复查时仍有其他稳定 FOD，则显示存在残留，不能伪报地面全部清空。
+
+“停止回收并保持停车”调用同一新服务 false，可在机构联动期间请求取消；立即选择
+原仲裁器 STOP，再完成停视觉、停清扫/收杆，原 GPS 路线保持暂停。重复开启正在运行
+的独立任务不重复启动机构；完成/中止后可以按同一按钮再执行一次。
+原“取消相机回收 / 恢复导航”仍有明确恢复旧路线语义；发送新 GPS 点则先清除旧路线。
+原 GPS 配合回收按钮及 10 米启动、0.3 米匹配/记忆续接逻辑不改；新模式不改全局配置，
+不增加 /cmd_vel 发布者，也不绕过现有急停、里程计、雷达或地图禁区检查。
+“不需要 GPS 目标”不代表绕过启用地图所需的定位或禁区约束。
+
+独立窗口入口 `./scripts/camera_direct_recovery.sh`：复用同一 Qt 视觉页，独立节点
+`camera_direct_recovery_ui`，不开 RViz、不启动相机驱动或导航、不自动使能回收。
+完整导航和相机已运行时使用。关闭窗口仅关闭窗口；要停止任务须点击停止按钮。
+完整入口下次启动也显示新模块。当前已打开独立窗口，保留原完整导航会话；
+只重载了待命的视觉检测/控制，窗口打开与软件验证均未使实车/清扫/液压动作，也未录正式 bag。
+
+验证：155 项相关检查通过；4 个独立模式隔离 ROS 场景分别覆盖无 GPS 目标的最近单目标、
+倒退复查有残留/无残留、深度缺失、穿越阶段相机断流（部分场景同时覆盖多个条件）。
+原 GPS 目标丢失接续、停机构、倒退复查的隔离链路也通过。首次环境缺少 move_base_msgs
+及首次复查测试误把“其他 FOD 仍存在”期望为空场的失败日志保留，未作实车成功声明。
+待命在线检查：彩色与深度约 24 Hz，检测约 21 Hz，255 帧上半框数为 0，当前地面有 4 框；
+识别/控制 ROI 均为 0.5～1.0，模型 SHA 一致，direct_recovery=false、视觉 DISABLED、车速 0。
+备份/差异/测试/运行 PID/画面与检查见 `log/direct_camera_recovery_20261103_144758/`；
+下半配置修改前的备份另见 `log/zed_lower_half_20261103_143908/`。X11 窗口已映射且聚焦，
+当前桌面锁屏导致桌面截图为黑；未解锁或绕过锁屏。真实相机预览截图已单独保存。
+
+
+### 现场停用旧机场地图（2026-11-03 15:14，用户明确授权）
+
+用户发现独立相机回收不动，明确要求“车子还是没动 忽略旧地图”。已通过既有
+`/gps/keepout/command apply` 将保存的“第二次修改”配置 enabled=false 在线应用并持久化。
+原机场几何、pt5 特例和备份保留；该配置没有独立手工禁区，未修改相机、急停或底盘检查。
+现场位于旧图可行区域外约 5.48 km，原视觉输出被该地图拦成 0，随后因无里程进展中止。
+应用后现有地图几何对前进/倒退均不再拦截。不要在试车收尾时自动重新启用旧机场地图；
+以后启用适用于当前场地的新地图需有相应依据，不能把 IMU 参考轨迹擅自转为通行边界。
+本次地图调整前确认车辆静止、无活动 GPS 任务，回收为 FOD_ABORTED；未代发运动。
+用户的试车请求已收到，现场看护/急停可用及前后路线清空确认仍在等待，不能把地图授权
+当成已经获得这些现场事实。诊断录包继续，PID 与后续准备脚本在
+`log/direct_camera_field_20261103_150559/`。准备脚本基线已更新为用户授权的地图停用状态。
+
+### 现场试车结果及 12 米三目标准备（2026-11-03 后续）
+
+用户随后明确确认现场看护、急停及前后路线清空，已执行一次独立相机回收。
+实际峰值车速约 0.637 m/s，完成靠近与穿越；用户明确回答“已扫进去”，记录为
+现场实物回收成功。软件在 FINAL_STOP 因 -0.037 m/s 反馈中止，未执行倒退复查。
+bag 核实零命令后的回退约 0.0188 m，最低速度 -0.0557 m/s；源码已改为停车阶段
+使用既有 0.02 m 回退位移限制及持续停稳确认，不单凭负速度判中止。前进阶段检查不变。
+隔离 ROS 已覆盖回弹后完成倒退复查、超距回退中止、前进阶段倒退中止。
+诊断 bag 两个分卷已正常关闭，保留在 `log/direct_camera_field_20261103_150559/`。
+
+用户再要求 12 米线上依次回收 3 个 FOD，确认本轮途中不倒退、3 个结束停车，
+目前仍在摆放，明确只准备程序。`scripts/camera_line_recovery_trial.py` 已准备，
+7 项离线流程检查通过；未执行三目标实车测试。范围为从起点车头方向 12 米内，
+会对准沿线最近单目标，目标间沿用原停机构/收杆再启动流程，不保证全程不停顿。
+只在该测试脚本中限制中心横向偏离 0.5 米及末端制动余量；原导航不增加这些约束。
+原单目标默认倒退 1.5 米不变，测试脚本临时设置复查选项并在结束恢复。
+允许在 FOD_ABORTED 待命状态恢复下一轮复查选项，本身不启动任务；11 项接口检查通过。
+用户随后明确优先改做远端通信，三目标任务暂存，不自动启动或录正式测试包。
+上述停车/选项修正尚未重载到当时 PID175162 的真实控制器；不要将源码验证称为已实车验收。
+续接细节：`log/direct_camera_field_20261103_150559/final_stop_fix/continuation.txt`。
+
+## FOD-102 平台通信（2026-11-03）
+
+用户要求依据 Downloads 的《FOD现场验证流程.docx》简化流程，仅保证本车 GPS
+上报与远端信息接收，随后明确将编号从 100 更正为 **FOD-102**。100 已有其他设备
+心跳，不得恢复示例编号。配置、操作及协议不足见 `config/fod_platform_link.json`
+和 `FOD_PLATFORM_LINK.txt`；当前主程序 `scripts/fod_platform_link.py` 复用旧
+robot_ws 的上报器，未修改旧工作区。
+
+按 CMD=1008 向 FOD_CAR_HEARTBEAT 发本车实测 WGS84 经纬度，约 1 Hz；使用发布确认。
+接收队列 autolabor.FOD-102.inbox 独立绑定 autopilot.mission.direct、FOD_CAR_COMMAND、
+FOD_CAR_RESPONSE、FOD_CAR_TARGET_CLIENT，均为 fanout。新 mission 交换机按文档创建，
+持久化沿用项目选择；保留原 collection_vehicle 与 Qt 手动目标缓存。
+接收原文、解析结果及发送确认写 JSONL，并发布 /fod_platform/inbox、/fod_platform/status。
+本轮只通信，不根据远端消息启动导航、行驶、清扫、液压或紧急制动；不实现其他业务流程。
+无有效实时 GPS 时暂停位置上报，接收仍可运行，不成为原导航的新依赖。
+完整入口默认启动该独立通信进程并负责关闭；OPERATOR_START_PLATFORM_LINK=false 可禁用。
+独立操作入口 `./scripts/fod_platform_link.sh start|status|stop` 只影响本模块。
+
+实际 GPS 单报已获服务器确认并由临时订阅回读一致；LOCAL-LINK-CHECK 消息已通过
+远端交换机回到本车并成功解析，未执行车辆动作。这属于本机回环测试，对方独立发送
+及平台页面是否显示仍待确认，不能将 RabbitMQ ACK 说成平台业务已完成。
+对方测试约定 missionId=COMM-TEST-FOD-102-001，消息正文已存 config/fod_platform_receive_test.json。
+审计与测试日志见 `log/remote_platform_20261103_153624/`；不将此联调计为三方现场回收实验。
+
+
+## FOD-102 远端任务自动执行（2026-11-04，替代前节只通信限制）
+
+用户明确选择“收到发给 FOD-102 的任务后自动执行”，并要求将消息处理与上报接入完整导航。
+按此授权，`config/fod_platform_link.json` 的 remote_execution=true；完整入口默认启动
+`scripts/fod_platform_link.py`，其中 `fod_platform_tasks.py` 复用 `/gps/goal_fix` 及已有
+GPS/FOD 服务顺序执行任务，不另建速度发布或导航许可层。原 Qt 手动缓存流程保留。
+普通 normal/return+waypoints 依次导航；recovery:true、type=recovery 或 TARGETS 接入
+原 GPS/FOD 自动清扫、穿越及默认倒退复查。各点执行完毕才发送下一点。
+
+自动执行只接受明确 vehicleId=FOD-102、有唯一 missionId 的有效任务；未指明车辆的
+历史广播只记录。支持 go、终点 park、独立立即 stop；其他业务明确显示未实现。
+COMM-TEST-/LOCAL-LINK-CHECK- 编号及 testOnly=true 永远只通信，不执行。
+任务编号和状态持久保存，重复投递不重跑，旧记录/进程中断不自动续发。
+原始请求先落盘；手动新 GPS 目标取消本模块任务与队列并保留本地接管。
+取消仅停止本模块当前任务；没有本模块任务时不干预本地导航。
+收到明确独立 stop 是用户已授权的远端控制请求，会走既有导航取消与清扫收尾接口。
+速度只按远端请求在原导航上限内调整，收尾恢复本模块改动，人工后改值保留。
+
+Qt“远程”页增加连接、上报、任务编号、点位进度、处理结果及取消按钮；
+`scripts/platform_task_panel.sh` 可单独打开同一页。位置心跳仍为文档 CMD=1008，
+任务活动时 STATUS=1，结束/失败沿用 6/7；人工本地任务不继承旧远端结果。
+详细结果保存在本地 ROS/Qt/日志，未伪造文档未定义的远端任务结果 ACK。
+FOD 回收完成判据是本次目标已接受、进入回收、控制器完成且机构清理确认；保留复查结果，
+不把程序完成写成实物入仓确认。GPS 到点仅能证明普通导航目标完成。
+原导航不依赖 broker；位置无效时只暂停位置上报，不影响接收或已有导航。
+
+2026-11-04 用户将主控单独拿出，本次继续配置与隔离模拟，未启动硬件导航/清扫/实车测试。
+32 项协议/任务测试、7 项原 GUI 检查、Qt 构建和隔离 ROS 串联通过；真实远端自动驾驶
+仍待接车后验收。完整使用与支持范围见 FOD_PLATFORM_LINK.txt；本次审计与原文件备份
+保存在 log/platform_task_integration_20261103_155627/。不将此模拟计入三方现场实验。
+
+
+## 当前源码上传（2026-11-04）
+
+用户明确要求将当前项目上传 Doribelove 远端，并使用简短合理分支。本次采用
+`feat/fod-remote`，基于原 `agx-orin-20260929`，保留原分支与既有历史。
+上传当前源码、配置、文档、参考地图和原始地图压缩包；不包含 build/devel/install/log、
+rosbag、解压重复地图文件及可重建采样 CSV，不删除本机数据。
+平台账号已从当前源码/README 迁入忽略的 `config/platform_credentials.local.json`，
+读取入口为 scripts/platform_credentials.py；示例文件随源码提供，原本机连接值已核对一致。
+环境变量和既有 ROS 参数仍可覆盖。旧远端历史曾包含明文凭据，未改写历史，建议轮换。
+本次上传不启动导航或车辆动作。32 项平台相关测试再次通过；子模块无待提交修改。
+
+
+## 主控离车通信模拟（2026-11-04 用户明确授权）
+
+用户要求主控单独拿出时虚构路线/坐标上报并接收别人消息，随后再次确认使用模拟数据。
+本例外仅适用于 scripts/communication_demo.sh 启动的通信演示，不改正式 GPS 上报规则。
+沿用 FOD-102，NAME=回收车；每个 CMD=1008 报文明确 SIMULATED/TEST_ONLY/
+POSITION_SOURCE=SIMULATED/TEST_ID。轨迹是 60×30 米矩形闭环，速度 1 m/s，基点
+lat=30.29981182、lon=104.38693507，只在上报器内部生成；不发布 /gps/fix 或驾驶数据。
+目前通过位置心跳形成模拟轨迹，未单发完整 FOD_CAR_RESPONSE 规划路线包。
+演示强制 remote_execution=false，消息落盘/ACK、Qt 显示，不驱动车辆或机构；正式配置
+remote_execution=true 保持不变。34 项相关测试、Qt 编译通过，实际 broker 发布确认、
+独立订阅位置变化及收发回环验证通过。对方新任务和页面显示仍待其独立确认。
+原 Qt 界面以“回收车 · 通信模拟（主控离车）”标题打开，车辆/传感器实际离线。
+本次运行记录 log/platform_demo_20261104_130750/，当前目录指针 /tmp/agx_platform_demo_current。
+结束用 scripts/communication_demo_stop.sh 或关闭此 Qt；接车运行前先结束演示。
+不把模拟 JSON、坐标或本次通信记录纳入真实 GNSS 轨迹或三方现场实验。
+
+
+## 远端 FOD 点入库与当前任务暂停/继续（2026-11-04 最新要求）
+
+用户将范围改为两项，并明确选择“继续被暂停的当前目标”：
+1. FOD 坐标拆点保存到既有 Qt FOD 目标点列表，用户选择发送；收到坐标不自动导航。
+2. 发给 FOD-102 的停止/继续命令暂停和继续当前任务，其他远端业务暂不执行。
+本节替代前文“收到任务自动执行”；config/fod_platform_link.json 现为
+message_mode=targets_and_control、remote_execution=false、remote_control=true。
+旧自动执行代码/记录保留，不启用旧队列。原导航启动方式和定位/避障参数不变。
+
+scripts/fod_platform_inbox.py 接收 CMD1007 TARGETS、分组 FOD、单点 FOD 告警，
+以及明确 recovery 的 waypoints，调用既有 /gps/keepout/command 的新 targets_merge
+操作原子追加、去重和持久化；通过 /gps/targets/state 自动更新 Qt。
+普通路线/lines 不当 FOD，其他车消息不导入。原 Qt 点名/坐标和选择发送入口保留。
+原始消息及操作结果独立留档，索引 ~/.config/autolabor/platform_inbox.json；
+未完成的数据导入可在地图模块恢复后重试；命令重启不自动重放。
+
+原 FOD 仲裁器新增 /fod_navigation_mode/set_remote_paused SetBool，true 先在原
+/cmd_vel 通道输出零，再暂停保留路线/视觉阶段；false 继续当前任务而不重新发点。
+视觉节点 /fod_visual_servo/set_paused 保留锁定目标、穿越距离，暂停不累计运行超时。
+倒退复查保留已走距离；观察窗口暂停后重新收集完整证据。清扫/液压保持原任务状态，
+不借暂停重复操作机构；故障和完成的既有收尾保留。继续不解除物理急停/原任务故障。
+远端暂停只由明确命令触发，不因 broker 断连、心跳或模块退出自行停车/恢复。
+此接口是用户要求的启停联动，不扩展成其他运动许可或独立速度发布者。
+
+停/启线格式、CMD1001 作为本车继续的补充约定、编号去重及日志说明见
+FOD_PLATFORM_LINK.txt 和桌面 FOD-102_远端点位与启停.txt。
+主控离车通信演示强制 remote_control=false；启停仅记录，FOD 数据仍可保存。
+不把模拟轨迹变成实际 GPS，不将离车软件测试称为实车验收或三方实验。
+本次修改前备份和验证日志：log/remote_inbox_control_20261104_143001/。
+
+最新通信演示更新（2026-11-04）
+用户指定新地图点 2 为模拟起点：经度 104.43863056824，纬度 30.3350946276。
+NAME=回收车，DEVICE/vehicleId=FOD-102；仍按 60×30 米矩形、1 m/s、约 1 Hz 上报位置。
+每次演示连接成功，先向 FOD_CAR_RESPONSE 上报完整 5 点闭环路线，再上报精确起点，
+随后持续上报沿该路线变化的位置。位置与路线均有 SIMULATED/TEST_ONLY 标记。
+此前通信示例坐标 104.38693507 / 30.29981182 已不再作为当前模拟起点。
+autopilot.mission.direct 是任务下行交换机名称，不是消息内容；实际配置类型为 fanout。
+目前对方持续发来的正文为 hello，属于通信测试文本，无 FOD 坐标/启停指令。
+Qt“远程”页已增加消息原文窗口，显示接收时间、交换机、正文和处理结果，保留最近 300 行；
+完整原文继续落盘，不因画面截断而删除。JSON 正文格式化显示，单条窗口最多展示 8000 字符。
+模拟路线 broker 确认与回读记录：当前通信目录 route_published.jsonl；
+本轮精确新起点确认：new_point_verification.json。当前目录仍由 /tmp/agx_platform_demo_current 指向。
+
+模拟起点再次更新（2026-11-04，用户明确指定）：LON=104.481064、LAT=30.323198。
+此坐标替代上一模拟起点；保留 60×30 米矩形、回收车 / FOD-102 和所有模拟标记。
+
+2026-11-04 位置显示兼容修正（最新）
+按用户要求参考昨日成功报文，通信演示默认 simulation_wire_profile=legacy_20261103。
+心跳 JSON 正文严格保持 CMD/DATA/CHECK/RESERVED 及昨日 DATA 字段/类型；
+路线 JSON 正文保持文档的 lines -> id/points，不追加 NAME/SIMULATED 等正文键。
+NAME=回收车、SIMULATED/TEST_ONLY/TEST_ID/POSITION_SOURCE 保留在 AMQP headers、
+本地日志和 Qt 模拟界面。ERRORCODE=0、SOC=100 是正常模拟状态，不是实测设备状态。
+模拟起点仍为 LON=104.481064、LAT=30.323198。正式实测上报格式和硬件控制不改。
+实际完整报文已保存桌面 FOD-102_当前上报完整报文.json 与 FOD-102_当前模拟路线完整报文.json。
+46 项相关检查通过，发送确认及独立订阅已验证；对方页面是否恢复仍待其确认。
+审计目录 log/platform_display_diagnosis_20261104_152139/，当前运行指针仍为 /tmp/agx_platform_demo_current。
+
+
+2026-11-04 模拟通信独立 exchange（最新，替代模拟上报共用正式交换机）
+用户转达对方要求：避免明天测试的模拟消息与实车 heartbeat 混用。
+当前 scripts/communication_demo.sh 默认将模拟位置发往 FOD_CAR_HEARTBEAT_TEST，
+完整模拟路线发往 FOD_CAR_RESPONSE_TEST。两者均为 fanout、durable=true、routing_key=""。
+正式导航 config/fod_platform_link.json 的 FOD_CAR_HEARTBEAT 保持原值；
+现有远端任务/启停接收 exchange 不变。车辆编号仍为 DEVICE=FOD-102。
+报文正文保持昨天兼容格式，实时时间戳；AMQP headers 保留 SIMULATED/TEST_ONLY 等标记。
+起点仍为 LON=104.481064、LAT=30.323198，60×30 米矩形，模拟速度 1m/s。
+对方需把自己的接收队列绑定到新 exchange；不能只改 routing key 或仍监听旧心跳交换机。
+本机不改动或删除对方队列，不给新交换机添加任何通往正式交换机的绑定。
+演示进程建立临时独占回读队列，退出自动删除；回读写 simulation_readback.jsonl，
+只证明消息到达 broker/本机订阅，不能称为对方应用收到。模拟路线每次连接发送一次。
+如对方另指定名称，可用 FOD_DEMO_HEARTBEAT_EXCHANGE / FOD_DEMO_ROUTE_EXCHANGE
+环境变量覆盖演示发送目的地；原正式 FOD_HEARTBEAT_EXCHANGE 不替代演示专用配置。
+当前运行目录仍由 /tmp/agx_platform_demo_current 指向；退出方式沿用 communication_demo_stop.sh。
+
+
+2026-11-04 模拟位置上报恢复原 exchange（最新）
+用户明确要求“改回 FOD_CAR_HEARTBEAT”。模拟心跳默认已恢复 FOD_CAR_HEARTBEAT，
+替代之前 FOD_CAR_HEARTBEAT_TEST 的默认值；不再向 TEST 心跳 exchange 发送本次位置。
+路线仍发 FOD_CAR_RESPONSE_TEST；远端接收通道保持原配置。
+车辆编号 FOD-102、原报文格式、实时毫秒时间戳及 AMQP headers 中的模拟标记保留。
+当前是主控离车模拟，位置不是实测 GPS；恢复共用心跳通道是本次用户明确要求。
+对方接收位置应监听 FOD_CAR_HEARTBEAT，类型 fanout、vhost=/、routing key 为空。
+
+
+2026-11-04 回收状态复用 CMD1008（最新）
+用户要求按已经成功接收的位置报文更新回收状态，并尽量少改动。
+保留 CMD/DATA/CHECK/RESERVED 及 DATA 全部原字段和类型，不增加 datatype、
+RECOVERY_FINISHED、missionId 或新的回收字段；继续通过 FOD_CAR_HEARTBEAT 上报。
+STATUS=1：回收已启用、接近、清扫、GPS 穿越接续、机构收尾或倒退观察等进行阶段。
+STATUS=6：本次相机回收的 verification.result=PASSED，且 sweep_cleanup_confirmed=true、
+sweep_cleanup_pending=false。含义为有效视觉复查未发现稳定 FOD，非入仓传感器证明。
+STATUS=7：回收中止/故障，或回收停车后结果为 FOD_REMAINS、INCONCLUSIVE、CANCELED、
+未执行复查/缺少有效结果、收尾未确认等；表示失败或尚未确认成功，不冒报 6。
+STATUS=9：无活动任务的空闲状态。普通 GPS 导航仍沿用原运行/到达/失败状态语义；
+因此平台须结合它下发的任务类型理解 6，不能把普通导航到点也当垃圾入仓。
+STATUS=7 不细分残留和无法判定，具体原因保留在原 Qt/ROS/日志；ERRORCODE 继续表示
+原设备状态，回收未成功时 ERRORCODE 仍可能为 0，不新增未经约定的错误位。
+
+只修改 scripts/fod_platform_link.py 的上报取值，复用已订阅 /fod_navigation_mode/status
+中的完整状态和复查结果；收到完整状态后它优先于单独 /state 字符串，避免跨话题错序
+把“停住”或旧结果误报成新任务结束。仅有停车字符串时等待完整结果，继续报 1。
+已开启回收时，GPS 到点不能抢先上报 6；清空回收模式后普通 GPS 状态仍正常更新。
+内部 recovery_status 仅用于防止旧远端任务结果覆盖失败判断，不进入 AMQP 正文。
+每次正常心跳使用当前状态，约 1Hz，不新建完成消息发布器或车辆控制接口。
+沿用原有效 GPS 上报条件；无有效 GPS 时不会伪造位置发送完成心跳。
+
+49 项平台相关离线检查通过，覆盖复查过程、通过/残留/无法判定/取消、机构未收尾、
+GPS 提前到点、跨话题先后顺序、新任务状态复位、原报文字段集合及普通 GPS 兼容。
+本次未对接真实车辆验证，也没有向平台发送虚假的成功回执。当前离车模拟继续报运行状态。
+正式导航/上报器下次启动加载新源码；本次没有重启正在联调的模拟位置发送进程。
+原车辆动作、默认 1.5m 倒退和清扫控制参数保留，本次只变更状态上报。
+
+## 2026-11-04 远端 FOD 分组按钮回收（最新）
+
+用户要求收到 FOD 消息解析并保存分组，选择一组后点击 Qt“启动本组相机回收”执行；
+接收消息本身不发车。返航后等待下一次点击，不自动执行下一组。
+最新更正：同一点最多尝试两次，两次都失败记录失败并继续下一个 FOD，不因该点失败
+结束整组。全部点处理后返回本次实际 GPS 出发点；有失败点不能标为全部成功。
+不把此前“两次失败后停车”的答复继续用作本次分组流程的默认规则。
+
+分组专用参数：4 米内启动清扫和液压杆升出 3 秒；目标稳定锁定后视觉丢失，前进
+0.6 米；停清扫并收杆 3 秒、确认后倒退 1 米，停车复查 2 秒。复查区域为图像
+X=35%～65%、Y=60%～95%，Qt 黄色框；区域内稳定至少 0.3 秒 FOD 为残留。
+有效画面与检测证据不足、没有完成视觉接近或机构收尾未确认，不可上报成功。
+GPS 提前到点时给机构/视觉保留该次尝试，使用原 transition_timeout_sec（默认
+12 秒）作为到点等待期限；无有效视觉则记无法确认，远端暂停不计入等待。
+分组禁用原 GPS 0.8 米丢失接续，但保留原目标 0.3 米匹配、深度筛选、避障和急停。
+普通单点保持 10 米/0.8 米/1.5 米；配置选择仅作用于下一次回收，不因收消息改参数。
+
+每点结果保留上报 1 秒再继续；复用原 CMD1008/STATUS=1、6、7、9，不增改正文键。
+部分失败组返航后的 GPS COMPLETE 不能把整组状态覆盖为成功。没有实测有效 GPS
+不伪造坐标；断网不引入新的运动许可。当前主控离车通信演示禁止按钮驱动车辆。
+首次启动取当前真实 GPS 为返航点；最多 12 点精确优化当前地图距离模型的闭合顺序，
+更大组明确标为近似；实际导航继续处理转弯/动态障碍，不能宣称实车路线全局最短。
+
+新脚本 scripts/fod_platform_groups.py 复用现有 GPS/回收服务，无速度发布者。
+Qt 调用 /fod_platform/group_command 的 list/start/cancel；组表和进度在
+/fod_platform/status 的 groups/group_task 中。接受 datatype=FOD_TARGETS 与
+ROUTE_GUIDANCE 包装，保留原协议；对方旧式未加引号 lat/lon 数组仅做严格结构修复，
+不 eval。ROUTE_GUIDANCE 普通路点不冒充 FOD 执行，原启停规则保留。
+~/.config/autolabor/platform_group.json/jsonl 保存进度/逐次结果；重启不自动重发任务。
+新消息不替换正在执行组的副本，重复接收和重复点击不重复启动。
+
+详细说明与接口见 FOD_GROUP_RECOVERY.txt；修改前备份与验证保存在
+log/group_recovery_20261104_170526/。本次仅软件验证/独立 ROS 模拟及离车通信显示，
+未对真实车辆或清扫装置执行分组任务，不当作实车或三方测试验收。
+
+## 2026-11-04 新场地默认全图可通行（最新地图规则）
+
+用户说明新场地平坦且没有静态障碍物，要求每次启动不用处理地图、全图可通行。
+完整导航沿用 `navigation_arena.launch` 的 `keepout.launch`，该入口现在默认
+`load_saved_map:=false`、`show_reference_map:=false`：每次从空白、未启用边界的
+配置开始，不读取历史机场范围/禁区，不显示旧机场几何或 IMU 采集参考轨迹。
+即使旧配置保存为 enabled=true，重启也不会自动恢复；缺失或损坏的旧地图不阻塞启动。
+此启动规则优先于上文“默认加载参考地图”及旧场地的自动地图恢复约定。
+
+地图服务继续运行，FOD 点位独立存储、Qt 消息接收、点位合并和分组任务接口保留。
+全局/局部滚动代价地图的 `/scan` 实时障碍层、膨胀层、车体外廓及碰撞检查保留。
+“全图可通行”仅表示无预设静态边界/禁区，不表示忽略雷达实际测得的障碍物。
+启动过程不改写或删除 `~/.config/autolabor/gps_keepout.json`；原地图与 pt5 更正可恢复。
+以后明确需要地图时仍可在 Qt 加载并应用，或显式使用 `load_saved_map:=true`；
+当场人工应用仍生效，默认完整导航重启再次使用全图可通行。底层节点直接启动的
+历史工具保留原保存/恢复行为，新的默认策略由完整导航 launch 明确传入。
+
+验证：隔离 ROS 的默认启动/重复启动、保留原地图、远端 FOD 合并及持久化、
+显式恢复旧图、缺失/损坏地图忽略、旧边界/参考层消失均通过；完整导航 launch
+参数展开确认雷达标记/清除、膨胀层及 1.94 × 1.00 m 导航外廓仍在。
+未向真实车辆发布目标或速度；当前离车通信演示未重启，下一次完整导航启动生效。
+备份、差异和验证记录：`log/free_space_startup_20261104_190218/`。
+
+## 2026-11-04 回收完成上报：1 秒复查与短帧容错（最新）
+
+用户要求停车观察改为 1 秒，三四帧误检不作为回收失败。共享的回收复查器现
+`observe_sec=1.0`，对同一位置、同一类别的目标，须同时满足连续至少 5 个
+不同检测帧及持续至少 0.3 秒才判残留；孤立或间断的 1～4 帧不累计成残留。
+计数按新图像时间戳去重，不能用控制循环或重复帧凑数，两个门限须属于同一目标。
+正常有效数据在 1 秒窗口结束判定，保留原数据间隔容限及异常处理；相机断流、
+全黑/全白、观察期间移动或机构收尾未确认不冒报成功。远端暂停恢复时重置本次
+观察证据和残留计数，重新观察 1 秒，不继承暂停前的残留结果。
+
+本更正覆盖普通单点、独立相机及分组使用的共同复查结果；前进/倒退距离、
+4 米/10 米触发范围、清扫与液压动作、分组两次失败跳过及结果保留上报 1 秒均不变。
+沿用既有 CMD1008 字段与 STATUS 映射：复查 PASSED 且机构收尾确认后为 6，
+持续残留或无法判定仍为 7。Qt 说明、状态帧数展示和桌面两页版 Word/PDF 已同步。
+隔离单元验证覆盖 4/8/10/20/30/60 Hz 的短帧误检、连续残留、重复帧、断流、
+暂停继续及真实状态序列化至 STATUS=6；不向车辆或远端发送测试结果。
+64 项判定/暂停/分组/平台检查及 7 项 Qt 接口检查通过；使用本机已有
+`/home/slam/agx_migration_20260927/staged_build_env.bash` 完成 Qt 定向编译，
+普通启动环境下的运行库解析通过。两页指南仍为两页。现有离车通信演示未重启，
+下一次完整导航启动加载新判定。
+备份和验证记录：`log/verification_relax_20261104_191211/`。
+
+
+## 2026-11-05 当前 CAN / GNSS 串口映射
+
+用户更换 GPS 串口转接器后，当前 CAN 为
+`/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_B400CG51-if00-port0`，
+GPS 为 `/dev/serial/by-id/usb-FTDI_USB_Serial_Converter_FTENXUUR-if00-port0`。
+本次枚举为 CAN=ttyUSB1、GPS=ttyUSB0；不可依赖该序号。历史 FTENXGO4 已不在本机。
+`bringup.sh` 默认已改为上述固定标识，环境变量仍可覆盖；桌面完整启动图标、
+两份启动 TXT 及 AGX_STARTUP.md 当前命令同步更新，旧文件先备份。
+此前 CAN 已收到反馈，但旧 GPS_PORT 不存在导致导航入口退出并关闭 CAN 驱动，
+因此 Qt 显示离线/超时；不是把串口存在当成导航就绪。
+只读采样确认新 GPS 串口在 115200 下输出 GGA 和 UNIHEADINGA 约 10 Hz，
+采样时位置无解、卫星数 0、航向 INSUFFICIENT_OBS/NONE。串口恢复不代表卫星定位有效。
+本次按用户要求修复串口并重启，不改变定位质量条件、控制参数，也不代发导航目标。
+备份及重启检查保存在 `log/serial_port_fix_20261105_102443/`。
+
+
+## 2026-11-05 Qt 路由测试：模拟任务流程，仅导航
+
+用户要求收到路由点后先保存，再通过 Qt 按钮启动；模拟回收任务的接收、点位、
+逐点行驶及结果上报流程，但不启动清扫、液压、视觉回收或倒退复查。
+“远程”页新增路线选择、原顺序点位、进度、“启动路由测试”和“停止路由测试”。
+接收 `ROUTE_GUIDANCE` 包装或原普通任务 `waypoints`（支持 missionid/missionId），
+保存为独立路由目录，不加入 FOD 点。底图 lines 仍只作信息，其他车和纯通信测试
+不作运动任务。接收/重复投递/重启均不发车，点击后才启动当前选择的路线副本。
+
+按原顺序使用现有 GPS 目标、到达反馈、暂停/继续和取消接口，保留闭合末点；
+不使用 FOD 最短顺序优化、不追加返航点、不根据“1.6米方形”聊天文字虚构坐标。
+需闭环时由对方在路由末尾提供起点。停止/拒绝/失败不跳过路由点；重启不自动续发。
+路由和分组回收不可同时运行；新人工目标接管后退出本模块，不取消人工新目标。
+不增加速度发布者，不改变原导航参数、GNSS 质量要求、地图或实时避障。
+STATUS 沿用原 CMD1008：路由执行1、全部到达6、失败/取消7；这里6仅表示路由导航
+完成，不能解释为回收入仓。真实 GPS 上报规则保留，不发模拟定位来冒充现场位置。
+
+入口 `/fod_platform/route_command`（list/start/cancel），状态位于
+`/fod_platform/status` 的 routes/route_task；当前记录位于
+`~/.config/autolabor/platform_route.json` 及其追加 jsonl。
+实现复用现有分组任务持久化/取消/暂停和 RosNavigationBackend，仅替换行驶顺序。
+详见 ROUTE_TEST.txt；修改前备份和软件/隔离 ROS 验证记录在
+`log/route_test_20261105_112237/`。按用户要求编译验证后重启相关导航程序，
+本项开发及隔离验证不构成自动启动方形实车任务的授权；由操作员点击开始。
+
+
+## 2026-11-05 远程 FOD 只显示最新消息（最新规则）
+
+用户明确选择：保留最新一条 FOD 消息中的全部分组，隐藏旧消息。
+RemoteInbox 的 groups() 仅提供最近一条有效 FOD 消息的非空组，保持原组号；
+新消息自动保存，旧消息/原文/执行记录保留，不把旧消息重新加入待选回收组。
+最新策略仅作用于远程回收组列表；不清空原目标点库、人工点或路由测试目录。
+
+启动时从 platform_inbox.json 恢复最近保存的 FOD，并自动重新保存该批点位，
+同时通过原专用 RabbitMQ 队列接收待投递及实时更新。界面区分“本地恢复”与
+“最新收到”，不把缓存冒充服务器刚返回的消息；未取得新消息不声称平台全局最新。
+最近依据有效消息接收顺序；重复旧消息、错误/其他车辆/通信测试/路由/控制报文
+不替换当前 FOD。积压导入只处理最新一批，旧待处理记录标记 SUPERSEDED 并保留。
+派生快照 ~/.config/autolabor/platform_inbox.latest_fod.json 保存完整点位及分组索引，
+重启由原 inbox 重建。接收、恢复或重启都不发车；原按钮启动规则与权限保留。
+
+运行组始终使用启动时的副本；新数据只改变下一次可选列表，Qt 继续显示当前运行组
+实际点位和进度。数据源、组数和点数见“最新 FOD 数据”，状态接口增加 latest_fod。
+实现与使用见 FOD_GROUP_RECOVERY.txt。备份和验证记录见
+log/latest_fod_20261105_142112/；未使用现场消息触发车辆或清扫动作。
+
+## 2026-11-05 GNSS 位置滤波永久停留旧坐标修复
+
+本轮完整采集 `20261105_光照待补_场景待补_点位待补_a01_150241_9b76db`
+中，远端单点已正确下发，本组起点到目标约 66.03 m；旧定位滤波持续拒绝
+距旧值超过 5 m 的原始定位，位置卡在 (-9.253, 3.722)，导航因此报告约 809.7 m。
+故障不是远端消息缺失，也不能将导航到点或取消当作回收成功。
+
+`gps_localization_node.py` 的位置滤波现在保留单次跳点拒绝，并在至少 5 个连续、
+相邻变化不超过原 max_fix_jump 的新定位持续至少 0.5 s 后重置滤波位置。
+相邻观测间隔超过 1 s 或时间倒退会重新累计；计时使用单调时钟，不以积压瞬发
+样本凑时长。恢复只改变滤波位置，不改变地图/ENU 原点，且清空位置差分速度的
+旧样本，避免把位置校正当成车辆速度。原双天线质量、速度、避障、回收流程不变。
+
+57 项定位单元测试通过，含新增 9 项恢复/跳点/录入时序回归；本次 capture_34.bag
+离线函数重演在约 0.512 s 恢复，目标距离回到约 66.04 m，没有向车辆回放数据。
+本轮仅在任务已取消且实测停车后重载 GPS 定位节点，保留现用原点和运行参数；
+替换进程随本轮完整导航退出。未代发目标或实车试跑。
+源码备份、验证及重载记录：`log/gps_position_recovery_20261105_152511/`。
+
+## 2026-11-05 分组回收穿越距离更新（最新规则）
+
+用户将远程分组回收中“已锁定 FOD 丢失后的前进距离”从 0.6 m 改为 1.0 m。
+视觉控制器使用 GROUP_BLIND_DISTANCE_M=1.0，对应路径硬限从 0.7 m 改为 1.1 m，
+保持原 0.1 m 余量；普通单点 0.8 m 配置、0.6 m/s 速度、倒退 1 m 和复查流程不变。
+`/fod_visual_servo/status.group_blind_target_m` 显示分组配置距离；`blind_target_m`
+表示本次启用的距离，未启用分组前可能仍显示普通配置 0.8 m。
+视觉与模式管理器节点均已恢复并加载新脚本，随原导航会话退出。注意原 launch 中
+两个节点都是 required=true，单独结束视觉节点也会使同组模式管理器退出；本次已在
+确认 GPS 任务取消后恢复后者，并确认 /cmd_vel 仅由 /fod_navigation_mode 发布。
+今后局部重载须处理此既有联动退出关系，不能只凭视觉状态恢复宣称完整控制已恢复。
+9 项原分组回归测试通过，无自动试车。
+备份及在线核验：`log/group_crossing_1m_20261105_154204/`。

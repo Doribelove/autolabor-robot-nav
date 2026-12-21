@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 
 import importlib.util
+import json
 import math
 import pathlib
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 
 MODULE_PATH = (
@@ -105,6 +107,7 @@ class HeadingPolicyTest(unittest.TestCase):
         node.heading_required_solution_status = "SOL_COMPUTED"
         node.heading_required_position_types = {"NARROW_INT"}
         node.heading_source = "dual_antenna"
+        node.heading_continuation = GPS_LOCALIZATION.HeadingContinuation()
 
         yaw = node.latest_heading_yaw(
             GPS_LOCALIZATION.rospy.Time.from_sec(10.1)
@@ -119,11 +122,129 @@ class WheelOdomTimestampTest(unittest.TestCase):
             GPS_LOCALIZATION.GpsLocalizationNode
         )
         source_stamp = GPS_LOCALIZATION.rospy.Time.from_sec(12.5)
-        message = SimpleNamespace(header=SimpleNamespace(stamp=source_stamp))
+        node.heading_continuation = GPS_LOCALIZATION.HeadingContinuation()
+        message = GPS_LOCALIZATION.Odometry()
+        message.header.stamp = source_stamp
 
         node.wheel_odom_cb(message)
 
         self.assertEqual(node.latest_wheel_odom_stamp, source_stamp)
+
+
+class HeadingContinuationTest(unittest.TestCase):
+    def anchored(self, yaw=0.0, rate=0.2):
+        bridge = GPS_LOCALIZATION.HeadingContinuation(3.0, 0.5)
+        bridge.observe_wheel(10.0, rate)
+        bridge.observe_heading(10.0, yaw)
+        return bridge
+
+    def test_startup_still_requires_fixed_heading(self):
+        bridge = GPS_LOCALIZATION.HeadingContinuation()
+        bridge.observe_wheel(10.0, 0.2)
+        self.assertIsNone(bridge.predict(10.1))
+
+    def test_turning_during_dropout_integrates_until_anchor_deadline(self):
+        for rate in (-0.2, 0.2):
+            bridge = self.anchored(rate=rate)
+            for tick in range(1, 32):
+                stamp = 10.0 + tick * 0.1
+                bridge.observe_wheel(stamp, rate)
+                if tick <= 30:
+                    self.assertAlmostEqual(bridge.predict(stamp), rate * tick * 0.1)
+                else:
+                    self.assertIsNone(bridge.predict(stamp))
+
+    def test_pose_and_tf_queries_do_not_double_integrate(self):
+        bridge = self.anchored()
+        bridge.observe_wheel(10.2, 0.2)
+        self.assertAlmostEqual(bridge.predict(10.3), 0.06)
+        self.assertAlmostEqual(bridge.predict(10.3), 0.06)
+        bridge.observe_wheel(10.4, 0.2)
+        self.assertAlmostEqual(bridge.predict(10.4), 0.08)
+
+    def test_stale_wheel_data_and_missing_interval_cannot_resume_prediction(self):
+        bridge = self.anchored()
+        self.assertIsNone(bridge.predict(10.51))
+        bridge.observe_wheel(10.6, 0.2)
+        bridge.observe_wheel(10.7, 0.2)
+        self.assertIsNone(bridge.predict(10.7))
+        bridge.observe_heading(10.7, 0.15)
+        self.assertAlmostEqual(bridge.predict(10.8), 0.17)
+
+    def test_repeated_wheel_stamp_does_not_renew_freshness(self):
+        bridge = self.anchored()
+        for _ in range(10):
+            bridge.observe_wheel(10.0, 0.2)
+        self.assertIsNone(bridge.predict(10.6))
+
+    def test_invalid_or_backward_wheel_sample_breaks_continuity(self):
+        for stamp, rate in ((10.2, float("nan")), (9.9, 0.2)):
+            bridge = self.anchored()
+            bridge.observe_wheel(stamp, rate)
+            bridge.observe_wheel(10.3, 0.2)
+            self.assertIsNone(bridge.predict(10.3))
+
+    def test_invalid_wheel_data_cannot_reanchor_using_old_wheel_sample(self):
+        bridge = self.anchored()
+        bridge.observe_wheel(10.2, float("nan"))
+        bridge.observe_heading(10.2, 0.04)
+        self.assertIsNone(bridge.predict(10.3))
+
+    def test_angle_wrap_and_new_fixed_heading(self):
+        bridge = self.anchored(yaw=math.pi - 0.02)
+        bridge.observe_wheel(10.2, 0.2)
+        self.assertAlmostEqual(bridge.predict(10.2), -math.pi + 0.02)
+        bridge.observe_heading(10.2, -math.pi + 0.01)
+        self.assertAlmostEqual(bridge.predict(10.3), -math.pi + 0.03)
+
+    def test_disabled_continuation_returns_no_prediction(self):
+        bridge = self.anchored()
+        bridge.timeout = 0.0
+        self.assertIsNone(bridge.predict(10.1))
+
+    @mock.patch.object(GPS_LOCALIZATION.rospy, "logwarn_throttle")
+    def test_node_keeps_fixed_anchor_age_when_float_heading_arrives(self, _log):
+        node = GPS_LOCALIZATION.GpsLocalizationNode.__new__(
+            GPS_LOCALIZATION.GpsLocalizationNode)
+        node.heading_source = "dual_antenna"
+        node.heading_required_solution_status = "SOL_COMPUTED"
+        node.heading_required_position_types = {"NARROW_INT"}
+        node.heading_timeout = 1.0
+        node.heading_continuation_timeout = 3.0
+        node.heading_continuation = self.anchored()
+        node.latest_heading = HeadingPolicyTest.valid_heading()
+        node.latest_heading_stamp = GPS_LOCALIZATION.rospy.Time.from_sec(10.0)
+        node.latest_navigation_heading_yaw = 0.0
+        floating = dict(node.latest_heading, position_type="NARROW_FLOAT",
+                        baseline_length_m=1.064)
+        for tick in range(1, 32):
+            stamp = GPS_LOCALIZATION.rospy.Time.from_sec(10.0 + tick * 0.1)
+            node.heading_continuation.observe_wheel(stamp.to_sec(), 0.2)
+            node.handle_heading(floating, stamp)
+            yaw = node.latest_heading_yaw(stamp)
+            if tick <= 30:
+                self.assertAlmostEqual(yaw, 0.02 * tick)
+            else:
+                self.assertIsNone(yaw)
+        self.assertEqual(node.latest_heading_stamp.to_sec(), 10.0)
+
+    @mock.patch.object(GPS_LOCALIZATION.rospy, "logwarn_throttle")
+    def test_losing_wheel_feedback_does_not_rewind_a_recent_heading(self, _log):
+        node = GPS_LOCALIZATION.GpsLocalizationNode.__new__(
+            GPS_LOCALIZATION.GpsLocalizationNode)
+        node.heading_source = "dual_antenna"
+        node.heading_required_solution_status = "SOL_COMPUTED"
+        node.heading_required_position_types = {"NARROW_INT"}
+        node.heading_timeout = 1.0
+        node.heading_continuation_timeout = 3.0
+        node.heading_continuation = self.anchored()
+        node.latest_heading = HeadingPolicyTest.valid_heading()
+        node.latest_heading_stamp = GPS_LOCALIZATION.rospy.Time.from_sec(10.0)
+        node.latest_navigation_heading_yaw = 0.0
+        stamp = GPS_LOCALIZATION.rospy.Time.from_sec
+        self.assertAlmostEqual(node.latest_heading_yaw(stamp(10.4)), 0.08)
+        self.assertAlmostEqual(node.latest_heading_yaw(stamp(10.7)), 0.08)
+        self.assertIsNone(node.latest_heading_yaw(stamp(11.1)))
 
 
 class ParameterValidationTest(unittest.TestCase):
@@ -356,6 +477,73 @@ class PositionFilterMotionTest(unittest.TestCase):
         self.assertEqual(x, 0.0)
 
 
+class PositionRecoveryTest(unittest.TestCase):
+    def setUp(self):
+        logger = mock.patch.object(GPS_LOCALIZATION.rospy, 'logwarn_throttle')
+        logger.start()
+        self.addCleanup(logger.stop)
+        self.node = PositionFilterMotionTest.make_node()
+        self.node.origin_lat, self.node.origin_lon = 30.33437445, 104.44729217
+
+    def test_persistent_relocated_fix_recovers_without_changing_map_origin(self):
+        self.node.last_x, self.node.last_y, self.node.last_stamp = 0., 0., object()
+        for i in range(7):
+            result = self.node.filter_position(-744.4, 122.5, 0., 10. + i * .1)
+        self.assertEqual(result, (-744.4, 122.5))
+        self.assertEqual((self.node.origin_lat, self.node.origin_lon),
+                         (30.33437445, 104.44729217))
+        self.assertIsNone(self.node.last_stamp)
+
+    def test_moving_vehicle_recovers_then_keeps_tracking(self):
+        for i in range(100):
+            raw_x = 800. + 1.6 * i * .1
+            x, _ = self.node.filter_position(raw_x, 0., 1.6, 10. + i * .1)
+        self.assertLess(abs(x - raw_x), 1.)
+
+    def test_single_outlier_is_rejected_and_normal_fixes_clear_candidate(self):
+        self.assertEqual(self.node.filter_position(800., 0., 0., 10.), (0., 0.))
+        self.assertEqual(self.node.filter_position(.1, 0., 0., 10.1), (0., 0.))
+        self.assertIsNone(self.node.position_recovery)
+        self.assertEqual(self.node.filter_position(800., 0., 0., 11.), (0., 0.))
+
+    def test_short_burst_of_buffered_samples_does_not_reanchor(self):
+        for i in range(30):
+            result = self.node.filter_position(800., 0., 0., 10. + i * .001)
+        self.assertEqual(result, (0., 0.))
+
+    def test_repeated_timestamp_does_not_satisfy_recovery(self):
+        for _ in range(20):
+            result = self.node.filter_position(800., 0., 0., 10.)
+        self.assertEqual(result, (0., 0.))
+
+    def test_sparse_or_backwards_samples_restart_observation(self):
+        for stamp in [10., 10.1, 10.2, 10.3, 20., 20.1, 20.2, 20.3,
+                      5., 5.1, 5.2, 5.3]:
+            result = self.node.filter_position(800., 0., 0., stamp)
+        self.assertEqual(result, (0., 0.))
+
+    def test_discontinuous_far_fixes_do_not_reanchor(self):
+        for i in range(30):
+            result = self.node.filter_position(800. if i % 2 else -800.,
+                                               0., 0., 10. + i * .1)
+        self.assertEqual(result, (0., 0.))
+
+    def test_disabled_jump_filter_keeps_existing_alpha(self):
+        self.node.max_fix_jump = 0.
+        self.assertEqual(self.node.filter_position(800., 0., 1., 10.), (200., 0.))
+
+    def test_actual_test_target_distance_is_66m_after_recovery(self):
+        origin = (self.node.origin_lat, self.node.origin_lon)
+        start = GPS_LOCALIZATION.gps_to_xy(30.335474590833336, 104.43954459, *origin)
+        goal = GPS_LOCALIZATION.gps_to_xy(30.33548128441, 104.43885743005, *origin)
+        self.node.filtered_x, self.node.filtered_y = -9.253, 3.722
+        old_distance = math.hypot(goal[0] - self.node.filtered_x, goal[1] - self.node.filtered_y)
+        for i in range(7):
+            x, y = self.node.filter_position(*start, 0., 10. + i * .1)
+        self.assertGreater(old_distance, 800.)
+        self.assertAlmostEqual(math.hypot(goal[0] - x, goal[1] - y), 66.026, delta=.01)
+
+
 class NodeMotionSelectionTest(unittest.TestCase):
     @staticmethod
     def make_node():
@@ -401,6 +589,269 @@ class NodeMotionSelectionTest(unittest.TestCase):
 
         self.assertAlmostEqual(linear_speed, -0.8)
         self.assertAlmostEqual(angular_speed, 0.3)
+
+
+class SerialStreamCadenceTest(unittest.TestCase):
+    GGA = "$GNGGA,120000.0,3000.0000,N,10400.0000,E,4,20,0.8,10.0,M,0.0,M,,*00"
+    RMC = "$GNRMC,120000.0,A,3000.0000,N,10400.0000,E,1.0,90.0,010126,,,A*00"
+    HEADING = "#UNIHEADINGA,COM1;SOL_COMPUTED,NARROW_INT,0.6,90.0,0.0,0.0,0.1,0.1*00"
+
+    @staticmethod
+    def gga(body):
+        checksum = 0
+        for byte in body.encode("ascii"):
+            checksum ^= byte
+        return "${}*{:02X}".format(body, checksum)
+
+    def run_stream(self, events, heading_yaw=0.0):
+        node = GPS_LOCALIZATION.GpsLocalizationNode.__new__(
+            GPS_LOCALIZATION.GpsLocalizationNode
+        )
+        node.publish_rate = 10.0
+        node.origin_lat, node.origin_lon = 30.0, 104.0
+        node.last_altitude = 0.0
+        node.last_gps_speed = node.last_gps_course_deg = node.last_rmc_stamp = None
+        node.rmc_speed_timeout = 1.0
+        node.heading_source = "dual_antenna"
+        node.handle_heading = mock.Mock()
+        node.publish_fix = mock.Mock()
+        node.gga_quality_pub = mock.Mock()
+        node.publish_pose_and_tf = mock.Mock()
+        node.latest_wheel_twist = lambda _stamp: (0.5, 0.0)
+        node.filter_position = lambda x, y, _speed: (x, y)
+        node.latest_heading_yaw = lambda _stamp: heading_yaw
+        node.update_motion = lambda *_args: (0.0, 0.5, 0.0)
+        node.antenna_to_base_position = lambda x, y, _yaw: (x, y)
+        node.update_local_pose_from_wheel_odom = lambda *_args: None
+        clock = SimpleNamespace(now=0.0, index=0, ages=[])
+
+        def readline():
+            arrival, sentence = events[clock.index]
+            clock.now = max(clock.now, arrival)
+            clock.index += 1
+            clock.ages.append(clock.now - arrival)
+            return (sentence + "\r\n").encode("ascii")
+
+        node.ser = SimpleNamespace(readline=readline)
+        ros_time = GPS_LOCALIZATION.rospy.Time
+        with mock.patch.object(GPS_LOCALIZATION, "rospy") as ros:
+            ros.Time.now.side_effect = lambda: ros_time.from_sec(clock.now)
+            ros.is_shutdown.side_effect = lambda: clock.index == len(events)
+            # Emulate the former loop sleep so a regression would backlog input.
+            ros.Rate.return_value.sleep.side_effect = lambda: setattr(
+                clock, "now", clock.now + 1.0 / node.publish_rate
+            )
+            node.spin()
+        return node, clock
+
+    def test_gga_quality_is_per_sentence_and_independent_of_position_output(self):
+        fixed = "$GNGGA,093942.70,3017.99534273,N,10423.19500868,E,4,33,0.5,436.5047,M,-42.9176,M,1.7,1943*7C"
+        floating = self.gga("GPGGA,120001,3000.0,N,10400.0,E,5,,0.7,420,M,0,M,,")
+        lost = self.gga("GNGGA,120002,,,,,0,00,99.9,,,,,,")
+        node, _ = self.run_stream([
+            (1.0, fixed), (1.01, self.RMC), (1.02, floating),
+            (1.03, self.HEADING), (1.04, lost)
+        ], heading_yaw=None)
+        reports = [json.loads(call.args[0].data)
+                   for call in node.gga_quality_pub.publish.call_args_list]
+        self.assertEqual(reports, [
+            dict(stamp=1.0, fix_quality=4, satellites=33, differential_age_s=1.7),
+            dict(stamp=1.02, fix_quality=5, satellites=None, differential_age_s=None),
+            dict(stamp=1.04, fix_quality=0, satellites=0, differential_age_s=None),
+        ])
+        self.assertEqual(node.publish_fix.call_count, 1)
+        node.publish_pose_and_tf.assert_not_called()
+        node.handle_heading.assert_called_once()
+
+    def test_bad_checksum_clears_display_without_changing_fix_parser(self):
+        fixed = self.gga("GNGGA,120000,3000.0,N,10400.0,E,4,31,0.7,420,M,0,M,0,")
+        broken = fixed.replace(",31,", ",30,")
+        node, _ = self.run_stream([(1.0, fixed), (1.1, broken)])
+        first, second = [json.loads(call.args[0].data)
+                         for call in node.gga_quality_pub.publish.call_args_list]
+        self.assertEqual(first["fix_quality"], 4)
+        self.assertEqual(first["differential_age_s"], 0.0)
+        self.assertEqual(second, dict(stamp=1.1, fix_quality=None, satellites=None,
+                                      differential_age_s=None))
+        self.assertEqual(node.publish_pose_and_tf.call_count, 2)
+
+    def test_damaged_gga_does_not_advertise_rtk(self):
+        body = "GNGGA,120000,3000.0,N,10400.0,E,4,31,0.7,420,M,0,M,1.0,"
+        valid = self.gga(body).encode("ascii")
+        damaged = [
+            valid.split(b"*")[0], valid[:-1], valid + b"0",
+            valid.replace(b",31,", b",3\xff1,"),
+            self.gga(body[:-1]).encode("ascii"),
+        ]
+        for old, new in (("3000.0", ""), ("3000.0", "3060.0"), ("10400.0", "19000.0"),
+                         (",4,", ",?,"), (",31,", ",-1,"), (",1.0,", ",-1.0,"),
+                         (",1.0,", ",NaN,"), (",1.0,", ",inf,"), ("420", "invalid")):
+            damaged.append(self.gga(body.replace(old, new)).encode("ascii"))
+        for sentence in damaged:
+            with self.subTest(sentence=sentence):
+                self.assertEqual(GPS_LOCALIZATION.parse_gga_quality(sentence),
+                                 dict(fix_quality=None, satellites=None, differential_age_s=None))
+
+    def test_gga_and_rmc_at_ten_hz_do_not_backlog_heading(self):
+        events = []
+        for index in range(50):
+            events.extend([
+                (index * 0.1, self.GGA),
+                (index * 0.1 + 0.02, self.RMC),
+                (index * 0.1 + 0.04, self.HEADING),
+            ])
+        node, clock = self.run_stream(events)
+
+        self.assertEqual(clock.index, 150)
+        self.assertLess(max(clock.ages), 0.001)
+        self.assertEqual(node.handle_heading.call_count, 50)
+        self.assertGreaterEqual(node.publish_pose_and_tf.call_count, 49)
+        self.assertLessEqual(node.publish_pose_and_tf.call_count, 50)
+
+    def test_throttled_rmc_still_updates_speed_course_and_timestamp(self):
+        node, _ = self.run_stream([(0.0, self.GGA), (0.02, self.RMC)])
+
+        self.assertEqual(node.publish_fix.call_count, 1)
+        self.assertAlmostEqual(node.last_gps_speed, 0.514444)
+        self.assertEqual(node.last_gps_course_deg, 90.0)
+        self.assertAlmostEqual(node.last_rmc_stamp.to_sec(), 0.02)
+        self.assertEqual(node.last_altitude, 10.0)
+
+    def test_input_jitter_does_not_halve_position_output(self):
+        events = [
+            (index * 0.1 + (0.0001 if index % 2 == 0 else 0.0), self.GGA)
+            for index in range(100)
+        ]
+        node, clock = self.run_stream(events)
+
+        self.assertLess(max(clock.ages), 0.001)
+        self.assertGreaterEqual(node.publish_pose_and_tf.call_count, 98)
+        self.assertLessEqual(node.publish_pose_and_tf.call_count, 100)
+
+    def test_bad_sentence_does_not_stop_following_positions(self):
+        malformed = self.GGA.replace("3000.0000", "invalid")
+        node, _ = self.run_stream([
+            (0.0, self.GGA), (0.02, malformed), (0.1, self.GGA)
+        ])
+
+        self.assertEqual(node.publish_pose_and_tf.call_count, 2)
+
+    def test_missing_heading_keeps_fix_output_without_blocking_serial(self):
+        node, clock = self.run_stream([
+            (0.0, self.GGA), (0.02, self.RMC), (0.04, self.HEADING),
+            (0.1, self.GGA),
+        ], heading_yaw=None)
+
+        self.assertEqual(node.publish_fix.call_count, 2)
+        node.publish_pose_and_tf.assert_not_called()
+        node.handle_heading.assert_called_once()
+        self.assertLess(max(clock.ages), 0.001)
+
+
+class SerialReconnectTest(unittest.TestCase):
+    def setUp(self):
+        self.module = GPS_LOCALIZATION
+        self.now = 1.0
+        self.stopping = False
+        self.port = "/dev/serial/by-id/test-gnss"
+        ros_time = self.module.rospy.Time
+        self.ros = self.patch(self.module, "rospy")
+        self.ros.is_shutdown.side_effect = lambda: self.stopping
+        self.ros.Time.now.side_effect = lambda: ros_time.from_sec(self.now)
+        params = {"~port": self.port, "~heading_jump_guard_enabled": True}
+        self.ros.get_param.side_effect = lambda name, default=None: params.get(name, default)
+        self.ros.Publisher.side_effect = lambda *args, **kwargs: mock.Mock()
+        self.patch(self.module.tf2_ros, "TransformBroadcaster")
+        self.open = self.patch(self.module.serial, "Serial")
+        self.sleep = self.patch(self.module.time, "sleep")
+        self.node = self.module.GpsLocalizationNode()
+        self.addCleanup(self.node.close)
+
+    def patch(self, obj, name):
+        patcher = mock.patch.object(obj, name)
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def stream(self, *events):
+        lines = iter(events)
+
+        def read():
+            event = next(lines, None)
+            if event is None:
+                self.stopping = True
+                return b""
+            if isinstance(event, Exception):
+                raise event
+            self.now += 0.12
+            return event.encode("ascii")
+
+        port = mock.Mock()
+        port.readline.side_effect = read
+        return port
+
+    def test_replug_keeps_origin_and_requires_new_fixed_heading(self):
+        data = SerialStreamCadenceTest
+        first = self.stream(data.HEADING, data.GGA, data.RMC,
+                            self.module.serial.SerialException("USB disconnect"))
+        moved = data.GGA.replace("3000.0000", "3000.0060")
+        second = self.stream(moved, data.HEADING.replace("NARROW_INT", "NARROW_FLOAT"),
+                             moved, data.HEADING.replace("90.0", "180.0"), moved)
+        self.open.side_effect = [first, FileNotFoundError(), second]
+        self.node.spin()
+        first.close.assert_called_once()
+        self.assertEqual(self.open.call_args_list, [
+            mock.call(self.port, 115200, timeout=0.2)] * 3)
+        self.assertEqual(self.sleep.call_count, 2)
+        self.assertEqual(self.ros.set_param.call_args_list, [
+            mock.call("/gps/origin_lat", 30.0), mock.call("/gps/origin_lon", 104.0)])
+        self.assertEqual(self.node.fix_pub.publish.call_count, 5)
+        self.assertEqual(self.node.heading_pub.publish.call_count, 2)
+        self.assertEqual(self.node.odom_pub.publish.call_count, 3)
+        self.assertEqual(self.node.tf_broadcaster.sendTransform.call_count, 3)
+        self.assertAlmostEqual(self.node.filtered_y, 11.12, delta=0.05)
+        self.assertAlmostEqual(self.node.last_yaw, -math.pi / 2)
+        self.assertIsNone(self.node.filtered_heading_rate)
+        self.assertIsNone(self.node.last_rmc_stamp)
+        self.assertEqual(self.node.last_linear_speed, 0.0)
+        self.ros.Subscriber.assert_called_once()
+
+    def test_initial_open_errors_and_repeated_disconnects(self):
+        first = self.stream(OSError("unplugged"))
+        first.close.side_effect = OSError("already gone")
+        second = self.stream(self.module.serial.SerialException("unplugged again"))
+        last = self.stream(SerialStreamCadenceTest.HEADING, SerialStreamCadenceTest.GGA)
+        self.open.side_effect = [self.module.termios.error("not ready"), first, second, last]
+        self.node.spin()
+        self.assertEqual(self.sleep.call_count, 3)
+        self.assertIs(self.node.ser, last)
+        second.close.assert_called_once()
+        self.node.odom_pub.publish.assert_called_once()
+        self.node.close()
+        self.node.close()
+        last.close.assert_called_once()
+
+    def test_normal_timeout_preserves_connection_and_heading(self):
+        self.open.return_value = self.stream(SerialStreamCadenceTest.HEADING, "", "",
+                                             SerialStreamCadenceTest.GGA)
+        self.node.spin()
+        self.open.assert_called_once()
+        self.sleep.assert_not_called()
+        self.node.odom_pub.publish.assert_called_once()
+
+    def test_shutdown_during_retry_does_not_reopen(self):
+        self.open.side_effect = FileNotFoundError()
+        self.sleep.side_effect = lambda _: setattr(self, "stopping", True)
+        self.node.spin()
+        self.open.assert_called_once()
+        self.sleep.assert_called_once_with(0.5)
+        self.node.odom_pub.publish.assert_not_called()
+
+    def test_unrelated_processing_error_is_not_a_serial_disconnect(self):
+        self.open.return_value = self.stream(SerialStreamCadenceTest.GGA)
+        self.node.publish_fix = mock.Mock(side_effect=OSError("publication error"))
+        with self.assertRaisesRegex(OSError, "publication error"):
+            self.node.spin()
+        self.sleep.assert_not_called()
 
 
 if __name__ == "__main__":

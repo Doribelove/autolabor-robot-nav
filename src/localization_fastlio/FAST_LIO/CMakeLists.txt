@@ -1,20 +1,13 @@
 cmake_minimum_required(VERSION 2.8.3)
 project(fast_lio)
 
-if(NOT CMAKE_BUILD_TYPE)
-  set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Choose the build type" FORCE)
-endif()
+SET(CMAKE_BUILD_TYPE "Debug")
 
+ADD_COMPILE_OPTIONS(-std=c++14 )
 ADD_COMPILE_OPTIONS(-std=c++14 )
 set( CMAKE_CXX_FLAGS "-std=c++14 -O3" )
 
-set(FAST_LIO_RUNTIME_DIR "${CMAKE_CURRENT_SOURCE_DIR}/" CACHE PATH
-    "Writable FAST-LIO runtime directory for logs and saved PCD files")
-file(TO_CMAKE_PATH "${FAST_LIO_RUNTIME_DIR}" FAST_LIO_RUNTIME_DIR)
-if(NOT FAST_LIO_RUNTIME_DIR MATCHES "/$")
-  set(FAST_LIO_RUNTIME_DIR "${FAST_LIO_RUNTIME_DIR}/")
-endif()
-add_definitions(-DROOT_DIR=\"${FAST_LIO_RUNTIME_DIR}\")
+add_definitions(-DROOT_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/\")
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fexceptions" )
 set(CMAKE_CXX_STANDARD 14)
@@ -93,13 +86,7 @@ catkin_package(
 
 add_executable(fastlio_mapping src/laserMapping.cpp include/ikd-Tree/ikd_Tree.cpp src/preprocess.cpp)
 add_dependencies(fastlio_mapping ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
-target_link_libraries(fastlio_mapping ${catkin_LIBRARIES} ${PCL_LIBRARIES} ${PYTHON_LIBRARIES})
+# Link PCL's discovered libusb explicitly; the MVS SDK may install an older
+# library with the same SONAME in ld.so.cache, breaking indirect resolution.
+target_link_libraries(fastlio_mapping ${catkin_LIBRARIES} ${PCL_LIBRARIES} ${PYTHON_LIBRARIES} ${LIBUSB_1_LIBRARY})
 target_include_directories(fastlio_mapping PRIVATE ${PYTHON_INCLUDE_DIRS})
-
-install(TARGETS fastlio_mapping
-  RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
-)
-
-install(DIRECTORY launch config
-  DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}
-)

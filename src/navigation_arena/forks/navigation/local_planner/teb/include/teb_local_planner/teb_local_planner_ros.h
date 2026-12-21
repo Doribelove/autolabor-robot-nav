@@ -226,8 +226,7 @@ protected:
 
   /**
     * @brief Update internal obstacle vector based on occupied costmap cells
-    * @remarks Nearby boundary cells are added as point obstacles; the complete
-    * costmap remains authoritative for trajectory feasibility checking.
+    * @remarks All occupied cells will be added as point obstacles.
     * @remarks All previous obstacles are cleared.
     * @sa updateObstacleContainerWithCostmapConverter
     * @todo Include temporal coherence among obstacle msgs (id vector)
@@ -345,7 +344,8 @@ protected:
    * @brief Saturate the translational and angular velocity to given limits.
    * 
    * The limit of the translational velocity for backwards driving can be changed independently.
-   * Set max_vel_x_backwards to zero to disable reverse output.
+   * Do not choose max_vel_x_backwards <= 0. If no backward driving is desired, change the optimization weight for
+   * penalizing backwards driving instead.
    * @param[in,out] vx The translational velocity that should be saturated.
    * @param[in,out] vy Strafing velocity which can be nonzero for holonomic robots
    * @param[in,out] omega The angular velocity that should be saturated.
@@ -356,42 +356,6 @@ protected:
    */
   void saturateVelocity(double& vx, double& vy, double& omega, double max_vel_x, double max_vel_y,
                         double max_vel_theta, double max_vel_x_backwards) const;
-
-  /**
-   * @brief Testable implementation of saturateVelocity without constructing ROS plugin loaders.
-   * @param use_proportional_saturation Scale all velocity components together if true
-   */
-  static void saturateVelocityCommand(double& vx, double& vy, double& omega, double max_vel_x,
-                                      double max_vel_y, double max_vel_theta,
-                                      double max_vel_x_backwards, bool use_proportional_saturation);
-
-  /**
-   * @brief Enforce an action-level longitudinal gear after optimization.
-   * @return true if the command already matched the requested gear
-   */
-  static bool enforceMotionDirectionCommand(double& vx, double& vy,
-                                            double& omega,
-                                            int motion_direction_mode);
-
-  /**
-   * @brief Return true when a dynamic fixed-gear change invalidates a warm-start band.
-   *
-   * A band optimized for the preceding side of a cusp must never be reused
-   * after the action changes between forward, automatic and reverse motion.
-   */
-  static bool motionDirectionChangeRequiresReinitialization(
-      int previous_mode, int requested_mode);
-
-  /**
-   * @brief Project a twist command onto the hard carlike curvature bound.
-   *
-   * TEB's turning-radius edge is a soft optimization constraint.  A physical
-   * Ackermann base cannot execute the residual near-zero-v/high-omega command,
-   * so the final Twist contract must enforce |omega| <= |vx| / radius.
-   */
-  static void enforceMinimumTurningRadiusCommand(double vx,
-                                                 double min_turning_radius,
-                                                 double& omega);
 
   
   /**
@@ -479,7 +443,6 @@ private:
     
   // flags
   bool initialized_; //!< Keeps track about the correct initialization of this class
-  bool reinitialize_on_global_plan_; //!< Discard a warm-start band whenever a continuously replanned global path is installed
 
 public:
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
@@ -488,3 +451,5 @@ public:
 }; // end namespace teb_local_planner
 
 #endif // TEB_LOCAL_PLANNER_ROS_H_
+
+

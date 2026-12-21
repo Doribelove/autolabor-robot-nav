@@ -16,12 +16,11 @@ import yaml
 from autolabor_fod_control.visual_servo import (
     ACQUIRE,
     APPROACH,
-    EDGE_ARMED,
-    LOSS_CONFIRM,
-    REACQUIRE,
-    STEER_SETTLE,
+    TRACK_WAIT,
+    BLIND_ADVANCE,
     AssociationConfig,
     BlindDistanceTracker,
+    EdgeTurnCarry,
     MotionLease,
     PixelDetection,
     TerminalSensorFence,
@@ -31,12 +30,11 @@ from autolabor_fod_control.visual_servo import (
     approach_speed,
     blind_goal_reached,
     curvature_from_pixel_error,
-    depth_rejection_reason,
     find_forbidden_publishers,
     horizontal_error,
     interpolate_planar_pose,
     matching_detections,
-    nearest_depth_target,
+    off_center_steering_curvature,
     renew_motion_lease_now,
     terminal_feedback_is_fresh,
     terminal_sensor_fence_unchanged,
@@ -55,8 +53,6 @@ CONFIG_PATH = (
 LAUNCH_PATH = (
     pathlib.Path(__file__).resolve().parents[1] / "launch" / "visual_recovery.launch"
 )
-CFG_PATH = pathlib.Path(__file__).resolve().parents[1] / "cfg" / "VisualServo.cfg"
-CMAKE_PATH = pathlib.Path(__file__).resolve().parents[1] / "CMakeLists.txt"
 NODE_SPEC = importlib.util.spec_from_file_location(
     "fod_visual_servo_node_under_test", NODE_PATH
 )
@@ -78,11 +74,6 @@ def detection(
     confidence=0.90,
     box_width=100.0,
     box_height=80.0,
-    depth_valid=True,
-    depth_m=2.0,
-    depth_mad_m=0.02,
-    depth_sample_count=200,
-    depth_valid_fraction=0.90,
 ):
     v = q * (HEIGHT - 1)
     return PixelDetection(
@@ -95,15 +86,97 @@ def detection(
         height=box_height,
         anchor_u=u,
         anchor_v=v,
-        depth_valid=depth_valid,
-        depth_m=depth_m,
-        depth_mad_m=depth_mad_m,
-        depth_sample_count=depth_sample_count,
-        depth_valid_fraction=depth_valid_fraction,
     )
 
 
+class EdgeTurnTest(unittest.TestCase):
+    def test_only_a_large_pixel_and_depth_offset_with_an_established_turn_qualifies(self):
+        for filtered, raw, lateral, previous in (
+                (.69, .80, -.60, -.30), (.8, .69, -.60, -.30), (.8, .8, -.49, -.30),
+                (.8, -.8, -.60, -.30), (.8, .8, None, -.30), (.8, .8, -.60, .30)):
+            with self.subTest(filtered=filtered, raw=raw, lateral=lateral, previous=previous):
+                turn = EdgeTurnCarry()
+                turn.observe(filtered, raw, lateral, -.30, previous, 11.0)
+                self.assertEqual(turn.apply(0.0, previous, (0., 0.), 10.), 0.)
+                self.assertEqual(turn.state, "ready")
+
+    def test_left_and_right_release_smoothly_once_by_odometry(self):
+        for side in (-1., 1.):
+            with self.subTest(side=side):
+                turn = EdgeTurnCarry()
+                turn.observe(-side*.75, -side*.80, side*.55, side*.32, side*.26, 11.3)
+                self.assertEqual(turn.apply(side*.32, side*.26, (0., 0.), 10.), side*.32)
+                self.assertEqual(turn.apply(side*.24, side*.32, (.1, 0.), 10.2), side*.24)
+                self.assertEqual(turn.state, "armed")
+                self.assertAlmostEqual(turn.apply(0., side*.24, (1., 0.), 11.), side*.24)
+                self.assertAlmostEqual(turn.apply(0., side*.24, (1.125, 0.), 11.2), side*.12)
+                self.assertEqual(turn.apply(0., side*.12, (1.25, 0.), 11.5), 0.)
+                turn.observe(-side*.8, -side*.8, side*.7, side*.32, side*.32, 15.)
+                self.assertEqual(turn.apply(0., side*.32, (1.4, 0.), 12.), 0.)
+                self.assertEqual(turn.state, "spent")
+
+    def test_opposed_steer_expired_sighting_and_stationary_deadline(self):
+        for condition in ("opposite", "deadline", "lost_odom", "stale"):
+            with self.subTest(condition=condition):
+                turn = EdgeTurnCarry()
+                turn.observe(-.8, -.8, .7, .3, .25, 11.)
+                if condition == "stale":
+                    self.assertEqual(turn.apply(0., .25, (0., 0.), 11.1), 0.)
+                    continue
+                self.assertEqual(turn.apply(0., .25, (0., 0.), 10.), .25)
+                command, xy, now = {
+                    "opposite": (-.05, (0., 0.), 10.1),
+                    "deadline": (0., (0., 0.), 11.21),
+                    "lost_odom": (0., None, 10.1),
+                }[condition]
+                self.assertEqual(turn.apply(command, .25, xy, now), command)
+                self.assertEqual(turn.state, "spent")
+
+    def test_same_budget_across_approach_blind_crossing_and_group_retry(self):
+        node = FOD_NODE.FodVisualServoNode.__new__(FOD_NODE.FodVisualServoNode)
+        node.group_pickup_key, node.last_carried_pickup_key = "run/0", None
+        node.approach_progress_step_m = node.blind_progress_step_m = .02
+        node._clear_run_metrics()
+        node.target_u_px, node.expected_image_width = 640., 1280
+        node.machine = SimpleNamespace(locked=SimpleNamespace(anchor_u=1152., track_id=18))
+        node.machine_config = TargetMachineConfig(recovery_loss_grace_sec=1.)
+        node.phase, node.target_visible = APPROACH, True
+        node.last_locked_frame = SimpleNamespace(receipt_monotonic=10.)
+        node.horizontal_error_value, node.target_lateral_m = .8, -.55
+        pose = SimpleNamespace(x=0., y=0.)
+        with mock.patch.object(FOD_NODE.rospy, "loginfo") as log:
+            self.assertEqual(node._pickup_curvature(-.32, -.30, pose, 10.), -.32)
+            node.machine.locked.anchor_u, node.horizontal_error_value = 640., 0.
+            node.target_lateral_m = -.03
+            self.assertEqual(node._pickup_curvature(.00011, -.32, pose, 10.2), -.30)
+            node.phase = BLIND_ADVANCE
+            pose.x = .125
+            self.assertAlmostEqual(node._pickup_curvature(0., -.30, pose, 10.6), -.15)
+            pose.x = .26
+            self.assertEqual(node._pickup_curvature(0., -.15, pose, 10.8), 0.)
+            log.assert_called_once()
+        self.assertEqual(node.last_carried_pickup_key, "run/0")
+        node._clear_run_metrics()
+        self.assertEqual(node.edge_turn.state, "spent")
+        node.group_pickup_key = "run/1"
+        node._clear_run_metrics()
+        self.assertEqual(node.edge_turn.state, "ready")
+
+
 class PixelControllerTest(unittest.TestCase):
+    def test_off_center_gain_scales_wheel_angle_symmetrically_and_respects_limit(self):
+        wheelbase = 0.65
+        limit = math.tan(math.radians(12.0)) / wheelbase
+        for direction in (-1, 1):
+            for error, old_deg, expected_deg in (
+                    (0.29, 6.0, 6.0), (0.30, 8.0, 8.0), (0.375, 8.0, 9.0),
+                    (0.45, 8.0, 10.0), (0.497, 9.75, 12.0), (0.85, 12.0, 12.0)):
+                with self.subTest(direction=direction, error=error):
+                    demand = direction * math.tan(math.radians(old_deg)) / wheelbase
+                    changed = off_center_steering_curvature(demand, -direction * error, wheelbase, limit, 1.25)
+                    self.assertAlmostEqual(math.degrees(math.atan(wheelbase * changed)), direction * expected_deg)
+                    self.assertEqual(off_center_steering_curvature(demand, error, wheelbase, limit, 1.0), demand)
+
     def test_image_right_commands_negative_ros_yaw_curvature(self):
         error = horizontal_error(TARGET_U + 128.0, TARGET_U, WIDTH)
         curvature = curvature_from_pixel_error(
@@ -141,6 +214,44 @@ class PixelControllerTest(unittest.TestCase):
 
 
 class AcquisitionCaptureRangeTest(unittest.TestCase):
+    def test_zed_pickup_and_detection_share_top_edge(self):
+        from roslaunch.config import ROSLaunchConfig
+        from roslaunch.xmlloader import XmlLoader
+        config = ROSLaunchConfig()
+        XmlLoader().load(str(LAUNCH_PATH), config, argv=['camera_driver:=zed'], verbose=False)
+        param = lambda key: config.params['/fod_visual_servo/' + key].value
+        node = self.make_node()
+        node.min_acquire_anchor_v_fraction = param('min_acquire_anchor_v_fraction')
+        node.max_acquire_anchor_v_fraction = param('max_acquire_anchor_v_fraction')
+        node.machine_config = TargetMachineConfig(
+            roi_top_fraction=param('roi_top_fraction'),
+            roi_bottom_fraction=param('roi_bottom_fraction'),
+            recovery_region_top_fraction=param('recovery_region_top_fraction'),
+            recovery_region_width_fraction=param('recovery_region_width_fraction'),
+            select_nearest_by_depth=True)
+        for fraction in (.05, .45, .469, .47, .49, .50, .75, 1.0):
+            with self.subTest(fraction=fraction):
+                v = fraction * 719
+                d = PixelDetection(0, 'Metal', .8, 610, v-20, 20, 20,
+                                   TARGET_U, v, track_id=1, depth_valid=True,
+                                   depth_m=1., range_m=1.1)
+                frame = SimpleNamespace(candidates=(d,), width=1280, height=720)
+                candidates, reason = node._acquisition_candidates(frame)
+                if fraction >= .47:
+                    self.assertEqual(candidates, (d,))
+                    self.assertEqual(reason, '')
+                else:
+                    self.assertEqual(candidates, ())
+                    self.assertTrue(reason)
+                self.assertEqual(node.machine_config.in_recovery_region(d, 1280, 720, TARGET_U),
+                                 fraction >= .47)
+        left, top, right, bottom = node.machine_config.recovery_region(1280, 720, TARGET_U)
+        self.assertAlmostEqual(top, 337.93)
+        self.assertAlmostEqual(bottom, 719.)
+        self.assertAlmostEqual(left, TARGET_U - 422.4)
+        self.assertAlmostEqual(right, TARGET_U + 422.4)
+        self.assertEqual(param('verification_roi_top_fraction'), .5)
+
     @staticmethod
     def make_node():
         node = FOD_NODE.FodVisualServoNode.__new__(FOD_NODE.FodVisualServoNode)
@@ -148,11 +259,8 @@ class AcquisitionCaptureRangeTest(unittest.TestCase):
         node.max_acquire_anchor_v_fraction = 0.80
         node.acquire_max_abs_horizontal_error = 0.65
         node.min_confidence = 0.30
+        node.machine_config = TargetMachineConfig()
         node.target_u_px = TARGET_U
-        node.require_depth_for_acquisition = True
-        node.nearest_depth_hysteresis_m = 0.10
-        node.association_config = AssociationConfig()
-        node.machine = TargetPhaseMachine(TargetMachineConfig(), node.association_config)
         return node
 
     @staticmethod
@@ -169,83 +277,27 @@ class AcquisitionCaptureRangeTest(unittest.TestCase):
         self.assertEqual(config["acquire_max_abs_horizontal_error"], 0.65)
         self.assertEqual(config["max_runtime_horizontal_error"], 0.70)
         self.assertEqual(config["min_confidence"], 0.30)
-        self.assertNotIn("raw_can_query_interval_sec", config)
-        self.assertNotIn("canbus_service", config)
-        self.assertEqual(config["raw_can_timeout_sec"], 8.00)
-        self.assertTrue(config["require_depth_for_acquisition"])
-        self.assertEqual(config["min_target_depth_m"], 0.35)
-        self.assertEqual(config["max_target_depth_m"], 5.0)
-        self.assertEqual(config["nearest_depth_hysteresis_m"], 0.10)
-        self.assertEqual(config["locked_depth_invalid_abort_frames"], 5)
         self.assertEqual(config["association_max_anchor_distance_ratio"], 0.18)
-        self.assertEqual(config["duplicate_detection_min_iou"], 0.80)
-        self.assertEqual(
-            config["duplicate_detection_max_anchor_distance_ratio"], 0.02
-        )
-        self.assertEqual(config["duplicate_detection_max_depth_delta_m"], 0.15)
-        self.assertEqual(config["early_loss_grace_frames"], 20)
-        self.assertEqual(config["early_loss_max_frames"], 60)
-        self.assertEqual(config["far_speed_mps"], 0.20)
-        self.assertEqual(config["near_speed_mps"], 0.20)
+        self.assertEqual(config["far_speed_mps"], 0.60)
+        self.assertEqual(config["near_speed_mps"], 0.60)
         self.assertEqual(config["approach_min_command_speed_mps"], 0.20)
-        self.assertEqual(config["detection_timeout_sec"], 0.50)
-        self.assertEqual(config["source_stamp_timeout_sec"], 0.50)
         self.assertEqual(config["max_linear_acceleration_mps2"], 4.00)
-        self.assertEqual(config["blind_speed_mps"], 0.20)
+        self.assertEqual(config["blind_speed_mps"], 0.60)
 
-    def test_launch_confidence_override_matches_yaml_default(self):
-        with CONFIG_PATH.open(encoding="utf-8") as stream:
-            config = yaml.safe_load(stream)
-        root = ET.parse(str(LAUNCH_PATH)).getroot()
-        launch_arg = next(
-            item for item in root.findall("arg") if item.get("name") == "min_confidence"
-        )
-        self.assertEqual(float(launch_arg.get("default")), config["min_confidence"])
+    def test_launch_confidence_uses_camera_profile_and_explicit_override(self):
+        from roslaunch.config import ROSLaunchConfig
+        from roslaunch.xmlloader import XmlLoader
 
-    def test_lock_confidence_is_exposed_as_a_bounded_dynamic_parameter(self):
-        cfg = CFG_PATH.read_text(encoding="utf-8")
-        cmake = CMAKE_PATH.read_text(encoding="utf-8")
-        self.assertIn('"min_confidence"', cfg)
-        self.assertRegex(
-            cfg,
-            r'"min_confidence",\s*double_t,[\s\S]*?0\.30,\s*0\.25,\s*0\.95',
-        )
-        self.assertIn("generate_dynamic_reconfigure_options(", cmake)
-        self.assertIn("cfg/VisualServo.cfg", cmake)
-
-    def test_visual_controller_observes_can_but_never_owns_periodic_queries(self):
-        source = NODE_PATH.read_text(encoding="utf-8")
-        self.assertNotIn("CanBusService", source)
-        self.assertNotIn("/canbus_server", source)
-        self.assertNotIn("canbus_proxy", source)
-        self.assertIn("def _check_raw_can(self):", source)
-        self.assertIn('"raw_can_query_owner": self.expected_driver_node', source)
-
-    def test_launch_exposes_the_approved_model_contract(self):
-        with CONFIG_PATH.open(encoding="utf-8") as stream:
-            config = yaml.safe_load(stream)
-        root = ET.parse(str(LAUNCH_PATH)).getroot()
-        launch_args = {
-            item.get("name"): item.get("default") for item in root.findall("arg")
-        }
-        self.assertEqual(
-            config["expected_model_sha256"],
-            launch_args["expected_model_sha256"],
-        )
-        self.assertEqual(
-            config["allowed_class_names"],
-            launch_args["allowed_class_names"].split(","),
-        )
-        node = root.find("node")
-        parameters = {
-            item.get("name"): item.get("value") for item in node.findall("param")
-        }
-        self.assertEqual(
-            "$(arg expected_model_sha256)", parameters["expected_model_sha256"]
-        )
-        self.assertEqual(
-            "$(arg allowed_class_names)", parameters["allowed_class_names"]
-        )
+        for args, expected in (
+            (["camera_driver:=hikrobot"], 0.30),
+            (["camera_driver:=zed"], 0.12),
+            (["camera_driver:=zed", "min_confidence:=0.40"], 0.40),
+        ):
+            with self.subTest(args=args):
+                config = ROSLaunchConfig()
+                XmlLoader().load(str(LAUNCH_PATH), config, argv=args, verbose=False)
+                self.assertAlmostEqual(
+                    config.params["/fod_visual_servo/min_confidence"].value, expected)
 
     def test_stable_targets_well_left_or_right_of_center_can_be_acquired(self):
         node = self.make_node()
@@ -282,61 +334,6 @@ class AcquisitionCaptureRangeTest(unittest.TestCase):
         self.assertIn("confidence 0.290", reason)
         self.assertIn("threshold 0.300", reason)
 
-    def test_multiple_targets_select_the_nearest_valid_depth(self):
-        node = self.make_node()
-        farther = detection(u=TARGET_U - 120.0, depth_m=3.20)
-        nearest = detection(u=TARGET_U + 90.0, depth_m=1.45)
-        frame = SimpleNamespace(
-            candidates=(farther, nearest),
-            observations=(farther, nearest),
-            width=WIDTH,
-            height=HEIGHT,
-        )
-        candidates, reason = node._acquisition_candidates(frame)
-        self.assertEqual(candidates, (nearest,))
-        self.assertEqual(reason, "")
-
-    def test_pending_target_hysteresis_prevents_depth_jitter_switch(self):
-        node = self.make_node()
-        pending = detection(u=TARGET_U - 100.0, depth_m=2.00)
-        node.machine.pending = pending
-        same_target = detection(u=TARGET_U - 96.0, depth_m=2.06)
-        # This second object is still inside the broad association envelope;
-        # the best spatial match must retain the pending target.
-        marginally_nearer = detection(u=TARGET_U + 100.0, depth_m=2.00)
-        frame = SimpleNamespace(
-            candidates=(same_target, marginally_nearer),
-            observations=(same_target, marginally_nearer),
-            width=WIDTH,
-            height=HEIGHT,
-        )
-        candidates, _ = node._acquisition_candidates(frame)
-        self.assertEqual(candidates, (same_target,))
-
-    def test_clear_nearest_target_change_resets_acquisition_hits(self):
-        node = self.make_node()
-        pending = detection(u=TARGET_U - 100.0, depth_m=2.00)
-        node.machine.pending = pending
-        node.machine.pending_hits = 4
-        same_target = detection(u=TARGET_U - 96.0, depth_m=2.05)
-        clearly_nearer = detection(u=TARGET_U + 100.0, depth_m=1.70)
-        frame = SimpleNamespace(
-            candidates=(same_target, clearly_nearer),
-            observations=(same_target, clearly_nearer),
-            width=WIDTH,
-            height=HEIGHT,
-        )
-        candidates, _ = node._acquisition_candidates(frame)
-        self.assertEqual(candidates, (clearly_nearer,))
-        self.assertIsNone(node.machine.pending)
-        self.assertEqual(node.machine.pending_hits, 0)
-
-    def test_unusable_depth_has_an_explicit_motion_rejection(self):
-        target = detection(depth_valid=False, depth_m=float("nan"))
-        reason = depth_rejection_reason(target, 0.35, 15.0, 20, 0.20, 0.35)
-        self.assertIn("unavailable", reason)
-        self.assertIsNone(nearest_depth_target((target,)))
-
     def test_off_center_target_keeps_proven_chassis_start_speed(self):
         error = -0.60
         shaped_speed = approach_speed(
@@ -358,51 +355,20 @@ class AcquisitionCaptureRangeTest(unittest.TestCase):
 class TargetPhaseMachineTest(unittest.TestCase):
     def setUp(self):
         self.config = TargetMachineConfig(
-            acquire_frames=3,
-            bottom_fraction=0.88,
-            bottom_center_tolerance_fraction=0.05,
-            bottom_confirm_frames=3,
-            min_approach_distance_m=0.10,
-            min_vertical_progress_fraction=0.06,
-            loss_confirm_frames=5,
-            loss_confirm_min_sec=0.20,
-            early_loss_grace_frames=2,
-            early_loss_max_frames=4,
-            filter_alpha=0.35,
-        )
+            acquire_frames=3, filter_alpha=0.35)
         self.machine = TargetPhaseMachine(self.config, AssociationConfig())
         self.stamp = 1.0
 
     def step(self, candidates, distance=0.0, dt=0.05):
         self.stamp += dt
         return self.machine.process_frame(
-            candidates,
-            WIDTH,
-            HEIGHT,
-            TARGET_U,
-            distance,
-            self.stamp,
-        )
+            candidates, WIDTH, HEIGHT, TARGET_U, distance, self.stamp)
 
     def acquire(self):
-        decision = None
         for _ in range(self.config.acquire_frames):
             decision = self.step([detection()])
         self.assertEqual(decision.state, APPROACH)
         self.assertTrue(decision.acquired)
-        return decision
-
-    def arm_bottom_gate(self):
-        self.acquire()
-        decision = None
-        # Move down in small spatially-associated increments, then hold long
-        # enough for both the pixel EMA and consecutive bottom gate.
-        for index in range(1, 19):
-            q = 0.50 + index * (0.42 / 18.0)
-            decision = self.step([detection(q=q)], distance=0.20)
-        for _ in range(8):
-            decision = self.step([detection(q=0.92)], distance=0.20)
-        self.assertEqual(decision.state, EDGE_ARMED)
         return decision
 
     def test_requires_consecutive_unique_frames_to_acquire(self):
@@ -413,66 +379,87 @@ class TargetPhaseMachineTest(unittest.TestCase):
         self.assertIn("multiple", ambiguous.reason)
         self.assertIsNone(ambiguous.target)
 
-    def test_early_loss_stops_and_never_enters_blind_transition(self):
+    def test_loss_before_bottom_starts_advance_on_first_missing_frame(self):
         self.acquire()
-        decision = None
-        for expected_missing in range(1, self.config.early_loss_grace_frames + 1):
-            decision = self.step([], distance=0.02)
-            self.assertEqual(decision.state, APPROACH)
-            self.assertIn("briefly missing %d/" % expected_missing, decision.reason)
-            self.assertFalse(decision.enter_steer_settle)
+        decision = self.step([], distance=0.02, dt=0.06)
+        self.assertEqual(decision.state, BLIND_ADVANCE)
+        self.assertFalse(decision.fault)
+        self.assertEqual(self.machine.loss_started_stamp, self.stamp)
+        self.assertTrue(decision.enter_blind_advance)
 
-        decision = self.step([], distance=0.02)
-        self.assertEqual(decision.state, REACQUIRE)
-        self.assertFalse(decision.enter_steer_settle)
-        for _ in range(
-            self.config.early_loss_max_frames
-            - self.config.early_loss_grace_frames
-            - 1
-        ):
-            decision = self.step([], distance=0.02)
-        self.assertTrue(decision.fault)
-        self.assertNotEqual(decision.state, STEER_SETTLE)
-
-    def test_nonmatching_visible_target_stops_without_dropout_grace(self):
+    def test_nonmatching_object_does_not_replace_lost_target(self):
         self.acquire()
         decision = self.step([detection(u=1000.0)], distance=0.02)
-        self.assertEqual(decision.state, REACQUIRE)
-        self.assertIn("stopped for reacquisition", decision.reason)
+        self.assertEqual(decision.state, BLIND_ADVANCE)
+        self.assertEqual(decision.target.anchor_u, TARGET_U)
+        self.assertFalse(decision.fault)
 
-    def test_bottom_gate_and_five_fresh_empty_frames_enable_settle(self):
-        self.arm_bottom_gate()
-        decision = self.step([], distance=0.20, dt=0.06)
-        self.assertEqual(decision.state, LOSS_CONFIRM)
-        self.assertFalse(decision.enter_steer_settle)
-        for _ in range(3):
-            decision = self.step([], distance=0.20, dt=0.06)
-            self.assertFalse(decision.enter_steer_settle)
-        decision = self.step([], distance=0.20, dt=0.06)
-        self.assertEqual(decision.state, STEER_SETTLE)
-        self.assertTrue(decision.enter_steer_settle)
+    def test_cropped_ground_band_does_not_require_bottom_entry(self):
+        self.config = replace(self.config, roi_top_fraction=.25, roi_bottom_fraction=.625)
+        self.machine = TargetPhaseMachine(self.config, AssociationConfig())
+        for _ in range(self.config.acquire_frames):
+            decision = self.step([detection(q=.25 + .375 * .55)])
+        self.assertEqual(decision.state, APPROACH)
+        for _ in range(5):
+            decision = self.step([], distance=.02, dt=.06)
+        self.assertEqual(decision.state, BLIND_ADVANCE)
+        self.assertTrue(self.machine.recovery_ready)
 
-    def test_single_bottom_dropout_can_reacquire_same_target(self):
-        self.arm_bottom_gate()
-        self.assertEqual(self.step([], distance=0.20).state, LOSS_CONFIRM)
-        reacquired = self.step([detection(q=0.92)], distance=0.20)
-        self.assertEqual(reacquired.state, EDGE_ARMED)
-        self.assertFalse(reacquired.fault)
-
-    def test_prearm_dropout_resets_consecutive_bottom_frames(self):
-        self.acquire()
-        # alpha=0.35 needs a gradual descent before bottom-ready frames.
-        for index in range(1, 19):
-            q = 0.50 + index * (0.42 / 18.0)
-            self.step([detection(q=q)], distance=0.20)
-        self.machine.bottom_hits = self.config.bottom_confirm_frames - 1
-        lost = self.step([], distance=0.20)
-        self.assertEqual(lost.state, APPROACH)
-        self.assertIn("briefly missing", lost.reason)
-        self.assertEqual(self.machine.bottom_hits, 0)
-        recovered = self.step([detection(q=0.92)], distance=0.20)
+    def test_short_dropout_before_region_keeps_approaching(self):
+        for _ in range(self.config.acquire_frames):
+            self.step([detection(q=.4)])
+        self.assertFalse(self.machine.recovery_ready)
+        self.assertEqual(self.step([]).state, APPROACH)
+        recovered = self.step([detection(u=TARGET_U + 100, q=.45)])
         self.assertEqual(recovered.state, APPROACH)
-        self.assertEqual(self.machine.bottom_hits, 1)
+        self.assertFalse(recovered.fault)
+
+    def test_long_dropout_before_region_waits_then_resumes_same_target(self):
+        for _ in range(self.config.acquire_frames):
+            self.step([detection(q=.4)])
+        for _ in range(9):
+            decision = self.step([])
+        self.assertEqual(decision.state, TRACK_WAIT)
+        self.assertFalse(decision.fault)
+        recovered = self.step([detection(q=.43)])
+        self.assertEqual(recovered.state, APPROACH)
+        self.assertFalse(recovered.fault)
+
+    def test_recovery_region_entry_latches_through_boundary_jitter(self):
+        for _ in range(self.config.acquire_frames):
+            self.step([detection(q=.49)])
+        self.assertFalse(self.machine.recovery_ready)
+        self.step([detection(q=.51)])
+        self.assertTrue(self.machine.recovery_ready)
+        self.step([detection(q=.48)])
+        self.assertTrue(self.machine.recovery_ready)
+        self.assertEqual(self.step([]).state, BLIND_ADVANCE)
+
+    def test_recovery_region_matches_zed_mask_and_principal_point(self):
+        config = replace(self.config, roi_top_fraction=.25, roi_bottom_fraction=.625)
+        left, top, right, bottom = config.recovery_region(1280,720,620.0)
+        self.assertAlmostEqual(left,236.0)
+        self.assertAlmostEqual(right,1004.0)
+        self.assertAlmostEqual(top,.4375*719)
+        self.assertAlmostEqual(bottom,.625*719)
+
+    def test_no_lock_and_empty_view_never_starts_crossing(self):
+        for _ in range(30):
+            decision = self.step([])
+        self.assertEqual(decision.state, ACQUIRE)
+        self.assertIsNone(decision.target)
+
+    def test_confirmed_advance_is_not_reset_by_target_reappearance(self):
+        self.acquire()
+        for _ in range(5):
+            decision = self.step([], dt=.06)
+        self.assertEqual(decision.state, BLIND_ADVANCE)
+        loss_stamp = self.machine.loss_started_stamp
+        for _ in range(5):
+            decision = self.step([detection(q=.5)])
+            self.assertEqual(decision.state, BLIND_ADVANCE)
+            self.assertFalse(decision.fault)
+            self.assertEqual(self.machine.loss_started_stamp, loss_stamp)
 
     def test_distant_interference_does_not_replace_locked_target(self):
         self.acquire()
@@ -490,77 +477,80 @@ class TargetPhaseMachineTest(unittest.TestCase):
         self.assertTrue(decision.fault)
         self.assertIn("multiple", decision.fault)
 
-    def test_cross_class_duplicate_boxes_keep_the_same_geometric_lock(self):
-        self.acquire()
-        primary = detection(
-            u=622.0,
-            q=0.51,
-            class_id=2,
-            class_name="paper",
-            confidence=0.75,
-            box_width=100.0,
-            box_height=80.0,
-            depth_m=1.984,
-        )
-        duplicate = detection(
-            u=622.5,
-            q=0.5102,
-            class_id=1,
-            class_name="plastic",
-            confidence=0.31,
-            box_width=102.0,
-            box_height=82.0,
-            depth_m=1.984,
-        )
-        decision = self.step([primary, duplicate], distance=0.01)
-        self.assertFalse(decision.fault)
-        self.assertEqual(decision.state, APPROACH)
-        self.assertIn(decision.target, (primary, duplicate))
-
-    def test_overlapping_boxes_with_different_depths_remain_ambiguous(self):
-        self.acquire()
-        near = detection(u=622.0, q=0.51, depth_m=1.90)
-        far = detection(
-            u=622.5,
-            q=0.5102,
-            class_id=1,
-            class_name="Plastic",
-            box_width=102.0,
-            box_height=82.0,
-            depth_m=2.20,
-        )
-        decision = self.step([near, far], distance=0.01)
-        self.assertTrue(decision.fault)
-        self.assertIn("multiple", decision.fault)
-
-    def test_raw_lateral_jump_cannot_hide_behind_pixel_filter_before_loss(self):
-        self.arm_bottom_gate()
-        # 160 px remains within the association distance on a 1280x1024
-        # image, while EMA(alpha=.35) moves only 56 px.  Safety gating must use
-        # the raw observation as well as the filtered control value.
-        jumped = self.step([detection(u=TARGET_U + 160.0, q=0.92)], distance=0.20)
-        self.assertTrue(jumped.fault)
-        self.assertIn("laterally", jumped.fault)
-
-    def test_raw_out_of_gate_frames_do_not_accumulate_bottom_confirmation(self):
-        self.acquire()
-        for index in range(1, 19):
-            q = 0.50 + index * (0.42 / 18.0)
-            self.step([detection(q=q)], distance=0.20)
-        for offset in (70.0, -70.0, 70.0, -70.0):
-            decision = self.step(
-                [detection(u=TARGET_U + offset, q=0.92)], distance=0.20
-            )
-            self.assertNotEqual(decision.state, EDGE_ARMED)
-            self.assertEqual(self.machine.bottom_hits, 0)
-
     def test_matching_can_survive_brief_class_jitter_without_target_jump(self):
         original = detection()
         jittered = detection(u=623.0, q=0.505, class_id=4, class_name="Tool")
         matches = matching_detections(
-            original, [jittered], WIDTH, HEIGHT, AssociationConfig()
-        )
+            original, [jittered], WIDTH, HEIGHT, AssociationConfig())
         self.assertEqual(matches, (jittered,))
+
+
+class RelaxedDepthAssociationTest(unittest.TestCase):
+    def test_requested_handoff_stop_is_not_reported_as_visual_abort(self):
+        node=FOD_NODE.FodVisualServoNode.__new__(FOD_NODE.FodVisualServoNode)
+        node.run_lock=threading.RLock()
+        node.operator_disable_requested=threading.Event()
+        node.operator_disable_requested.set()
+        node.phase=APPROACH
+        node._control_tick_locked=mock.Mock(side_effect=FOD_NODE.ControllerAbort(
+            'operator disable request inhibits motion'))
+        node._hard_stop=mock.Mock();node._reset_session=mock.Mock()
+        node._abort_locked=mock.Mock();node._publish_status=mock.Mock()
+        node._control_tick()
+        node._hard_stop.assert_called_once()
+        node._reset_session.assert_called_once_with(FOD_NODE.DISABLED,'motion disabled by operator')
+        node._abort_locked.assert_not_called()
+        node._control_tick_locked.side_effect=FOD_NODE.ControllerAbort('real odometry fault')
+        node._control_tick()
+        node._abort_locked.assert_called_once_with('real odometry fault')
+
+    def make_machine(self):
+        return TargetPhaseMachine(TargetMachineConfig(
+            acquire_frames=3,select_nearest_by_depth=True,
+            recovery_loss_grace_sec=.35,tracking_loss_grace_sec=.30))
+
+    def frame(self,m,ds,t):
+        return m.process_frame(ds,WIDTH,HEIGHT,620.,0.,t)
+
+    def obj(self,identity=1,q=.3,u=620.):
+        return replace(detection(u=u,q=q),track_id=identity,
+                       depth_valid=True,depth_m=3.,range_m=3.)
+
+    def test_id_and_class_changes_during_confirmation_keep_one_target(self):
+        m=self.make_machine()
+        self.frame(m,[self.obj()],1.)
+        alias=replace(self.obj(77),class_name='Plastic',class_id=2)
+        self.frame(m,[alias],1.05)
+        result=self.frame(m,[alias],1.10)
+        self.assertTrue(result.acquired)
+        self.assertEqual(result.target.track_id,77)
+
+    def test_brief_loss_inside_region_reconnects_before_crossing(self):
+        m=self.make_machine()
+        for i in range(3):self.frame(m,[self.obj(q=.6)],1+i*.05)
+        self.assertTrue(m.recovery_ready)
+        self.assertEqual(self.frame(m,[],1.15).state,APPROACH)
+        alias=replace(self.obj(77,q=.62,u=625.),class_name='Plastic',class_id=2,
+                      depth_valid=False,depth_m=0.,range_m=0.)
+        result=self.frame(m,[alias],1.25)
+        self.assertEqual(result.state,APPROACH)
+        self.assertEqual(result.target.track_id,77)
+        self.assertFalse(result.enter_blind_advance)
+        self.frame(m,[],1.3)
+        result=self.frame(m,[],1.7)
+        self.assertTrue(result.enter_blind_advance)
+
+    def test_nearby_known_bystander_does_not_replace_selected_target(self):
+        m=self.make_machine();near=self.obj(2,u=640.)
+        near=replace(near,depth_m=3.1,range_m=3.1)
+        for i in range(3):self.frame(m,[self.obj(),near],1+i*.05)
+        self.frame(m,[near],1.15)
+        result=self.frame(m,[near],1.5)
+        self.assertEqual(result.state,TRACK_WAIT)
+        self.assertEqual(result.target.track_id,1)
+        result=self.frame(m,[near,self.obj(77,u=625.)],1.55)
+        self.assertEqual(result.state,APPROACH)
+        self.assertEqual(result.target.track_id,77)
 
 
 class BlindOdometryAndLeaseTest(unittest.TestCase):
@@ -585,14 +575,15 @@ class BlindOdometryAndLeaseTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             interpolate_planar_pose(1.0, 0.0, 0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 2.1)
 
-    def test_blind_distance_uses_odometry_and_reaches_half_meter(self):
+    def test_blind_distance_uses_odometry_and_reaches_eighty_cm(self):
         tracker = BlindDistanceTracker(1.0, 2.0, 0.0)
-        progress = tracker.update(1.49, 2.0, 0.0, max_pose_step_m=0.50)
-        self.assertAlmostEqual(progress.path_m, 0.49)
-        self.assertLess(progress.path_m, 0.50)
-        progress = tracker.update(1.50, 2.0, 0.0, max_pose_step_m=0.10)
-        self.assertAlmostEqual(progress.path_m, 0.50)
-        self.assertAlmostEqual(progress.forward_m, 0.50)
+        progress = tracker.update(1.79, 2.0, 0.0, max_pose_step_m=0.80)
+        self.assertAlmostEqual(progress.path_m, 0.79)
+        self.assertFalse(blind_goal_reached(progress, 0.80))
+        progress = tracker.update(1.80, 2.0, 0.0, max_pose_step_m=0.10)
+        self.assertAlmostEqual(progress.path_m, 0.80)
+        self.assertAlmostEqual(progress.forward_m, 0.80)
+        self.assertTrue(blind_goal_reached(progress, 0.80))
 
     def test_blind_tracker_reports_lateral_and_heading_deviation(self):
         tracker = BlindDistanceTracker(0.0, 0.0, 0.0)
@@ -613,51 +604,43 @@ class BlindOdometryAndLeaseTest(unittest.TestCase):
         self.assertAlmostEqual(progress.forward_m, 0.0)
         self.assertFalse(blind_goal_reached(progress, 0.50))
 
-    def test_command_lease_fails_closed_before_point_three_seconds(self):
-        lease = MotionLease(lease_sec=0.25)
+    def test_command_survives_control_pauses_without_heartbeat_expiry(self):
+        lease = MotionLease()
         lease.set(0.08, 0.0, now=10.0, absolute_deadline=20.0)
-        self.assertEqual(lease.sample(10.24)[:2], (0.08, 0.0))
-        linear_x, curvature, reason = lease.sample(10.251)
-        self.assertEqual((linear_x, curvature), (0.0, 0.0))
-        self.assertIn("heartbeat", reason)
-        with self.assertRaises(RuntimeError):
-            lease.set(0.08, 0.0, now=10.26, absolute_deadline=20.0)
+        for now in (10.24, 10.251, 10.9, 15.0):
+            self.assertEqual(lease.sample(now), (0.08, 0.0, ""))
+        lease.stop()
+        self.assertEqual(lease.sample(15.1), (0.0, 0.0, ""))
 
-    def test_late_renewal_cannot_race_the_publisher_and_revive_command(self):
-        lease = MotionLease(lease_sec=0.25)
+    def test_delayed_control_update_can_replace_the_retained_command(self):
+        lease = MotionLease()
         lease.set(0.08, 0.0, now=10.0, absolute_deadline=20.0)
-        with self.assertRaises(RuntimeError):
-            lease.set(0.08, 0.0, now=10.30, absolute_deadline=20.0)
-        linear_x, curvature, reason = lease.sample(10.30)
-        self.assertEqual((linear_x, curvature), (0.0, 0.0))
-        self.assertIn("heartbeat", reason)
+        lease.set(0.20, 0.05, now=10.90, absolute_deadline=20.0)
+        self.assertEqual(lease.sample(11.0), (0.20, 0.05, ""))
 
-    def test_renewal_clock_is_sampled_after_a_hypothetical_lock_wait(self):
-        lease = MotionLease(lease_sec=0.25)
+    def test_absolute_deadline_still_applies_after_lock_wait(self):
+        lease = MotionLease()
         lease.set(0.08, 0.0, now=10.0, absolute_deadline=20.0)
-        stale_time_sampled_before_lock = 10.24
-        self.assertLess(stale_time_sampled_before_lock, lease.lease_deadline)
-
         with self.assertRaises(RuntimeError):
             renew_motion_lease_now(
                 lease,
                 0.08,
                 0.0,
-                absolute_deadline=20.0,
-                clock=lambda: 10.26,
+                absolute_deadline=30.0,
+                clock=lambda: 20.1,
             )
-        linear_x, curvature, reason = lease.sample(10.26)
+        linear_x, curvature, reason = lease.sample(20.1)
         self.assertEqual((linear_x, curvature), (0.0, 0.0))
-        self.assertIn("heartbeat", reason)
+        self.assertIn("absolute", reason)
 
     def test_live_renewal_does_not_extend_absolute_deadline(self):
-        lease = MotionLease(lease_sec=0.25)
+        lease = MotionLease()
         lease.set(0.08, 0.0, now=1.0, absolute_deadline=2.0)
         lease.set(0.08, 0.0, now=1.20, absolute_deadline=9.0)
         self.assertEqual(lease.absolute_deadline, 2.0)
 
     def test_absolute_deadline_also_fails_closed(self):
-        lease = MotionLease(lease_sec=1.0)
+        lease = MotionLease()
         lease.set(0.08, 0.0, now=1.0, absolute_deadline=1.2)
         linear_x, _, reason = lease.sample(1.2)
         self.assertEqual(linear_x, 0.0)
@@ -752,208 +735,19 @@ class GraphPolicyTest(unittest.TestCase):
         )
 
 
-class DynamicLockConfidenceTest(unittest.TestCase):
-    @staticmethod
-    def make_node(phase):
-        node = FOD_NODE.FodVisualServoNode.__new__(FOD_NODE.FodVisualServoNode)
-        node.run_lock = threading.Lock()
-        node.phase = phase
-        node.min_confidence = 0.30
-        node._publish_status = mock.Mock()
-        return node
-
-    def test_stopped_controller_accepts_and_reports_new_threshold(self):
-        node = self.make_node(FOD_NODE.DISABLED)
-        with mock.patch.object(FOD_NODE.rospy, "loginfo"):
-            config = node._dynamic_reconfigure_cb({"min_confidence": 0.35}, 0)
-        self.assertEqual(config["min_confidence"], 0.35)
-        self.assertEqual(node.min_confidence, 0.35)
-        node._publish_status.assert_called_once_with(force=True)
-
-    def test_active_controller_keeps_current_threshold(self):
-        node = self.make_node(FOD_NODE.APPROACH)
-        with mock.patch.object(FOD_NODE.rospy, "logwarn"):
-            config = node._dynamic_reconfigure_cb({"min_confidence": 0.25}, 0)
-        self.assertEqual(config["min_confidence"], 0.30)
-        self.assertEqual(node.min_confidence, 0.30)
-        node._publish_status.assert_not_called()
-
-    def test_non_finite_threshold_is_rejected(self):
-        node = self.make_node(FOD_NODE.ABORT)
-        with mock.patch.object(FOD_NODE.rospy, "logwarn"):
-            config = node._dynamic_reconfigure_cb({"min_confidence": math.nan}, 0)
-        self.assertEqual(config["min_confidence"], 0.30)
-        self.assertEqual(node.min_confidence, 0.30)
-        node._publish_status.assert_not_called()
-
-
-class LockedDepthGraceTest(unittest.TestCase):
-    @staticmethod
-    def make_node(phase=FOD_NODE.APPROACH):
-        node = FOD_NODE.FodVisualServoNode.__new__(FOD_NODE.FodVisualServoNode)
-        node.phase = phase
-        node.require_depth_for_acquisition = True
-        node.locked_depth_invalid_abort_frames = 5
-        node.locked_depth_invalid_frames = 0
-        node.association_config = AssociationConfig()
-        node.machine = TargetPhaseMachine(TargetMachineConfig(), node.association_config)
-        node.machine.state = phase
-        node.machine.locked = detection()
-        node.machine.filtered_u = TARGET_U
-        node.machine.filtered_v = 0.50 * (HEIGHT - 1)
-        node.machine.acquired_v_fraction = 0.50
-        node.machine.maximum_v_fraction = 0.50
-        return node
-
-    @staticmethod
-    def frame(*, valid=tuple(), rejected=tuple(), reasons=tuple()):
-        return SimpleNamespace(
-            candidates=valid,
-            depth_rejected=rejected,
-            depth_rejections=reasons,
-            width=WIDTH,
-            height=HEIGHT,
-        )
-
-    def test_first_four_matching_invalid_depth_frames_retain_visual_lock(self):
-        node = self.make_node()
-        invalid = detection(depth_valid=False, depth_m=math.nan)
-        frame = self.frame(
-            rejected=(invalid,),
-            reasons=("detection[0] Metal: registered depth is unavailable",),
-        )
-
-        for expected_count in range(1, 5):
-            candidates, reason = node._candidates_with_locked_depth_grace(frame)
-            self.assertEqual(candidates, (invalid,))
-            self.assertEqual(node.locked_depth_invalid_frames, expected_count)
-            self.assertIn("%d/5" % expected_count, reason)
-
-    def test_fifth_matching_invalid_depth_frame_aborts(self):
-        node = self.make_node()
-        invalid = detection(depth_valid=False, depth_m=math.nan)
-        frame = self.frame(
-            rejected=(invalid,),
-            reasons=("detection[0] Metal: registered depth is unavailable",),
-        )
-
-        for _ in range(4):
-            node._candidates_with_locked_depth_grace(frame)
-        with self.assertRaisesRegex(
-            FOD_NODE.ControllerAbort, "for 5 consecutive frames"
-        ):
-            node._candidates_with_locked_depth_grace(frame)
-
-    def test_detection_pipeline_keeps_moving_through_four_then_aborts(self):
-        node = self.make_node()
-        node.target_u_px = TARGET_U
-        node.approach_path_m = 0.20
-        node.horizontal_error_value = None
-        node.vertical_fraction_value = None
-        node.target_visible = True
-        node._start_approach_odometry = mock.Mock()
-        node._hard_stop = mock.Mock()
-        node._pause_approach_watchdog = mock.Mock()
-        invalid = detection(depth_valid=False, depth_m=math.nan)
-        frame = SimpleNamespace(
-            candidates=tuple(),
-            depth_rejected=(invalid,),
-            depth_rejections=(
-                "detection[0] Metal: registered depth is unavailable",
-            ),
-            observations=(invalid,),
-            width=WIDTH,
-            height=HEIGHT,
-            stamp_sec=100.0,
-            error="",
-        )
-        node._take_detection_events = mock.Mock(return_value=(frame,))
-
-        for expected_count in range(1, 5):
-            node._process_detection_events()
-            self.assertEqual(node.phase, FOD_NODE.APPROACH)
-            self.assertTrue(node.target_visible)
-            self.assertEqual(node.locked_depth_invalid_frames, expected_count)
-
-        with self.assertRaisesRegex(
-            FOD_NODE.ControllerAbort, "for 5 consecutive frames"
-        ):
-            node._process_detection_events()
-
-    def test_edge_armed_depth_jitter_does_not_look_like_disappearance(self):
-        node = self.make_node(FOD_NODE.EDGE_ARMED)
-        armed = detection(q=0.90)
-        node.machine.locked = armed
-        node.machine.filtered_u = armed.anchor_u
-        node.machine.filtered_v = armed.anchor_v
-        node.machine.acquired_v_fraction = 0.50
-        node.machine.maximum_v_fraction = 0.90
-        invalid = detection(q=0.90, depth_valid=False, depth_m=math.nan)
-        frame = self.frame(
-            rejected=(invalid,),
-            reasons=("detection[0] Metal: registered depth is unavailable",),
-        )
-
-        candidates, _reason = node._candidates_with_locked_depth_grace(frame)
-        decision = node.machine.process_frame(
-            candidates=candidates,
-            image_width=WIDTH,
-            image_height=HEIGHT,
-            target_u=TARGET_U,
-            approach_distance_m=0.20,
-            frame_stamp=100.0,
-        )
-
-        self.assertEqual(decision.state, EDGE_ARMED)
-        self.assertFalse(decision.fault)
-        self.assertEqual(node.locked_depth_invalid_frames, 1)
-
-    def test_valid_or_nonmatching_frame_resets_invalid_depth_counter(self):
-        node = self.make_node()
-        invalid = detection(depth_valid=False, depth_m=math.nan)
-        invalid_frame = self.frame(
-            rejected=(invalid,),
-            reasons=("detection[0] Metal: registered depth is unavailable",),
-        )
-        node._candidates_with_locked_depth_grace(invalid_frame)
-        node._candidates_with_locked_depth_grace(invalid_frame)
-
-        valid = detection(depth_valid=True, depth_m=1.8)
-        candidates, reason = node._candidates_with_locked_depth_grace(
-            self.frame(valid=(valid,))
-        )
-        self.assertEqual(candidates, (valid,))
-        self.assertEqual(reason, "")
-        self.assertEqual(node.locked_depth_invalid_frames, 0)
-
-        node._candidates_with_locked_depth_grace(invalid_frame)
-        unrelated = detection(
-            u=TARGET_U + 0.40 * WIDTH,
-            depth_valid=False,
-            depth_m=math.nan,
-        )
-        candidates, reason = node._candidates_with_locked_depth_grace(
-            self.frame(
-                rejected=(unrelated,),
-                reasons=(
-                    "detection[0] Metal: registered depth is unavailable",
-                ),
-            )
-        )
-        self.assertEqual(candidates, tuple())
-        self.assertEqual(reason, "")
-        self.assertEqual(node.locked_depth_invalid_frames, 0)
-
-
-class RawCanObservationTest(unittest.TestCase):
+class RawCanQuerySchedulingTest(unittest.TestCase):
     @staticmethod
     def make_node():
         node = FOD_NODE.FodVisualServoNode.__new__(FOD_NODE.FodVisualServoNode)
         node.sensor_lock = threading.Lock()
-        node.raw_can_timeout_sec = 5.0
+        node.raw_can_timeout_sec = 2.5
+        node.raw_can_query_interval_sec = 0.2
+        node.last_raw_query_monotonic = 0.0
+        node.raw_can_query_index = 0
+        node.canbus_proxy = mock.Mock()
         node.raw_can_status = {
             msg_type: (9.5, True, 0, "")
-            for msg_type in FOD_NODE.RAW_REQUIRED_TYPES
+            for msg_type in FOD_NODE.RAW_QUERY_ORDER
         }
         node.raw_can_fault_generation = 0
         node.session_raw_can_fault_generation = 0
@@ -962,13 +756,27 @@ class RawCanObservationTest(unittest.TestCase):
         node.phase = FOD_NODE.PRECHECK
         return node
 
-    def test_all_fresh_safe_m2_responses_pass_without_sending_a_query(self):
+    def test_queries_are_single_message_round_robin_not_a_four_item_burst(self):
         node = self.make_node()
 
         with mock.patch.object(FOD_NODE.time, "monotonic", return_value=10.0):
-            node._check_raw_can()
+            node._query_and_check_raw_can()
+        with mock.patch.object(FOD_NODE.time, "monotonic", return_value=10.1):
+            node._query_and_check_raw_can()
+        with mock.patch.object(FOD_NODE.time, "monotonic", return_value=10.21):
+            node._query_and_check_raw_can()
 
-    def test_observer_still_aborts_on_an_unsafe_value(self):
+        self.assertEqual(node.canbus_proxy.call_count, 2)
+        request_batches = [
+            call.args[0] for call in node.canbus_proxy.call_args_list
+        ]
+        self.assertTrue(all(len(batch) == 1 for batch in request_batches))
+        self.assertEqual(
+            [batch[0].msg_type for batch in request_batches],
+            [FOD_NODE.VCU_HARD_EMERGENCY, FOD_NODE.VCU_SOFT_EMERGENCY],
+        )
+
+    def test_round_robin_monitor_still_aborts_on_an_unsafe_value(self):
         node = self.make_node()
         node.raw_can_status[FOD_NODE.VCU_HARD_EMERGENCY] = (
             9.9,
@@ -979,34 +787,24 @@ class RawCanObservationTest(unittest.TestCase):
 
         with mock.patch.object(FOD_NODE.time, "monotonic", return_value=10.0):
             with self.assertRaisesRegex(FOD_NODE.ControllerAbort, "unsafe"):
-                node._check_raw_can()
+                node._query_and_check_raw_can()
 
-    def test_observer_aborts_when_an_m2_response_is_stale(self):
-        node = self.make_node()
-        node.raw_can_status[FOD_NODE.VCU_GAMEPAD_EMERGENCY] = (
-            4.9,
-            True,
-            0,
-            "",
-        )
-
-        with mock.patch.object(FOD_NODE.time, "monotonic", return_value=10.0):
-            with self.assertRaisesRegex(FOD_NODE.ControllerAbort, "stale"):
-                node._check_raw_can()
-
-    def test_external_estop_override_does_not_require_can_status(self):
+    def test_external_estop_override_neither_queries_nor_requires_can_status(self):
         node = self.make_node()
         node.external_estop_override = True
         node.raw_can_status.clear()
 
         with mock.patch.object(FOD_NODE.time, "monotonic", return_value=10.0):
-            node._check_raw_can()
+            node._query_and_check_raw_can()
+
+        node.canbus_proxy.assert_not_called()
 
 
 class ExternalEstopOverrideTest(unittest.TestCase):
     @staticmethod
     def make_graph_node(override):
         node = FOD_NODE.FodVisualServoNode.__new__(FOD_NODE.FodVisualServoNode)
+        node.phase = FOD_NODE.PRECHECK
         node.external_estop_override = override
         node.last_graph_check_monotonic = 0.0
         node.graph_check_interval_sec = 0.5
@@ -1020,6 +818,7 @@ class ExternalEstopOverrideTest(unittest.TestCase):
         node.chassis_status_topic = "/m2_driver/chassis_info"
         node.control_timeout_topic = "/m2_driver/control_timeout"
         node.canbus_topic = "/canbus_msg"
+        node.canbus_service = "/canbus_server"
         node.chassis_parameter_service = "/m2_driver/chassis_parameter"
         node.cmd_vel_topic = "/cmd_vel"
         node.ackermann_topic = "/ackerman_vel"
@@ -1075,7 +874,6 @@ class ExternalEstopOverrideTest(unittest.TestCase):
         node.session_invalid_wheel_generation = 0
         node.session_chassis_fault_generation = 0
         node.session_m2_bypass_event_generation = 0
-        node.detection_timeout_sec = 0.35
         node.camera_info_timeout_sec = 0.60
         node.odom_timeout_sec = 0.60
         node.wheel_angle_timeout_sec = 0.60
@@ -1155,7 +953,6 @@ class ExternalEstopOverrideTest(unittest.TestCase):
         node.mode_deadline_monotonic = 11.0
         node.final_stop_started_monotonic = 9.0
         node.final_stop_timeout_sec = 3.0
-        node.detection_timeout_sec = 0.35
         node.camera_info_timeout_sec = 0.60
         node.odom_timeout_sec = 0.60
         node.wheel_angle_timeout_sec = 0.60
@@ -1277,6 +1074,188 @@ class TerminalSensorFenceTest(unittest.TestCase):
                 **common
             )
         )
+
+
+class NearestSingleTargetTest(unittest.TestCase):
+    def test_full_frame_tracks_below_old_mask_then_crosses_once_after_loss(self):
+        def at(v):
+            return replace(self.near, y=v-25, height=25, anchor_v=v)
+        for stamp in (1., 1.05):
+            result = self.machine.process_frame([at(300)], 1280, 720, TARGET_U, 0., stamp)
+        self.assertEqual(result.state, APPROACH)
+        self.assertFalse(self.machine.recovery_ready)
+        for i, v in enumerate((370, 460, 550, 650, 710)):
+            result = self.machine.process_frame([at(v)], 1280, 720, TARGET_U, 0., 1.1+i*.05)
+            self.assertEqual(result.state, APPROACH)
+            self.assertEqual(result.target.track_id, self.near.track_id)
+            self.assertFalse(result.enter_blind_advance)
+        self.assertTrue(self.machine.recovery_ready)
+        result = self.machine.process_frame([], 1280, 720, TARGET_U, 0., 1.4)
+        self.assertEqual(result.state, BLIND_ADVANCE)
+        self.assertTrue(result.enter_blind_advance)
+        loss_stamp = self.machine.loss_started_stamp
+        result = self.machine.process_frame([self.other], 1280, 720, TARGET_U, .1, 1.45)
+        self.assertEqual(result.state, BLIND_ADVANCE)
+        self.assertEqual(self.machine.loss_started_stamp, loss_stamp)
+
+    def test_ros_detection_callback_passes_depth_and_ids_to_selector(self):
+        from collections import deque
+        from autolabor_fod_msgs.msg import FodDetection, FodDetectionArray
+        node=FOD_NODE.FodVisualServoNode.__new__(FOD_NODE.FodVisualServoNode)
+        node.expected_image_width=WIDTH
+        node.expected_image_height=HEIGHT
+        node.expected_camera_frame='left'
+        node.expected_model_sha256='a'*64
+        node.allowed_class_names={'Metal'}
+        node.min_confidence=.3
+        node.sensor_lock=threading.Lock()
+        node.last_detection_stamp=None
+        node.detection_sequence=0
+        node.detection_queue=deque(maxlen=8)
+        node.pickup_frames=deque(maxlen=48)
+        node.detection_queue_overflow=False
+        for stamp in (10,10.03):
+            message=FodDetectionArray()
+            message.header.stamp=FOD_NODE.rospy.Time.from_sec(stamp)
+            message.header.frame_id='left'
+            message.image_width=WIDTH
+            message.image_height=HEIGHT
+            message.model_sha256='a'*64
+            message.model_task='detect'
+            distant = replace(self.far, track_id=99, depth_m=12.0, range_m=12.1)
+            for d in (self.far,self.near,self.other,distant):
+                item=FodDetection()
+                item.class_name=d.class_name
+                item.confidence=d.confidence
+                item.bbox.x_offset=int(d.x)
+                item.bbox.y_offset=int(d.y)
+                item.bbox.width=int(d.width)
+                item.bbox.height=int(d.height)
+                item.anchor_px.x=d.anchor_u
+                item.anchor_px.y=d.anchor_v
+                item.track_id=d.track_id
+                item.depth_valid=d.depth_valid
+                item.depth_m=d.depth_m
+                item.range_m=d.range_m
+                message.detections.append(item)
+            node._detection_cb(message)
+            frame=node.detection_queue[-1]
+            self.assertEqual(frame.error,'')
+            self.assertNotIn(99, [d.track_id for d in frame.observations])
+            self.assertNotIn(99, [d.track_id for d in frame.candidates])
+            decision=self.step(frame.candidates,stamp)
+        self.assertTrue(decision.acquired)
+        self.assertEqual(decision.target.track_id,2)
+        self.assertAlmostEqual(decision.target.range_m,1.1)
+
+    def setUp(self):
+        self.machine = TargetPhaseMachine(TargetMachineConfig(
+            select_nearest_by_depth=True, acquire_frames=2, filter_alpha=1.0))
+        self.near = replace(detection(), track_id=2, depth_valid=True, depth_m=1.0, range_m=1.1)
+        self.other = replace(detection(u=850), track_id=3, depth_valid=True, depth_m=2.0, range_m=2.1)
+        self.far = replace(detection(u=450), track_id=4, depth_valid=True, depth_m=3.0, range_m=3.1)
+
+    def step(self, items, stamp=1.0, distance=0.0):
+        return self.machine.process_frame(items, WIDTH, HEIGHT, TARGET_U, distance, stamp)
+
+    def acquire(self):
+        self.step([self.far,self.near,self.other])
+        return self.step([self.other,self.far,self.near],1.03)
+
+    def test_selects_nearest_and_never_switches_when_another_becomes_nearer(self):
+        decision=self.acquire()
+        self.assertTrue(decision.acquired)
+        self.assertEqual(decision.target.track_id,2)
+        closer=replace(self.other,depth_m=.5,range_m=.6,confidence=.99)
+        decision=self.step([closer,self.near,self.far],1.06)
+        self.assertEqual(decision.target.track_id,2)
+        self.assertFalse(decision.fault)
+
+    def test_no_valid_depth_stays_in_acquire(self):
+        invalid=replace(self.near,depth_valid=False,depth_m=0,range_m=0)
+        for i in range(8):
+            decision=self.step([invalid],1+i*.03)
+            self.assertEqual(decision.state,ACQUIRE)
+            self.assertFalse(decision.acquired)
+        self.assertIn('depth',decision.reason)
+
+    def test_far_only_frames_never_acquire_even_with_high_confidence(self):
+        for depth, distance in ((10.001, 10.001), (9.9, 10.001), (30., 30.)):
+            with self.subTest(depth=depth, distance=distance):
+                self.machine.reset()
+                distant = replace(self.near, confidence=1., depth_m=depth, range_m=distance)
+                for i in range(8):
+                    decision = self.step([distant], 1+i*.03)
+                    self.assertEqual(decision.state, ACQUIRE)
+                    self.assertIsNone(decision.target)
+                    self.assertFalse(decision.acquired)
+                    self.assertFalse(decision.fault)
+
+    def test_exactly_ten_metres_is_eligible(self):
+        boundary = replace(self.near, depth_m=10., range_m=10.)
+        distant = replace(self.other, depth_m=10.01, range_m=10.01)
+        self.step([distant, boundary])
+        decision = self.step([boundary, distant], 1.03)
+        self.assertTrue(decision.acquired)
+        self.assertEqual(decision.target, boundary)
+
+    def test_pending_target_cannot_finish_acquisition_with_far_depth(self):
+        self.step([self.near])
+        distant = replace(self.near, depth_m=15., range_m=15.)
+        self.assertFalse(self.step([distant], 1.03).acquired)
+        self.assertFalse(self.step([self.near], 1.06).acquired)
+        self.assertTrue(self.step([self.near], 1.09).acquired)
+
+    def test_locked_identity_with_far_depth_is_not_a_pixel_fallback(self):
+        self.near = replace(self.near, y=.3*(HEIGHT-1)-self.near.height,
+                            anchor_v=.3*(HEIGHT-1))
+        self.acquire()
+        distant = replace(self.near, depth_m=12., range_m=12.)
+        self.assertEqual(self.machine.target_candidates([distant]), ())
+        decision = self.step([distant], 1.06)
+        self.assertEqual(decision.target, self.near)
+        self.assertFalse(self.machine.recovery_ready)
+        decision = self.step([distant], 1.5)
+        self.assertEqual(decision.state, TRACK_WAIT)
+        self.assertEqual(decision.target.range_m, self.near.range_m)
+        self.assertFalse(decision.fault)
+
+    def test_depth_dropout_of_locked_target_does_not_retarget(self):
+        self.acquire()
+        invalid=replace(self.near,depth_valid=False,depth_m=0,range_m=0)
+        decision=self.step([self.other,invalid],1.06)
+        self.assertEqual(decision.target.track_id,2)
+        self.assertEqual(decision.state,APPROACH)
+
+    def test_other_visible_objects_do_not_prevent_selected_object_blind_entry(self):
+        self.acquire()
+        decision=self.step([self.other,self.far],1.2,.3)
+        self.assertEqual(decision.state,BLIND_ADVANCE)
+        self.assertTrue(decision.enter_blind_advance)
+        self.assertEqual(decision.target.track_id,2)
+        self.assertEqual(self.step([self.other],1.4,.3).state,BLIND_ADVANCE)
+
+    def test_capture_filters_all_objects_before_nearest_selection(self):
+        node=AcquisitionCaptureRangeTest.make_node()
+        node.machine_config=replace(node.machine_config,select_nearest_by_depth=True)
+        outside=replace(self.near,anchor_u=20,track_id=5,range_m=.3)
+        frame=SimpleNamespace(candidates=(outside,self.other),width=WIDTH,height=HEIGHT)
+        candidates,reason=node._acquisition_candidates(frame)
+        self.assertEqual(candidates,(self.other,))
+        self.assertFalse(reason)
+
+    def test_blind_advance_ignores_bystanders_and_selected_reappearance(self):
+        self.acquire()
+        node=FOD_NODE.FodVisualServoNode.__new__(FOD_NODE.FodVisualServoNode)
+        node.machine=self.machine
+        node.phase=FOD_NODE.BLIND_ADVANCE
+        frame=SimpleNamespace(error='',observations=(self.other,self.far))
+        node._take_detection_events=lambda:[frame]
+        node._process_detection_events()
+        frame.observations=(replace(self.near,confidence=.1),self.other)
+        node._process_detection_events()
+        self.assertEqual(node.phase, FOD_NODE.BLIND_ADVANCE)
+        self.assertEqual(node.machine.locked.track_id, 2)
 
 
 if __name__ == "__main__":

@@ -3,16 +3,16 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROBOT_WS="$(cd "$SCRIPT_DIR/.." && pwd)"
+ROS_SETUP="${ROS_SETUP:-/opt/ros/noetic/setup.bash}"
+WS_SETUP="${WS_SETUP:-$ROBOT_WS/devel/setup.bash}"
 
 MODE="${1:-mode1}"
-OUT_DIR="${BAG_DIR:-$ROBOT_WS/rosbags}"
+OUT_DIR="${BAG_DIR:-$PWD}"
 BAG_PREFIX="${BAG_PREFIX:-mode1_nav}"
 SPLIT_SIZE_MB="${SPLIT_SIZE_MB:-4096}"
 COMPRESSION="${COMPRESSION:-none}"
 WAIT_ROS_MASTER_SEC="${WAIT_ROS_MASTER_SEC:-10}"
 
-# Keep this list explicit so a recording is reproducible and does not silently
-# grow when unrelated high-bandwidth topics are added to the ROS graph.
 MODE1_TOPICS=(
   /tf
   /tf_static
@@ -28,7 +28,6 @@ MODE1_TOPICS=(
   /m2_driver/emergency_stop
   /m2_driver/brake_set
   /odom
-  /Odometry
   /cmd_vel_navigation
   /cmd_vel_gps
   /cmd_vel_fod
@@ -40,20 +39,9 @@ MODE1_TOPICS=(
   /fod_visual_servo/completed
   /livox/lidar
   /livox/imu
-  /cloud_registered
   /cloud_registered_body
   /cloud_filtered_for_scan
-  /mid360/scan
-  /dual_lidar/scan
   /scan
-  /avoidance/dual_lidar_active
-  /avoidance/source_mode
-  /map
-  /map_metadata
-  /fast_lio/localization_status
-  /localization
-  /fast_lio_localization/aligned_scan
-  /initialpose
   /gps/fix
   /gps/heading
   /gps/pose
@@ -93,23 +81,27 @@ PIDS=()
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/record_rosbag.sh mode1    # record mode1 mapping/navigation topics
+  scripts/record_rosbag.sh mode1    # record mode1 GPS navigation replay topics
   scripts/record_rosbag.sh all      # record every ROS topic with rosbag record -a
   scripts/record_rosbag.sh both     # record mode1 topics and all topics into two bags
   scripts/record_rosbag.sh topics   # print the mode1 topic list
+  scripts/record_rosbag.sh custom   # record the inspected BAG_TOPICS_FILE whitelist
 
 Output:
-  Bags are written to <workspace>/rosbags by default.
+  Bags are written to the current directory by default.
 
 Environment:
-  BAG_DIR=/path/to/dir          # output directory, default: <workspace>/rosbags
+  BAG_DIR=/path/to/dir          # output directory, default: current directory
   BAG_PREFIX=mode1_nav          # output filename prefix
   SPLIT_SIZE_MB=4096            # split bag files at this size, 0 disables split
   COMPRESSION=none|lz4|bz2      # default: none
   WAIT_ROS_MASTER_SEC=10        # wait for roscore before recording
+  BAG_TOPICS_FILE=/path/topics.txt  # required for custom; one absolute topic per line
+  BAG_BUFFER_MB=512             # custom recorder buffer
+  BAG_NODE_NAME=three_party_bag # optional custom recorder ROS node name
 
 Examples:
-  cd /home/slam/robot_j6m_ws_navigation_20260907
+  cd "$ROBOT_WS"
   ./scripts/record_rosbag.sh mode1
   ./scripts/record_rosbag.sh all
   BAG_PREFIX=field_test_01 ./scripts/record_rosbag.sh both
@@ -129,6 +121,13 @@ cleanup() {
   done
 }
 
+require_file() {
+  [[ -f "$1" ]] || {
+    echo "Missing file: $1" >&2
+    exit 2
+  }
+}
+
 wait_ros_master() {
   local timeout="$1"
   local deadline=$((SECONDS + timeout))
@@ -140,8 +139,9 @@ wait_ros_master() {
     sleep 0.5
   done
 
-  echo "ROS master is not reachable at ${ROS_MASTER_URI:-<unset>}." >&2
-  echo "Start the dual-host stack before recording." >&2
+  echo "ROS master is not reachable." >&2
+  echo "Start mode1 first, for example:" >&2
+  echo "  TERMINAL_MODE=split ./scripts/bringup.sh gps" >&2
   exit 3
 }
 
@@ -173,9 +173,9 @@ record_mode1() {
   args+=(-O "$output_base")
   args+=("${MODE1_TOPICS[@]}")
 
-  echo "==> recording mode1 mapping/navigation topics"
-  echo "==> output prefix: $output_base"
-  echo "==> stop from the Qt console to finalize the bag"
+  echo "==> recording mode1 topics"
+  echo "==> output: ${output_base}.bag"
+  echo "==> stop with Ctrl+C"
   exec rosbag "${args[@]}"
 }
 
@@ -188,9 +188,31 @@ record_all() {
   args+=(-O "$output_base" -a)
 
   echo "==> recording all ROS topics"
-  echo "==> output prefix: $output_base"
-  echo "==> stop from the Qt console to finalize the bag"
+  echo "==> output: ${output_base}.bag"
+  echo "==> stop with Ctrl+C"
   exec rosbag "${args[@]}"
+}
+
+record_custom() {
+  require_file "${BAG_TOPICS_FILE:-}"
+  local -a topics=() args=(record)
+  local topic
+  while IFS= read -r topic || [[ -n "$topic" ]]; do
+    [[ -z "$topic" || "$topic" == \#* ]] && continue
+    [[ "$topic" =~ ^/[A-Za-z0-9_/]+$ ]] || {
+      echo "Invalid absolute topic in BAG_TOPICS_FILE" >&2
+      exit 2
+    }
+    topics+=("$topic")
+  done < "$BAG_TOPICS_FILE"
+  (( ${#topics[@]} > 0 )) || { echo "Empty recording whitelist" >&2; exit 2; }
+  build_common_args args
+  args+=(--buffsize="${BAG_BUFFER_MB:-512}" -O "$OUT_DIR/$BAG_PREFIX")
+  args+=("__name:=${BAG_NODE_NAME:-three_party_bag}" "${topics[@]}")
+  # rosbag's Python wrapper can exit before its recorder child finishes
+  # closing the bag. rosrun execs the same C++ recorder so the saved PID
+  # remains the actual writer through the final flush and rename.
+  exec rosrun rosbag record "${args[@]:1}"
 }
 
 case "$MODE" in
@@ -202,20 +224,20 @@ case "$MODE" in
     print_topics
     exit 0
     ;;
-  mode1|all|both) ;;
+  mode1|all|both|custom) ;;
   *)
     usage >&2
     exit 1
     ;;
 esac
 
-# Resolve the dual-host ROS master and the current workspace dependencies even
-# when the script is launched outside the already-configured Qt environment.
-source "$SCRIPT_DIR/load_config.sh"
-source "$SCRIPT_DIR/setup_env.sh"
+require_file "$ROS_SETUP"
+require_file "$WS_SETUP"
+source "$ROS_SETUP"
+source "$WS_SETUP"
 
 command -v rosbag >/dev/null 2>&1 || {
-  echo "rosbag command not found after sourcing the ROS environment." >&2
+  echo "rosbag command not found after sourcing ROS environment." >&2
   exit 2
 }
 
@@ -225,6 +247,9 @@ wait_ros_master "$WAIT_ROS_MASTER_SEC"
 STAMP="$(date +%Y%m%d_%H%M%S)"
 
 case "$MODE" in
+  custom)
+    record_custom
+    ;;
   mode1)
     record_mode1 "$STAMP"
     ;;

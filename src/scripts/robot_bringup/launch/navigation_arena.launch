@@ -3,22 +3,27 @@
   <arg name="local_planner" default="teb"/>
   <arg name="model" default="dingo"/>
   <arg name="start_rviz" default="true"/>
+  <arg name="gps_keepout_support" default="false"/>
+  <arg name="obstacle_layer_type" default="$(eval 'autolabor_gps_keepout/RangeLimitedObstacleLayer' if arg('localization_source') == 'gps' else 'costmap_2d::ObstacleLayer')"/>
   <arg name="planner_frequency" default="1.0"/>
   <arg name="goal_slowdown_enabled" default="$(eval arg('localization_source') == 'gps')"/>
   <arg name="goal_speed_cap_enabled" default="false"/>
-  <arg name="odom_topic" default="$(eval '/gps/odom' if arg('localization_source') == 'gps' else '/Odometry')"/>
+  <!-- TEB reads measured twist from this topic; localization pose still comes
+       from TF. FAST_LIO /Odometry leaves twist at zero, so use chassis /odom. -->
+  <arg name="odom_topic" default="$(eval '/gps/odom' if arg('localization_source') == 'gps' else '/odom')"/>
   <arg name="output_cmd_vel_topic" default="/cmd_vel"/>
   <arg name="cmd_vel_topic" default="$(eval '/cmd_vel_navigation' if arg('goal_slowdown_enabled') else arg('output_cmd_vel_topic'))"/>
   <arg name="xy_goal_tolerance" default="$(eval 0.3 if arg('localization_source') == 'gps' else 0.5)"/>
   <arg name="yaw_goal_tolerance" default="$(eval 6.283 if arg('localization_source') == 'gps' else 0.3)"/>
-  <arg name="max_vel_x" default="1.2"/>
-  <arg name="max_vel_x_backwards" default="1.2"/>
+  <arg name="max_vel_x" default="$(eval 1.8 if arg('localization_source') == 'gps' else 1.2)"/>
+  <arg name="max_vel_x_backwards" default="$(eval arg('max_vel_x') if arg('localization_source') == 'gps' else 1.2)"/>
   <arg name="min_vel_x" default="0.0"/>
   <arg name="min_vel_x_backwards" default="0.0"/>
   <arg name="penalty_epsilon" default="$(eval 0.03 if arg('localization_source') == 'gps' else 0.1)"/>
-  <arg name="weight_kinematics_forward_drive" default="$(eval 20.0 if arg('localization_source') == 'gps' else 500.0)"/>
+  <arg name="weight_kinematics_forward_drive" default="$(eval 5.0 if arg('localization_source') == 'gps' else 500.0)"/>
   <arg name="teb_profile_file" default=""/>
   <arg name="goal_slowdown_decel" default="0.4"/>
+  <arg name="goal_approach_time" default="0.0"/>
   <arg name="goal_slowdown_min_speed" default="0.15"/>
   <arg name="goal_slowdown_hard_stop_distance" default="0.2"/>
   <arg name="goal_slowdown_cmd_timeout" default="0.5"/>
@@ -26,23 +31,6 @@
   <arg name="goal_near_commit_distance" default="1.0"/>
   <arg name="goal_near_timeout" default="15.0"/>
   <arg name="goal_near_max_regression" default="0.5"/>
-  <arg name="gps_geofence_enabled" default="$(eval arg('localization_source') == 'gps')"/>
-  <arg name="gps_geofence_file" default="$(find robot_bringup)/config/gps_geofences.yaml"/>
-
-  <group if="$(arg gps_geofence_enabled)">
-    <rosparam file="$(arg gps_geofence_file)"
-              command="load"
-              ns="move_base/global_costmap/gps_geofence_layer"/>
-    <rosparam file="$(arg gps_geofence_file)"
-              command="load"
-              ns="move_base/local_costmap/gps_geofence_layer"/>
-    <param name="move_base/global_costmap/gps_geofence_layer/enabled"
-           type="bool"
-           value="true"/>
-    <param name="move_base/local_costmap/gps_geofence_layer/enabled"
-           type="bool"
-           value="true"/>
-  </group>
 
   <include file="$(find arena_bringup)/launch/real_nav_nomap.launch">
     <arg name="localization_source" value="$(arg localization_source)"/>
@@ -63,6 +51,61 @@
     <arg name="teb_profile_file" value="$(arg teb_profile_file)"/>
   </include>
 
+  <!-- The M2 Ackermann chassis cannot execute an in-place rotation.
+       Keep costmap clearing recovery without the blocking rotate recovery. -->
+  <param name="/move_base/clearing_rotation_allowed" type="bool" value="false"/>
+
+  <!-- Match the GPS direct MID360 scan. Both marking and free-space clearing
+       must stop at the observed 8 m radius; far returns are not used as noise
+       obstacles or as evidence to clear space beyond the sensor window. -->
+  <group if="$(eval arg('localization_source') == 'gps')">
+    <param name="/move_base/local_costmap/obstacles_layer/scan/obstacle_range" value="8.0"/>
+    <param name="/move_base/local_costmap/obstacles_layer/scan/raytrace_range" value="8.0"/>
+    <param name="/move_base/global_costmap/obstacles_layer/scan/obstacle_range" value="8.0"/>
+    <param name="/move_base/global_costmap/obstacles_layer/scan/raytrace_range" value="8.0"/>
+  </group>
+
+  <!-- Optional GPS polygon editing; empty layers never wait for a publisher. -->
+  <group if="$(arg gps_keepout_support)">
+    <rosparam command="load" file="$(find autolabor_gps_keepout)/config/costmap_plugins.yaml" ns="/move_base" subst_value="true"/>
+    <include file="$(find autolabor_gps_keepout)/launch/keepout.launch"/>
+  </group>
+  <rosparam if="$(eval arg('localization_source') == 'gps' and not arg('gps_keepout_support'))" ns="/move_base" subst_value="true">
+    global_costmap:
+      plugins: &amp;gps_layers
+        - {name: obstacles_layer, type: "$(arg obstacle_layer_type)"}
+        - {name: inflater_layer, type: "costmap_2d::InflationLayer"}
+    local_costmap:
+      plugins: *gps_layers
+  </rosparam>
+
+  <!-- Explicit low-speed collection keeps its existing acceleration tune.
+       This overlay does not override the requested speed, footprint, or
+       collision checks. -->
+  <rosparam if="$(eval arg('localization_source') == 'gps' and float(arg('max_vel_x')) &lt;= 0.5)"
+            command="load" file="$(find robot_bringup)/config/navigation_low_speed.yaml"
+            ns="/move_base/TebLocalPlannerROS"/>
+
+  <!-- One physical outline for global planning, local collision checks and TEB.
+       Load after the planner/profile includes so legacy model sizes cannot win. -->
+  <rosparam command="load" file="$(find robot_bringup)/config/vehicle_footprint.yaml"
+            param="/move_base/global_costmap/footprint"/>
+  <rosparam command="load" file="$(find robot_bringup)/config/vehicle_footprint.yaml"
+            param="/move_base/local_costmap/footprint"/>
+  <!-- Physical outline + 0.10 m on each edge = 1.94 x 1.00 m.
+       Keep padding out of the physical self-filter/Qt/TEB vertices. -->
+  <param name="/move_base/global_costmap/footprint_padding" value="0.10"/>
+  <param name="/move_base/local_costmap/footprint_padding" value="0.10"/>
+  <param name="/move_base/TebLocalPlannerROS/footprint_model/type" value="polygon"/>
+  <rosparam command="load" file="$(find robot_bringup)/config/vehicle_footprint.yaml"
+            param="/move_base/TebLocalPlannerROS/footprint_model/vertices"/>
+
+  <node name="vehicle_outline" pkg="robot_bringup" type="vehicle_outline.py" output="screen">
+    <param name="frame_id" value="base_link"/>
+    <rosparam command="load" file="$(find robot_bringup)/config/vehicle_footprint.yaml"
+              param="footprint"/>
+  </node>
+
   <node if="$(arg goal_slowdown_enabled)"
         pkg="robot_bringup"
         type="gps_goal_speed_limiter.py"
@@ -77,6 +120,7 @@
     <param name="status_topic" value="/move_base/status"/>
     <param name="speed_cap_enabled" type="bool" value="$(arg goal_speed_cap_enabled)"/>
     <param name="comfortable_decel" type="double" value="$(arg goal_slowdown_decel)"/>
+    <param name="approach_time" type="double" value="$(arg goal_approach_time)"/>
     <param name="hard_stop_distance" type="double" value="$(arg goal_slowdown_hard_stop_distance)"/>
     <param name="planner_xy_goal_tolerance" type="double" value="$(arg xy_goal_tolerance)"/>
     <param name="min_approach_speed" type="double" value="$(arg goal_slowdown_min_speed)"/>

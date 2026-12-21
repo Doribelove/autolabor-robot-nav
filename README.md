@@ -1,1394 +1,1080 @@
-# robot_j6m_ws 导航优化专用候选版（2026-09-07）
+# FOD-102 机场异物回收车 · AGX 完整导航
 
-本目录是独立工作树 `/home/slam/robot_j6m_ws_navigation_20260907`，Git 分支为
-`feature/navigation-optimization-20260907`。它复制了 2026-09-07 开工时
-`robot_j6m_ws_optimized_20260905` 的源码和当前地图；原工作区不在本目录内，也没有被清理、
-重置或修改。J6M 使用独立运行根 `/map/robot_j6m_navigation_20260907`，不会覆盖
-`/map/robot_j6m_optimized_20260905` 的 release 链。本次部署后的 J6M `current` 指向
-`20260907_141331`，完整实现、验证结果和运行边界见
-[NAVIGATION_OPTIMIZATION_20260907.md](NAVIGATION_OPTIMIZATION_20260907.md)。
+**验收备注：已经在机场环境验收通过。**
 
-## 2026-09-07 导航优化
+`main` 保存 2026-12-21 整理的 Jetson AGX Orin 单机版。现场验收结论由项目方提供。本次发布在隔离环境中通过 415 项离线测试，未另做实车试验。
 
-覆盖转场的 Hybrid A* 已从 move_base 内的同步服务调用改为可取消的 action 任务。
-搜索在 action 执行线程内运行，move_base 的 ROS 回调可以继续处理状态、取消和新的重规划请求；
-覆盖管理器每 50 ms 检查取消、任务代次和总截止时间。新规划或任务取消会撤销旧搜索，等待其退出
-后再提交下一次搜索，旧结果不会覆盖新任务。
-
-每次搜索先从同一份代价地图快照裁出 `6 m × 6 m` 窗口，失败后扩大为
-`10 m × 10 m`，仍失败才搜索完整地图。三层超时分别为 `0.75 s`、`1.25 s`、`3.00 s`，
-滚动/恢复调用的总预算为 `5.00 s`。每一层同时启动两条独立 Hybrid A* 搜索：一条使用
-`1.05` 启发权重，另一条使用 `1.35`；首条可行路径出现后保留 `0.10 s` 比较窗口，优先选择
-换向次数更少、预计执行时间更短的路径。搜索主循环、障碍启发式和解析连接都响应取消请求。
-
-move_base 在后台搜索期间继续执行现有安全路径或保持等待状态；后台超时只让本次 action 返回
-明确的 timeout/no-path 结果，由覆盖状态机按现有恢复策略处理，不会冻结 move_base 主回调。
-旧 `precompute_transitions` 服务仅为兼容测试和旧客户端保留，正式覆盖管理器使用
-`/move_base/CoverageGlobalPlanner/plan_hybrid_transitions` action。
-
-本机全量构建、静态检查和 J6M 原生部署使用：
-
-```bash
-/home/slam/robot_j6m_ws_navigation_20260907/scripts/optimized.sh build
-/home/slam/robot_j6m_ws_navigation_20260907/scripts/optimized.sh check --static
-/home/slam/robot_j6m_ws_navigation_20260907/scripts/optimized.sh deploy
-ssh root@192.168.10.100 /map/robot_j6m_navigation_20260907/dual_host/bin/health_check.sh
-```
-
-部署命令只在 J6M 的 ARM64 chroot 中编译新 release 并原子切换本候选版的 `current`，不会启动
-车辆。当前工作树没有复制 `runtime/motion_authorized.ok`，并将新候选版配置保持为
-`MOTION_ENABLED=false`，不能把部署或静态检查当成实车导航验收。
-
-## 当前完整程序：一键启动、重启和停止
-
-本节为 **2026-09-07 导航候选版的操作入口**。所有命令都在 **AGX / NVIDIA 主机的
-`slam` 用户终端**执行，可以从任意目录复制运行。使用
-`/home/slam/robot_j6m_ws_navigation_20260907/scripts/optimized.sh`，它负责候选版隔离和
-两机生命周期管理；下方历史章节中的 `/home/slam/robot_j6m_ws`、`robot_ws` 路径属于旧版本。
-
-当前网络为 AGX `192.168.10.50` ↔ J6M `192.168.10.100`，MID360 使用独立的
-`192.168.1.50` ↔ `192.168.1.112` 链路。启动前给两台计算机、交换机、MID360 和
-USB 扩展坞供电，保持 CAN、前后 LD19、ZED 原有接线，并登录 AGX 图形桌面。
-当前配置文件为 [config/dual_host.env](config/dual_host.env)。
-
-### 1. 一键启动完整程序（加载当前静态地图）
-
-从已停止状态启动导航、感知和 Qt 操作台：
-
-```bash
-/home/slam/robot_j6m_ws_navigation_20260907/scripts/optimized.sh start \
-  --map-set /home/slam/robot_j6m_ws_navigation_20260907/global_maps/map_sets/map_20260829_221335_gimp_cleaned </dev/null
-```
-
-这一条命令会检查两条网络和 ZED USB 3.x 连接，同步 J6M 时间、运行配置和选定地图，
-启动 J6M ROS master，再联动拉起以下模块并执行启动检查：
-
-| AGX / NVIDIA | J6M |
+| 模块 | 功能 |
 |---|---|
-| MID360 驱动、USB-CAN/M2、前后 LD19、最终速度看门狗 | Livox relay、FAST-LIO、已知地图定位、融合避障 `/scan` |
-| ZED RGB/深度、当前 `detect_and_classify` 检测/分类后端 | map_server、move_base/TEB、覆盖清扫管理、FOD 仲裁 |
-| Qt/RViz、AI/MCP 和已配置的本地 ASR | 原生常驻 BPU 双模型服务、CenterPoint 候选感知 |
-| FCOS RGB-D 桥与 BPU 结果显示 | FCOS 的 BPU 推理 |
+| 定位与导航 | 双天线 GNSS、RTK 质量显示、串口自动重连、Livox MID360 避障、ROS Noetic 与 TEB 路径跟踪 |
+| 目标回收 | ZED 2 与 YOLO11 检测、GPS 接近、视觉控制、清扫联动及回收复查 |
+| 操作台 | Qt 综合地图与 5 米相机视野、转向自检、完整录包、远程任务排序、取消及返航 |
+| 平台联调 | FOD-102 定向收件、首单手动启动、后续任务排队、回收结果上报 |
 
-当前 `BPU_PERCEPTION_ENABLED=true`，BPU 感知随完整程序启动并持续运行，无需另开限时演示。
-CenterPoint 仍为候选观察链，学习型障碍物控制接入保持关闭。
+## 获取与部署
 
-等待启动命令返回 `0`，并看到以下完整成功提示后再操作 Qt：
+```bash
+git clone --depth 1 --branch main https://github.com/Doribelove/autolabor-robot-nav.git robot_ws_agx
+cd robot_ws_agx
+```
+
+14 份依赖源码、FOD 原始权重、配置、地图和测试已随仓库提供。版本与文件范围见[源码清单](docs/SOURCE_REVISIONS.md)。部署新设备时，请按[迁移指南](AGX_MIGRATION_GUIDE.md)和[本机编译说明](AGX_STARTUP.md#本机重新编译)准备 ROS Noetic、catkin、Livox、ZED 及 GPU 推理环境。
+
+- ZED 驱动环境由 `ZED_DRIVER_SETUP` 指定，现场默认使用 `$HOME/robot_ws/.deps/setup.bash`。
+- 视觉 Python 环境默认使用 `$HOME/python_env/fod_yolo`。在目标机上用该环境运行 [build_zed_fod_engine.py](scripts/build_zed_fod_engine.py) 重建 TensorRT 引擎。
+- 平台账号按[配置模板](config/platform_credentials.example.json)写入本机 `config/platform_credentials.local.json`，请勿提交账户信息。消息与队列说明见[平台联调文档](FOD_PLATFORM_LINK.txt)。
+
+## 现场操作
+
+已完成部署和编译的 102 使用以下入口。运行前核对 CAN、GNSS 设备和场地状态，启动后等待 `gps navigation is ready`，在 Qt 中检查 RTK 固定解和当前任务队列。
+
+```bash
+source /opt/ros/noetic/setup.bash
+source devel/setup.bash
+export ROS_MASTER_URI=http://127.0.0.1:11311
+unset ROS_IP ROS_HOSTNAME
+OPERATOR_NAVIGATION_MODE=gps OPERATOR_CAMERA_DRIVER=zed \
+  GPS_HEADING_SOURCE=dual_antenna GPS_BAUD_RATE=115200 \
+  ./scripts/operator_all_in_one.sh 1.8 cruise
+```
+
+远程 FOD 回收的首单由操作员在「远程」页点击「启动首个回收任务」。上一点回收和复查结束后，再处理排队点。现场操作详见 [GNSS 导航说明](AGENT_GNSS_ONBOARDING.md)和 [AGX 启动说明](AGX_STARTUP.md)。
+
+## 历史版本
+
+- [更新前的 J6M 双机版](https://github.com/Doribelove/autolabor-robot-nav/tree/archive/j6m-main-20261221)对应原主分支提交 [`d5f5aa4`](https://github.com/Doribelove/autolabor-robot-nav/commit/d5f5aa4e2db6c51fd20400d6e9a4ab887549ab42)。
+- [AGX 原备份 `airpot-main`](https://github.com/Doribelove/autolabor-robot-nav/tree/airpot-main) 保持原有版本。本版额外包含 GNSS 串口断线自动重连及回归测试。
+
+<details>
+<summary>展开早期版本说明和其他启动模式。现场使用请以上方 AGX 入口为准。</summary>
+
+# Robot WS 导航项目上手说明
+
+本工作空间是 ROS Noetic/catkin 项目，核心功能是 Autolabor 底盘、Livox MID360、FAST_LIO、GPS 和 Arena `move_base + TEB` 的真车无地图导航。
+
+当前双天线 GNSS 使用与 agent 接手请先读 [双天线 GNSS 完整导航上手](AGENT_GNSS_ONBOARDING.md)。无设备查看界面用 `./scripts/operator_gui.sh`；完整操作台入口为 `./scripts/operator_all_in_one.sh 1.6 cruise`；原 GNSS 导航入口为 `./scripts/bringup.sh gps [速度] [cruise|obstacle]`。下文同时保留其他模式资料，GNSS 操作按专门指南执行。
+
+Jetson AGX Orin 64GB / Ubuntu 20.04 单主机迁移请读 [迁移指南](AGX_MIGRATION_GUIDE.md)，目标机 Codex 执行 [完整迁移指令](AGX_CODEX_PROMPT.md)。
+
+2026-09-29 AGX 当前版本保存在 `agx-orin-20260929` 分支。下载与恢复见
+[GitHub 版本说明](AGX_GITHUB_BACKUP.md)，现场直接复制使用
+[完整启动和关停命令](AGX_START_STOP.txt)，详细操作见 [AGX 启动说明](AGX_STARTUP.md)。
+
+## 目录速览
+
+- `scripts/bringup.sh`：导航一键启动主入口。
+- `scripts/operator_all_in_one.sh`：GPS 导航、相机/YOLO11、RabbitMQ 和 Qt
+  一体化启动入口。
+- `scripts/operator_gui.sh`：启动 Qt 操作与诊断台（内嵌 RViz）。
+- `scripts/keyboard_drive.sh`：只启动底盘和键盘遥控，用于底盘测试，不启动导航。
+- `scripts/rabbitmq_gps_goal_bridge.py`：RabbitMQ 到 ROS GPS 目标的桥接脚本。
+- `scripts/fod_mode.sh`：在 GPS 导航和视觉 FOD 回收之间做安全切换。
+- `src/application/autolabor_operator_gui/`：Qt5 主窗口、状态页和内嵌式 RViz。
+- `src/application/autolabor_operator_msgs/`：RabbitMQ 状态和远程目标的结构化 ROS 消息。
+- `src/scripts/robot_bringup/launch/`：CAN、Livox、FAST_LIO、GPS、Arena 导航的封装 launch。
+- `src/application/gps_module/`：GPS 定位和 GPS 经纬度目标转换。
+- `src/perception_camera/hikrobot_mvs_camera/`：海康 MVS 工业相机 ROS 驱动。
+- `src/tools/robot_diagnostics/`：一键启动中的 topic、TF、odom、CAN 检查工具。
+- `src/navigation_arena/arena-rosnav-3D/`：Arena 导航、`move_base`、TEB、costmap 配置。
+
+## 基础环境
+
+每个手动开的终端都先进入工作空间并加载环境：
+
+```bash
+cd /home/robot/robot_ws
+source /opt/ros/noetic/setup.bash
+source /home/robot/robot_ws/devel/setup.bash
+```
+
+一键脚本 `scripts/bringup.sh` 会自动 source 上面两个环境文件，所以直接运行脚本时不需要手动 source。
+
+默认设备口：
+
+- CAN 底盘：`/dev/ttyUSB0`
+- GPS：`/dev/ttyUSB1`
+- GPS 波特率：`115200`
+
+可以用环境变量覆盖：
+
+```bash
+CAN_PORT=/dev/ttyUSB0 GPS_PORT=/dev/ttyUSB1 ./scripts/bringup.sh fast_lio
+```
+
+## 导航启动方式
+
+一键启动入口：
+
+```bash
+cd /home/robot/robot_ws
+./scripts/bringup.sh fast_lio
+```
+
+`bringup.sh` 支持 3 种导航模式。
+
+### 与海康相机同时使用
+
+MVS SDK 自带的旧版 `libusb-1.0.so.0` 会覆盖 Ubuntu 系统 libusb，而
+FAST_LIO 依赖的 PCL 需要新版符号。`bringup.sh` 只在 FAST_LIO 子进程中
+优先加载系统库；相机及其他 ROS 节点的动态库环境保持不变。因此不需要
+修改原来的导航命令，也不要在整个桌面会话中全局覆盖 `LD_LIBRARY_PATH`。
+FAST_LIO 构建目标也显式链接 PCL 找到的系统 libusb，避免重新编译时误选
+MVS 的旧库；无需为此修改相机配置。
+
+终端 1 正常启动导航：
+
+```bash
+cd /home/robot/robot_ws
+./scripts/bringup.sh gps 2.7 cruise
+```
+
+等待导航打印 `Robot bringup is running in gps mode.` 后，在终端 2 启动
+相机。启动前先关闭会独占相机的 `hikrobot-mvs` 桌面客户端：
+
+```bash
+cd /home/robot/robot_ws
+source /opt/ros/noetic/setup.bash
+source devel/setup.bash
+roslaunch hikrobot_mvs_camera fod_camera.launch
+```
+
+需要相机和 FOD 检测器一起启动时，终端 2 改用：
+
+```bash
+roslaunch autolabor_fod_vision hikrobot_fod_detection.launch start_camera:=true
+```
+
+### 1. FAST_LIO 定位导航
+
+```bash
+./scripts/bringup.sh fast_lio
+```
+
+启动内容：
+
+- CAN 底盘：`/canbus_driver`、`/m2_driver`
+- Livox MID360：`/livox/lidar`、`/livox/imu`
+- FAST_LIO 定位：`/Odometry`、`/cloud_registered_body`
+- 点云过滤和投影：`/scan`
+- GPS 读数：`/gps/fix`
+- GPS 目标转换节点：订阅 `/gps/goal_fix`，发布 `/move_base_simple/goal`
+- Arena nomap 导航：`/move_base`
+- TEB 输出控制：`/cmd_vel`
+
+这是推荐的一键启动模式。定位来自 FAST_LIO；GPS 不发布定位 TF，只用于接收经纬度目标并转换成局部导航目标。因此 RabbitMQ 桥接脚本可以直接配合这个模式使用。
+
+TEB 的实际速度反馈使用底盘 `/odom`；FAST_LIO 的 `/Odometry` 仅用于位姿，
+其未填写的 `twist` 不能作为车辆速度。基础 TEB 配置已启用线速度与角速度
+同比例限幅，以保持规划曲率。零速度来源、历史录包证据及修复范围见
+[直线行驶核查记录](NAVIGATION_STRAIGHT_LINE_AUDIT.md)。
+
+### 2. FAST_LIO GPS 兼容模式
+
+```bash
+./scripts/bringup.sh fast_lio_gps
+```
+
+该模式保留给旧启动习惯使用。目前它和 `fast_lio` 一样：车辆定位使用 FAST_LIO，GPS 只用于接收经纬度目标并转换成 `/move_base_simple/goal`。
+
+如果经纬度目标方向和 FAST_LIO 坐标系有偏差，可以设置角度偏置：
+
+```bash
+FAST_LIO_GPS_YAW_OFFSET_DEG=10 ./scripts/bringup.sh fast_lio
+```
+
+### 3. GPS 定位导航
+
+```bash
+./scripts/bringup.sh gps
+```
+
+可以用第二个位置参数设置 GPS 定点导航的最大速度，用第三个位置参数选择 TEB 场景：
+
+```bash
+# 场景 1：空旷道路、园区主路、长直道
+./scripts/bringup.sh gps 2.0 cruise
+
+# 场景 2：仓库货架、固定设施、密集静态障碍
+./scripts/bringup.sh gps 1.0 obstacle
+```
+
+不传第二个参数时仍使用默认 `1.5m/s`；不传第三个参数时默认使用 `cruise`。第二个参数覆盖 `GPS_NAV_MAX_VEL_X`，并保证倒车上限不会高于它；默认倒车上限仍是 `1.0m/s`，不会因为前进上限改为 `2.0m/s` 而自动提高。CAN 底盘启动后，`bringup.sh` 会读取 `/m2_driver/chassis_parameter`，把 TEB 的前进和倒车规划上限同时收紧到车辆上报的 `max_speed`；M2 驱动仍保留最终硬件钳制。这样规划轨迹和底盘真实能力使用同一速度上限。
+
+两套场景都是在原始 dingo nomap 参数上叠加的小型覆盖文件：
+
+| 场景 | 目标 | 主要调整 |
+|---|---|---|
+| `cruise` | 快速、稳定、长直道少摆动 | 局部滚动窗口 `16×16m`，TEB 前视 `6.5m`，固定当前目标的全局参考线，降低转向/路径回正增益，关闭多拓扑候选切换 |
+| `obstacle` | 提前绕过固定障碍、路径稳定、少倒车 | 将局部滚动窗口扩为 `24×24m`，有效 TEB 前视设为 `10m`，规划最小半径 `1.35m`，保留 4 个同伦拓扑并提高障碍代价和前进约束 |
+
+`cruise` 仍保持 `0.1m` 分辨率，因此局部代价地图由原先的 `200×200`
+网格减少为 `160×160`，单层网格数量减少约 `36%`。TEB 代码只使用地图
+半宽的 `85%`，理论边界为 `6.8m`；显式配置 `6.5m` 前视以留出边界余量。
+正前方 `8m` 目标仍由全局规划器完整管理，TEB 随滚动地图连续执行局部段。
+`obstacle` 模式继续使用 `24×24m`，不受该缩减影响。
+
+高速 `cruise` 还专门抑制偏离路径后的左右过量修正：移动状态 GPS 位置滤波
+系数由通用值 `0.25` 提高为 `0.70`；按 GPS 位置 10Hz、车速 2.7m/s 估算，
+一阶滤波的稳态纵向滞后由约 `0.81m` 降为约 `0.12m`。全局规划频率设为
+`0Hz`，因此控制过程中沿用下发目标时生成的参考路线，不会每秒从已经偏移的
+车身位置重新画一条路线；收到新目标或规划失败时仍会重新规划。TEB 同时使用
+2 个轨迹位姿平均控制量，并把持续巡航角速度限制为 `0.85rad/s`。转向建立角
+加速度使用 `0.70rad/s²`，比原来的 `0.45rad/s²` 更快建立有效曲率；同时保留
+`weight_acc_lim_theta=250`，强惩罚超过该边界的左右快速反转。直线行驶时角速度
+和角加速度均为零，因此不会降低满速直线效率。真正的急弯仍可能由 TEB 主动降速。
+`obstacle` 保留 `position_filter_alpha=0.25` 和 `planner_frequency=1Hz`，继续
+周期性适应障碍环境。
+
+配置文件分别是 `config/teb_profiles/gps_cruise.yaml` 和 `config/teb_profiles/gps_obstacle.yaml`。也可以不用第三个参数，改用环境变量选择：
+
+```bash
+GPS_TEB_PROFILE=obstacle ./scripts/bringup.sh gps 1.0
+```
+
+#### 终点控制：默认不额外限速
+
+GPS 模式默认在 TEB 和底盘之间保留 GPS 指令安全继电器，并由 GPS/FOD
+模式仲裁器独占底盘速度出口：
 
 ```text
-Dual-host project is ready and managed by autolabor-navigation-20260907.service.
+move_base/TEB
+  -> /cmd_vel_navigation
+  -> gps_goal_speed_limiter
+  -> /cmd_vel_gps
+  -> fod_navigation_mode
+  -> /cmd_vel
+  -> m2_driver
 ```
 
-服务托管成功后可以关闭启动终端；`</dev/null` 只是关闭命令的标准输入。
-Qt 窗口出现本身不代表启动检查已通过。
+`GPS_GOAL_SPEED_CAP_ENABLED=false` 是默认值。因此即使最终目标已经很近，
+继电器也不再根据目标距离压低 TEB 给出的正向速度，`linear.x` 和
+`angular.z` 原样通过。TEB 仍可能根据自己的轨迹和到点条件主动减速；这里关闭
+的是额外的 `sqrt(2ad)` 终点速度上限，并不是强制车辆保持恒速。
 
-### 2. 一键完整重启（保留当前地图选择）
+速度上限关闭后，下列停车保护仍然有效：
 
-程序已经运行、Qt 异常或需要重新初始化整套链路时执行：
+- 收到匹配当前 GoalID 的 `/move_base/cancel` 或终止状态时立即锁存完整零速度；只有新的带身份 `/move_base/goal` 才能解除，延迟的旧取消或 `/move_base/current_goal` 不能误停、误解锁。
+- 首次进入目标中心 `0.2m` 后立即锁存完整零速度；后续 GPS 抖到阈值外也不会让旧目标重新起步。
+- 首次进入 `1.0m` 后启动终点围栏；超过 `15s` 仍未到达，或相对最近点退离 `0.5m`，立即锁存停车，避免在目标附近无限徘徊。
+- 当前目标期间 GPS odom 缺失、超时、坐标非有限或坐标系不一致时失效停车，不透传旧速度。
+- TEB 指令超过 `0.5s` 未更新时输出零速度；中间子目标仍绕过只属于最终目标的
+  `1.0m` 围栏和 `0.2m` 到点锁存。
+
+如果之后需要恢复额外的舒适减速，可显式开启：
 
 ```bash
-/home/slam/robot_j6m_ws_navigation_20260907/scripts/optimized.sh restart \
-  --map-set /home/slam/robot_j6m_ws_navigation_20260907/global_maps/map_sets/map_20260829_221335_gimp_cleaned </dev/null
+GPS_GOAL_SPEED_CAP_ENABLED=true \
+GPS_GOAL_COMFORTABLE_DECEL=0.4 \
+./scripts/bringup.sh gps 2.0 cruise
 ```
 
-它会先检查连接，再同步停止旧实例并冷启动两端。每次重启都显式带上 `--map-set`；
-单独执行 `restart` 会进入无图 FAST-LIO 模式，不会自动沿用上次地图。
-运行期间切换地图也使用 `restart`，不要只重启 Qt、NVIDIA 网关或某个传感器节点。
+开启后，继电器按
+`v ≤ sqrt(2 × a × (目标距离 - 0.2))` 限制过高的正向速度，并同步缩放
+`angular.z` 以保持阿克曼曲率。默认 `a=0.4m/s²`、最低接近速度
+`0.15m/s`；`1.5m/s`、`2.0m/s` 和 `2.7m/s` 分别约在距目标
+`3.0m`、`5.2m` 和 `9.3m` 时开始介入。倒车和 TEB 已给出的更低速度不受影响。
 
-上面固定使用当前这套地图。以后要加载最近一次完整建图结果，可把 `--map-set` 后的路径
-换成 `/home/slam/robot_j6m_ws_navigation_20260907/global_maps/map_sets/latest`；
-`latest` 会随新地图保存而变化。
-
-### 3. 一键停止完整程序
+终点围栏可按现场 GPS 精度调整：
 
 ```bash
-/home/slam/robot_j6m_ws_navigation_20260907/scripts/optimized.sh stop </dev/null
+GPS_GOAL_NEAR_COMMIT_DISTANCE=1.0 \
+GPS_GOAL_NEAR_TIMEOUT=15.0 \
+GPS_GOAL_NEAR_MAX_REGRESSION=0.5 \
+./scripts/bringup.sh gps 2.7 cruise
 ```
 
-停止流程取消当前导航并暂停导航，关闭 AGX 的 Qt/视觉/感知伴随进程和硬件网关，
-关闭 J6M 导航及本次 BPU 服务，并校验进程归属、ROS 注册和 CAN 端口释放。
-等待命令返回 `0`，并看到：
+`GPS_GOAL_SLOWDOWN_ENABLED` 是兼容保留的整个继电器总开关。通常应保持
+`true`；设为 `false` 会同时移除上述到点锁存、超时、取消和近终点围栏保护。
+它只适合诊断，不是关闭终点限速所需的设置。
 
-```text
-Dual-host shutdown complete: managed NVIDIA PID records, ROS registrations, CAN ownership and the J6M stack are clear.
-```
+#### GPS 导航中切换到视觉 FOD 回收
 
-完整停机可能需要数分钟；等待它返回后再启动。不要同时执行多个启停命令。
-正常关闭 Qt 也会触发主栈退出；需要明确确认两端均已停止时，以本节 `stop` 的结果为准。
-若停止返回非零，先查看它报告的残留或远端不可达原因，不能把窗口消失当作两端已停止。
-上述命令只重启/停止项目进程，不重启两台计算机；若以后完成本候选版的现场授权，启停流程
-不会自行清除其授权标记。
-
-### 4. 状态、运行检查和日志
-
-完整运行状态与严格数据流检查（检查本身不会停止服务）：
+`./scripts/bringup.sh gps` 默认把视觉控制器启动在待机状态，相机和 YOLO 可在
+另一个终端常驻。确认 `/fod/detections` 正常后执行：
 
 ```bash
-/home/slam/robot_j6m_ws_navigation_20260907/scripts/optimized.sh status </dev/null
-/home/slam/robot_j6m_ws_navigation_20260907/scripts/optimized.sh check --runtime </dev/null
-```
-
-轻量服务状态和最近日志：
-
-```bash
-systemctl --user show autolabor-navigation-20260907.service -p ActiveState -p MainPID
-journalctl _SYSTEMD_USER_UNIT=autolabor-navigation-20260907.service -n 100 --no-pager
-```
-
-AGX 日志在本目录 `log/dual_host_launcher_*/`、`log/nvidia_ui_*/` 和 `log/ros/`；
-J6M 日志在 `/map/robot_j6m_navigation_20260907/logs/`。
-启动失败时按日志排查网络、传感器或检查失败项，再使用完整重启入口；不要绕过检查或手改 ready 标记。
-服务停止后，`status` 因 ROS master/节点已退出而返回非零属于预期；停止是否成功以
-`stop` 返回值及上述服务状态为准。
-
-### 5. 静态地图启动后的操作
-
-每次完整冷启动都需要本次车辆的真实初始位姿。在启动命令返回成功、Qt 地图显示
-`READY` 后，由操作员点击“② 设置初始位姿”，在地图上按车辆实际位置和车头朝向拖动，
-等待定位状态变为 `LOCALIZED` 后再发起新任务。本次已完成初值且定位正常时无需重复设置。
-程序不会自动复用旧初值或恢复旧导航目标。
-
-当前配置中的主运动门为 `MOTION_ENABLED=false`、最终线速上限 `1.60 m/s`，
-默认导航前进/倒车上限为 `0.80/0.30 m/s`；`FOD_MOTION_ENABLED=false`。
-本独立工作树没有运动授权标记；完整程序可保持零速启动，但不能执行车辆运动，首次运动前需要
-现场重新满足本候选版的授权条件。
-FOD 运动需另外明确授权，日常启动不要追加
-`--authorize-fod-motion`；语音采集、AI 解析和 AI 控制仍按 Qt 内各自的授权流程操作。
-
-仅在建图或明确需要无图增量里程计时，使用以下独立模式：
-
-```bash
-# 已停止时，无图启动
-/home/slam/robot_j6m_ws_navigation_20260907/scripts/optimized.sh start </dev/null
-
-# 已运行时，完整重启切换到无图模式
-/home/slam/robot_j6m_ws_navigation_20260907/scripts/optimized.sh restart </dev/null
-```
-
-## 历史变更记录（保留当时状态，日常启停以上节为准）
-
-2026-09-06 双感知接入：修改前已保存 GitHub 备份分支/标签和本地完整源码副本。
-已按用户确认的左目安装几何接入 FCOS＋ZED 深度、J6M CenterPoint 候选链路；
-真实 RGB-D＋Qt 并行实测约10–14 Hz，997项测试通过，J6M current=20260906_152402。
-MID360目前无网络载波，真实点云验收未完成；学习型障碍物控制接入关闭，正式垃圾模型保留。
-最后所有测试与导航服务均停止，主运动配置true、FOD=false、1.60上限及既有授权标记保留。
-架构、安装参数、实测和回退见 [双机感知接入记录](DUAL_PERCEPTION_20260906.md)。
-下方 FCOS 28.22 Hz 为历史 RGB-only 测试，不能替代本轮深度/导航验收。
-
-2026-09-06 12:39：FCOS 已改为 BPU 模型常驻，移除旧 2 秒取帧限制，默认最高 30 Hz。
-独立实机测试：15 Hz 相机识别 14.90 Hz；30 Hz RGB 相机识别 28.22 Hz，结果源帧年龄
-平均 85 ms。正常导航相机仍为原 15 Hz，完整导航并行性能未验收。代码、实测和启动/回退见
-[FCOS 性能优化记录](FCOS_PERFORMANCE_20260906.md)。本轮进入时导航已停止，测试结束后
-相机/Qt/BPU 也已退出；没有启动导航或运动。主运动配置 true、FOD=false、授权标记保留，
-J6M 候选导航 release 仍为 20260905_160700。下方运行会话描述均为历史。
-
-2026-09-06 00:13：按用户明确授权及现场确认，主运动门已开启并冷重启实际生效，最终线速
-上限 1.6 m/s，FOD 运动仍关闭，全部安全保护保留。静态地图与持续 BPU 已显示；
-随后已收到初始位姿并实测 LOCALIZED，没有自动发车。见 [运动授权记录](MOTION_AUTHORIZATION_20260906.md)。
-下方 false/等待现场确认的描述为历史状态。
-
-本目录为 `/home/slam/robot_j6m_ws_navigation_20260907`，原项目不应改动。
-23:21：已再次按要求关闭旧 Qt，带原静态地图冷重启 Qt/导航并恢复持续 BPU，地图与框图已显示。
-静止检查通过，当前等待新的初始位姿；最新状态见
-[静态地图重启记录](STATIC_QT_RESTART_20260905.md)。
-
-22:42：BPU 到点卡住已定位为旧演示时限，用户要求持续运行后已修复两端截止。
-实测同一进程超过 11 分钟/340 帧仍更新，当前保持持续运行，导航未重启。
-伴随入口现在无参数默认持续模式，不再加 `--seconds 600`；新状态和方法见
-[持续 BPU 修复记录](CONTINUOUS_BPU_20260905.md)。下文到点退出是历史记录。
-
-22:08 后续：用户已明确要求启动完整导航，并要求综合页显示 BPU。综合页已显示真实 BPU
-检测框图，完整冷启动及 20 秒静止链路检查通过；当前候选导航运行、原版停止，等待初始位姿。
-实验桥约 22:16 到期后保留旧图，正式 YOLO 后端未切换。最新状态、启动/切回方法以
-[综合页 BPU 接续记录](FULL_NAV_BPU_OVERVIEW_20260905.md) 为准。
-以下 21:16 及更早的“全部停止”描述是当时状态，不是本次交付状态。运动仍未授权。
-
-21:16 后续：导航 Qt 已新增可选“BPU 预览”页并完成真实 ZED/J6M 显示及暂停/恢复验证，
-不等同于原 YOLO/五材质后端已迁移。当前全部测试进程已停止；入口、截图和限制见
-[Qt BPU 验证记录](experiments/j6m_bpu_20260905/QT_PREVIEW_RESULTS.md)。原项目与导航 release 未变。
-当前结果、限制和回退流程以 [OPTIMIZATION_REPORT.md](OPTIMIZATION_REPORT.md) 为准；
-下方原 README 保留作历史资料，**其绝对路径、版本号、性能和实车验收结论不代表本候选版**。
-所有候选版操作均通过 `scripts/optimized.sh` 的只读根文件系统隔离入口进行。
-
-2026-09-05 16:59 已按用户要求启动完整导航并保持静止：
-`MOTION_ENABLED=false`、`FOD_MOTION_ENABLED=false`，地图已显示。
-17:08:57 后收到现场初始位姿，代价地图已发布；17:11 已能进入 LOCALIZED，
-但短时窗口仍有 DEGRADED/ALIGNING，尚不能判定定位稳定性通过，详见报告。
-18:22 续测因左轮小幅非零反馈安全中止，双机栈已停止，原版也停止；
-相机有近距离遮挡。详见 [静止续测记录](STATIONARY_FOLLOWUP_20260905.md)。
-下列静止启动方式仅供现场确认安全问题后使用；当前不要自动重启。避障、急停和失联停车保护均保留。
-本副本没有复制 `runtime/motion_authorized.ok`，没有发送导航目标或执行移动测试。
-以后首次运动前仍需确认区域、速度上限、现场急停和定位/传感器状态，不能直接开放运动。
-
-19:27 后续：用户确认完全静止；BPU 迁移已完成参考 FCOS 的板端离线试跑、原模型 ONNX
-导出及 30 项浮点一致性检查，但尚未生产切换、尚无 GPU 节省量实测。
-当前缺少 x86 OpenExplorer 量化编译环境，详情见
-[BPU 实验阶段结果](experiments/j6m_bpu_20260905/RESULTS.md)。本轮没有重启相机或导航。
-
-```bash
-/home/slam/robot_j6m_ws_navigation_20260907/scripts/optimized.sh start \
-  --map-set /home/slam/robot_j6m_ws_navigation_20260907/global_maps/map_sets/latest
-```
-
-仅当另外授权本次 FOD 运动且已完成其安全检查时，才在上面的启动命令末尾加
-`--authorize-fod-motion </dev/null`；此参数不绕过现场运动授权门，也不跨重启继承。
-
-```bash
-/home/slam/robot_j6m_ws_navigation_20260907/scripts/optimized.sh stop </dev/null
-```
-
----
-
-# 原项目历史 README（以下非候选版运行指令）
-
-这是从 `/home/slam/robot_ws` 当前工作树提取出的独立 ROS Noetic 工作空间。原工作空间及其 68 项未提交改动没有被修改；新目录不包含旧 Git 历史，也没有复制旧 `build`、`devel`、日志、rosbag 或虚拟环境。
-
-## 当前状态
-
-- NVIDIA 端 23 个包已用 Release 配置编译通过；当前静态检查结果汇总为 936 项通过、
-  0 错误、0 失败、0 跳过。
-- `fast_lio_localization` 已通过编译、相关测试和现有 bag 重放验证；覆盖清扫的几何规划、
-  已知区域持久化、多区域队列、Qt、静态地图启动、暂停桥和部署契约测试均已纳入同一
-  测试汇总。
-- J6M Ubuntu 20.04/ROS Noetic chroot 已存在于 `/map/autolabor_runtime/rootfs`。
-- J6M `current` 当前实测指向版本 `20260904_163527`；本轮固定档位 TEB、直接 Hybrid A*
-  线间转场和入口目标区域机制已经部署。local costmap 为 `20 × 20 m`、
-  `0.10 m` 分辨率、`10/11 m` 障碍标记/射线清除距离；静态 TEB 普通导航/扫掠基线前视为
-  `4 m`，Hybrid 固定档位前视为 `2 m`，并启用 `control_look_ahead_poses=2`。三次实车实验后
-  已确认旧版首线 Navfn 分支错误复用了 `2 m` Hybrid 前视；当前版本已改为继承普通导航的
-  `4 m` 基线，并将 Hybrid 无进展窗口和异常取消后的重试等待都设为 `2.0 s`。NVIDIA/J6M
-  构建与远端安装态健康检查均通过；关键源码与 install-space SHA-256 一致，时钟中点偏差
-  `-3 ms`。2026-09-04 曾用 `latest` 地图完整冷启动并完成三次实车覆盖记录；三轮共 8 次线间
-  转场均最终完成，但 6 次触发偏离、无进展或搜索失败恢复，旧版固定 10 s 等待累计约 80 s。
-  更早两轮暂停还暴露了固定倒车反号候选和 1.20 m 前进距离后置拒绝门；该距离门已删除，
-  恢复仍受 4.0 m总长、碰撞、曲率和入口合同约束。新 release 随后已完成静态地图冷启动、
-  Qt 目视和两轮实车观察，但操作员前进上限仍为 1.10 m/s，尚未完成受限低速实车验收。
-- 当前本地覆盖源码不再预计算任务级可执行 Hybrid 全局轨迹：首入口先限制在静态已知自由
-  最短距离 `+0.30 m` 的端点候选带，再用无路径 Dubins 秒级代理的确定性 beam search
-  联合决定任意清扫线顺序/方向，不再强制物理相邻；每个区域首线用一个 Navfn + TEB 普通
-  导航 action 入场，同一区域
-  后续换行从实时位姿一次直接 Hybrid A* 到下一入口。完整连接按 cusp 拆成固定档位的
-  move_base action，每段都由 TEB 闭环跟踪，cusp 换挡前确认实测零速；输出 mux 只校验
-  TEB 指令新鲜度、档位、曲率及全局插件的安全许可，不再实现任何自定义路径跟踪控制律。
-  cusp 零速后先检查实测位姿能否以同档切向且不小于 1.35 m 半径接回缓存后缀；可接就
-  继续，不可接才从实测位姿到原最终入口重算完整剩余路径，cusp 本身不是异常触发器。
-  全局插件以 1 Hz 校验未来 3 m costmap，失效时 mux 立即零速并由管理器从实时位姿到最终
-  入口整段重算。Hybrid 最终入口搜索区域放宽为 `0.30 m / 20°`，清扫前使用
-  `0.40 m / 0.40 m / 25°` 的位置/横向/航向入场硬门；中间 cusp 仍为
-  `0.25 m / 0.20 rad`。超差时使用倒车优先且限制总长的
-  Hybrid 恢复；当前路径连续偏离会精确取消并从实时位姿重算。覆盖、Hybrid、TEB 和 launch
-  已统一为 `1.35 m` 最小转弯半径，TEB 输出端另做硬曲率投影。本地 Qt、ROS 消息和 J6M
-  控制链源码已完成适配；J6M 控制链已随 release `20260904_163527` 部署。与仅把区内
-  转场改为 Navfn + TEB、同时将 TEB 前视改为 8 m 的同图同路线 A/B 仿真相比，当前架构
-  的转场总时间为 `55.498 s`（其中包含一次 `21.000 s` 的入口恢复），对照为
-  `308.510 s`；因此 8 m Navfn 对照没有进入生产。详见
-  [当前覆盖导航架构](docs/COVERAGE_NAVIGATION_ARCHITECTURE_20260903.md)和
-  [当前 TEB 仿真验证](coverage_gz_sim_tree/TEB_FIXED_GEAR_VALIDATION_20260904.md)，完整 A/B
-  数据见 [Navfn+TEB 转场对比](coverage_gz_sim_navfn_teb_tree/NAVFN_TEB_TRANSITION_COMPARISON_20260904.md)。首轮当前
-  架构实车故障的路径、时间线和日志判读见
-  [2026-09-04 实车实验记录](docs/COVERAGE_REAL_ROBOT_EXPERIMENT_20260904.md)。39 次旧转场
-  数据使用已删除的自定义跟踪器，只保留为历史对照。
-- release `20260904_163527` 在 17:32/17:56 又完成两轮实车观察。第一轮因一批行人阻挡使
-  TEB/move_base 中止；车辆已到清扫线另一端附近，但 sweep action 的异常终态先被返回为
-  `blocked`，没有再执行有向完成复核，重试遂错误要求返回约 8.7 m 外的原入口，并被 4.0 m
-  局部恢复包络拒绝。行人离开后人工恢复仍不能改变这一状态。第二轮无人阻挡对照用
-  100.16 s 完成 3 条线，2.0 s无进展门成功处理一次 TEB 近车致命代价；两次转场仍用
-  21.69/32.55 s并记录 36 次固定档位反号候选归零。上述两轮前进上限均为 1.10 m/s，
-  只作为异常/恢复证据，不属于不高于 0.30 m/s 的受限低速验收。第一轮暂停后还发生一次
-  ZED `-6` 退出，经 required vision 和 `wait -n` 生命周期连锁关闭 Qt 与双机栈；Qt 本身
-  没有崩溃栈。详细证据仍见上述实车实验记录。2026-09-06 候选源码已修正清扫中断后
-  的原入口重试，改为保留连续进度并续扫剩余直线；该修正尚未部署或做实车验收，见
-  [清扫中断恢复修正](docs/COVERAGE_SWEEP_RESUME_20260906.md)。
-- 两机 ROS 普通消息和 Livox 自定义消息已在当前临时网段双向验证。
-- J6M relay、FAST-LIO、避障融合、增强点云、move_base 与 FOD 仲裁已在实机数据流中完整拉起，并通过连续启停清理验证。
-- 三地图建图、跨帧静态过滤和地图同步已完成 bag 验证；当前 `latest` 为
-  `map_20260827_184123`。已知三维图定位采用 FAST-LIO
-  高频里程计加低频多尺度 ICP。旧版覆盖清扫 V1 已完成静态地图冷启动、Qt 目视和低速
-  实车分段验收；当前每区首线与普通点到点使用 Navfn + TEB，区内换行使用直接 Hybrid A*
-  并由 TEB 跟踪固定档位 cusp action，精确扫掠仍由 TEB 强制跟踪清扫线。新架构已通过本地编译和离线
-  测试；首轮操作员参数实车实验已经暴露倒车固定档位 TEB 反号重置和恢复候选后置拒绝，尚未
-  完成整轮或通过低速验收。旧版现场整轮任务曾因人群封路、雷达被遮挡和操作员遥控接管而安全
-  暂停。
-
-Hybrid A* 的搜索状态、g/h 代价、Reeds–Shepp 候选选择、历史完整路线重评分方案和参数归属，
-见 [docs/HYBRID_ASTAR_COST_CALCULATION.txt](docs/HYBRID_ASTAR_COST_CALCULATION.txt)。该文档
-使用纯文本分式和 Unicode 数学符号，不依赖 Markdown 数学渲染。
-
-## 机器分工
-
-NVIDIA：MID360 网口驱动、USB-CAN/M2、前后 LD19、ZED、可切换视觉模型、Qt/RViz，以及最终 `/cmd_vel` 看门狗。
-
-J6M：ROS master、Livox topic relay、FAST-LIO、高频里程计上的已知地图 ICP 定位、
-MID360/LD19 避障融合、map_server、move_base + TEB、FOD 安全仲裁。
-
-原 `/home/slam/robot_ws` 继续承担机场 GPS 模式；不要用其中的旧一体化脚本启动本双机模式。
-
-当前视觉配置临时选择外部 `/home/slam/LocateAnything` 中的
-`nvidia/LocateAnything-3B`；原 YOLO11-GAM 权重和运行环境未删除。视觉推理实际在
-NVIDIA 执行，J6M 只接收 `/fod/detections` 和活动模型契约，不保存模型副本。
-LocateAnything 当前只用于识别显示：其逐框置信度未校准、实测延迟为数秒，适配器
-固定关闭运动资格并不向 J6M 提供可用的逐框深度。Qt 显示侧另以检测源帧时间戳匹配
-ZED 注册深度和 CameraInfo，在框内做保守点云聚类、异常值剔除并显示簇深度中位数；
-该显示结果只发布到 `/fod/vision/results`。恢复运动型视觉伺服前应把后端切回已验收的
-YOLO，或先完成 LocateAnything 的标注校准和实时性验收。
-
-Qt“视觉”页右侧的“视觉识别模型切换”可在 LocateAnything-3B（唯一 `trash` 类）、
-YOLO11-GAM（`best6.pt`，五类）与 `detect and classify`（单类 YOLO11-GAM 检测后
-YOLO11-cls 五材质分类）之间选择。只有视觉控制已停车、覆盖任务和 move_base
-目标均为空、状态新鲜且里程计确认零速时才能应用；后台会再次独立校验模型 SHA、类别
-契约和停车状态，然后执行双机完整冷重启。当前静态地图模式会保留，但一次性的
-`--authorize-fod-motion` 不会跨重启继承。
-
-## 第一次接线与配置
-
-在 NVIDIA 主机：
-
-1. WCH USB 转网口适配器（MAC `50:54:7B:E3:C9:10`）直连 MID360，NVIDIA 为 `192.168.1.50`，MID360 为 `192.168.1.112`。
-2. ASIX USB 千兆网口（当前永久 MAC `6C:1F:F7:C4:96:B8`，USB `0B95:1790` / `000000000011CA`）接入 USB 扩展坞，扩展坞 RJ45 接交换机；J6M 也连接该交换机。NVIDIA 为 `192.168.10.50`，J6M 为 `192.168.10.100`。
-3. USB-CAN、前 LD19、后 LD19 均连接 NVIDIA。
-4. ZED 2 必须接在真正的 USB 3.x 数据口；`lsusb -t` 中视频端必须显示 `5000M`
-   或更高，`480M` 只代表 USB 2.0 降级，SDK 不会正常出图。
-5. 用 VS Code 编辑 [dual_host.env](/home/slam/robot_j6m_ws/config/dual_host.env)，不要猜串口。
-
-当前 MID360 安装外参以底盘 `base_link` 为参考：X 向车头 `+0.20 m`、Y 为 `0.0 m`、Z 为 `+1.00 m`，姿态与车体同向。前后 LD19 分别位于
-`(+0.46, 0, 0.20) m` 和 `(-0.46, 0, 0.20) m`，各自只保留朝车外的
-`120°` 有效视场。更换安装位置后应同步修改 `dual_host.env` 中的外参，再重新部署并重启 J6M 栈。
-
-导航避障点云当前会删除 `base_link` 中 `X=[-0.75,+0.75] m`、`Y=[-0.50,+0.50] m` 的 `1.5×1.0 m` 车体矩形内部点（含边界），保留矩形外且符合原有 `0.5–12.0 m` 距离和高度条件的点。矩形过滤在 MID360 外参变换之后执行，因此已包含雷达相对底盘前移 `0.20 m` 的偏置。范围由 `MID360_CROP_*` 配置控制。
-
-识别串口：
-
-```bash
-cd /home/slam/robot_j6m_ws
-./scripts/discover_devices.sh
-```
-
-本车已通过“只拔车头雷达”的方式确认固定 USB 物理口：`1-4.4` 为车头
-LD19、`1-4.3` 为车尾 LD19。两只 CH341 的 USB 序列信息相同，因此使用物理口
-生成可读的稳定别名；首次配置或重装系统后执行：
-
-```bash
-./scripts/install_dual_lidar_udev.sh
-./scripts/install_zed_udev.sh
-```
-
-第二条命令一次性安装 ZED 的 `video` 组权限和开机后定向 coldplug 服务。该服务等待
-Jetson 首轮 udev 枚举稳定后、NetworkManager 启动前，加载 ASIX/WCH、FTDI、CH341 和
-UVC 驱动，并只对本车配置中 USB ID 与序列号匹配的网卡以及已知传感器重新触发 udev。
-MID360 专用 WCH 网卡若仍无载波，还会只重置这一精确设备一次。它同时解决 ZED usbfs
-（以及内核生成时的 hidraw）节点遗留为 `root:root 0600`、CAN/LD19 驱动未绑定和网卡
-冷启动卡死的问题。SDK 4 可直接使用 f781 usbfs，因此 hidraw 未生成本身不作为启动失败条件。
-它需要管理员密码；项目的一键启动命令本身不会静默提权。
-
-为降低断电重启复发率，应先给交换机、J6M、MID360 和有源 USB 扩展坞供电并等待链路灯
-稳定，再启动 NVIDIA；ZED 保持在原生 USB 3.x 数据口，两张网卡和串口设备保持当前物理口。
-安装后可用 `systemctl is-enabled autolabor-zed-coldplug.service` 确认服务为 `enabled`。
-
-运行配置使用 `/dev/autolabor/lidar_front` 和 `/dev/autolabor/lidar_rear`。
-只要两个 USB 插口保持不变，`/dev/ttyUSBn` 如何变化都不会交换前后角色；改变接线后
-必须重新做单设备插拔确认。确认后才把 `CAN_PORT_CONFIRMED`、
-`DUAL_LIDAR_PORTS_CONFIRMED` 改成 `true`。
-
-若输出包含 `IN_USE_BY_PID`，先明确停止占用该设备的旧 `robot_ws`/串口进程；新网关会拒绝冲突，不会自动杀进程。
-
-交换机、J6M 和 MID360 均已连接、供电后，在 NVIDIA 首次配置时执行一次：
-
-```bash
-sudo /home/slam/robot_j6m_ws/scripts/configure_network.sh --apply
-/home/slam/robot_j6m_ws/scripts/network_check.sh
-```
-
-该脚本先验证 MID360，再切换 J6M 地址；Wi-Fi 默认路由不会交给机器人网口。
-
-## 一键启动和运行模式
-
-每次启动先给交换机、J6M 和 MID360 供电，并确认 ASIX USB 网卡经扩展坞到交换机、
-J6M 到交换机、MID360 专用 USB 网卡到 MID360 的链路灯均已亮。不要按可能变化的
-`eth0/eth1/eth2` 名称判断 USB 网卡。启动器先按永久 MAC 识别；MAC 变化时只允许用配置中
-完全匹配且唯一的 USB VID:PID + 序列号兜底，不会把另一个现存 `ethN` 误认成目标网卡。
-
-以下命令均在 NVIDIA 主机执行。
-
-启动器会先运行 `scripts/zed_camera_check.sh`，校验序列号、USB 3.x 速率和当前用户
-访问权限；ZED 启用时还必须收到 `/fod_camera/image_raw` 与注册深度首帧才会写入
-ready。可选 LD19 或检测结果短时缺流仍按降级告警处理，但“ZED 节点存在、实际无图”
-不再算启动成功。
-
-### 一键命令总览
-
-以下命令使用绝对路径，可以从任意目录执行。末尾的 `</dev/null` 只表示启动命令不读取
-终端标准输入；完整进程树仍由 transient `autolabor-dual-host.service` 托管，它不会
-跳过模型、定位、运动授权、急停或其他安全检查。
-
-无静态地图、无本次视觉运动授权：
-
-```bash
-/home/slam/robot_j6m_ws/scripts/start_dual_host.sh --start </dev/null
-```
-
-从完全停止状态加载最近静态地图，但不额外授予视觉运动权限：
-
-```bash
-/home/slam/robot_j6m_ws/scripts/start_dual_host.sh --start \
-  --map-set /home/slam/robot_j6m_ws/global_maps/map_sets/latest </dev/null
-```
-
-从完全停止状态加载最近静态地图，并且只为本次托管运行授予 FOD 视觉运动权限：
-
-```bash
-/home/slam/robot_j6m_ws/scripts/start_dual_host.sh --start --map-set /home/slam/robot_j6m_ws/global_maps/map_sets/latest --authorize-fod-motion </dev/null
-```
-
-这是当前推荐的视觉控制实验一键启动命令。Qt 窗口出现只表示图形进程已经拉起，不能据此
-判断整条双机链启动成功；必须等待命令以状态 `0` 返回，并看到：
-
-```text
-Dual-host project is ready and managed by autolabor-dual-host.service.
-```
-
-在这行成功提示出现前不要发送 `/initialpose` 或进入视觉模式。若终端出现
-`FAIL Summary: ... failures`，启动器会按 fail-closed 规则同步关闭 Qt、NVIDIA 网关和 J6M，
-此时不是 Qt 闪退。先检查已有测试结果：
-
-```bash
-cd /home/slam/robot_j6m_ws
-catkin_test_results --all build/test_results
-```
-
-修复并重新运行对应测试，确认汇总为 `0 errors, 0 failures` 后，再原样执行上面的一键启动
-命令。不要删除失败 XML、修改 ready 标记或绕过 `health_check.sh` 强行启动。
-
-如果双机栈已经运行，必须完整冷重启才能切换为同样的静态地图＋本次视觉授权模式：
-
-```bash
-/home/slam/robot_j6m_ws/scripts/start_dual_host.sh --restart \
-  --map-set /home/slam/robot_j6m_ws/global_maps/map_sets/latest \
-  --authorize-fod-motion </dev/null
-```
-
-查询状态和同步停止两端：
-
-```bash
-/home/slam/robot_j6m_ws/scripts/start_dual_host.sh --status </dev/null
-/home/slam/robot_j6m_ws/scripts/start_dual_host.sh --stop </dev/null
-```
-
-`--authorize-fod-motion` 是一次性运行覆盖：它让本次 NVIDIA/J6M 进程看到
-`FOD_MOTION_ENABLED=true`，但不修改 `config/dual_host.env`。停止本次服务后该覆盖即失效。
-该参数要求持久配置中的 `MOTION_ENABLED=true`，并要求
-`runtime/motion_authorized.ok` 已由现场安全确认流程创建；缺少任一条件时启动会拒绝继续。
-它只授予控制器通过全部预检后输出非零速度的资格，不会自动进入视觉行驶。静态地图模式
-下的 move_base 导航和覆盖清扫仍必须根据车辆真实位置发送 `/initialpose` 并等待
-`LOCALIZED`；视觉伺服本身使用本次启动的局部 `/odom`，不依赖 GPS 或全局定位。
-由操作员在 Qt“视觉行驶模式”中点击“立即单独启动”后，最近有效深度 FOD 不小于
-`5 m`、数据过期、急停或任一控制权/反馈检查失败时都保持零速。“启用智能控制”属于
-可选相机图像质量控制，不是视觉行驶入口。Qt“视觉”页可在控制器停车时将目标锁定阈值调为
-`0.25–0.95`（默认 `0.30`，冷重启恢复默认）。该页只对白色/浅色侧栏使用黑色文字；
-相机画面、彩色按钮和安全告警等有色背景保留原字色。周期性 raw CAN 安全查询只由
-NVIDIA 的 M2 驱动发出：平均尝试率限制为 `3.0 Hz`，周期加入 ±20% 去同步抖动，每项
-安全状态最多重试 4 次后公平轮转；J6M 视觉控制器只监听回包，`8.00 s` 未更新即中止，
-明确的不安全回复仍会立即中止。
-
-### 视觉控制（定点清扫）实车使用
-
-视觉行驶不会随开机或一键启动自动生效。完整条件是：主运动门为
-`MOTION_ENABLED=true`、`runtime/motion_authorized.ok` 存在、本次启动带
-`--authorize-fod-motion`、ZED/YOLO/注册深度/局部 odom/轮角/CAN 安全状态均新鲜，最后
-再由操作员显式进入视觉模式。少一个条件都保持零速。
-
-测试前必须确认车辆架空或位于封闭净空测试区、人员远离车轮、实体急停可用、CAN
-物理端口已确认；当前默认接近和盲区速度均为 `0.20 m/s`。当前视觉命令不经过
-move_base、TEB 或 costmap 障碍规划，MID360/LD19 的导航避障不会替视觉模式绕障或停车，
-因此必须清空车辆前方至少 `7 m`，不能把本功能当作具备避障能力的自主导航。
-
-推荐从完全停止状态启动：
-
-```bash
-/home/slam/robot_j6m_ws/scripts/start_dual_host.sh --start \
-  --map-set /home/slam/robot_j6m_ws/global_maps/map_sets/latest \
-  --authorize-fod-motion </dev/null
-```
-
-若已启动但漏了 `--authorize-fod-motion`，不能在运行中补授权，必须用上文的
-`--restart --map-set ... --authorize-fod-motion` 完整冷重启。启动返回
-`Health check passed (--runtime)` 后，静态定位可能仍为 `WAITING_INITIAL_POSE`：这会阻止
-move_base/覆盖导航，但不会单独阻止视觉伺服，因为视觉阶段只使用局部 `/odom`。不要把
-这种视觉可用性误写成车辆已经完成 `map` 全局定位。
-
-Qt 操作入口：
-
-1. 打开“视觉”页，确认相机、YOLO、深度和视觉控制器状态均在线；
-2. 需要时在停车状态调整“目标锁定置信度”，范围 `0.25–0.95`，默认 `0.30`；
-3. 点击“立即单独启动”进入视觉模式；“启用智能控制”只控制相机图像质量，不会授权行驶；
-4. 需要停车时点击“退出视觉模式并恢复相对导航”。
-
-也可以在 NVIDIA 终端通过模式仲裁器操作。联动模式下不要直接调用
-`/fod_visual_servo/set_enabled`：
-
-```bash
-cd /home/slam/robot_j6m_ws
-source scripts/load_config.sh
-source scripts/setup_env.sh
-
-./scripts/fod_mode.sh status
 ./scripts/fod_mode.sh start
-./scripts/fod_mode.sh watch
+```
+
+仲裁器先阻断 GPS 速度，暂停并保留长距离最终目标，取消当前滚动子目标，确认
+底盘停车后才放行 `/cmd_vel_fod`。视觉回收 `COMPLETE` 后会从车辆新位置自动
+恢复滚动 GPS 导航；视觉 `ABORT` 时保持停车，不会自动恢复。
+FOD 模式期间新发的 `/gps/goal_fix` 会被拒绝；回到 `GPS_ACTIVE` 后再发送新
+目标，避免无意覆盖暂停前保留的最终目标。
+
+```bash
+./scripts/fod_mode.sh status
 ./scripts/fod_mode.sh stop
 ```
 
-正常状态序列为：
+`stop` 用于操作员主动结束/复位视觉模式并恢复 GPS。联动模式下不要直接调用
+`/fod_visual_servo/set_enabled`，完整安全说明见
+`src/application/autolabor_fod_control/README.md`。
 
-```text
-DISABLED -> PRECHECK -> ACQUIRE -> APPROACH
-         -> EDGE_ARMED -> LOSS_CONFIRM -> STEER_SETTLE
-         -> BLIND_ADVANCE -> FINAL_STOP -> COMPLETE
-```
 
-常用只读监控：
+#### 现场导航录包
+
+下一轮 GPS 实车测试建议在另一个终端启动标准录包：
 
 ```bash
-rostopic echo /fod_visual_servo/status
-rostopic echo /fod_navigation_mode/status
-rostopic echo /cmd_vel_safe
+cd /home/robot/robot_ws
+BAG_DIR=/tmp BAG_PREFIX=gps_validation ./scripts/record_rosbag.sh mode1
+```
+
+`mode1` 同时记录 `/cmd_vel_navigation`、`/cmd_vel_gps`、`/cmd_vel_fod`、
+`/cmd_vel`、GPS/底盘 odom、模式状态、原始
+`/canbus_msg`、`/m2_driver/chassis_monitor`、`/m2_driver/control_timeout`、
+左右轮速、前轮转角、目标和 TEB 计划，能够区分导航主动停车与底盘保护。
+
+启动内容：
+
+- CAN 底盘
+- Livox MID360
+- FAST_LIO 点云配准，但关闭 FAST_LIO odom/TF
+- 点云过滤和投影：`/scan`
+- 主 GNSS 定位：`/gps/fix`、`/gps/pose`、`/gps/odom`
+- 双天线 GNSS 航向：`/gps/heading`
+- GPS 发布 `camera_init -> base_link`
+- Arena nomap 导航
+
+这个模式下位置来自主 GNSS 的 GGA 经纬度，车头 yaw 来自双天线 `UNIHEADINGA` 航向，FAST_LIO 只提供点云给 `/scan`。双天线航向静止时也可用，比单天线依赖运动轨迹推航向更适合室外 GPS 导航。默认不使用底盘 `/odom` 积分位姿，避免底盘里程计坐标系和 GPS ENU 坐标系未对齐时把 `/gps/odom` 带偏；但会使用 `/odom.twist` 中新鲜的有符号线速度和角速度，让 TEB 能看到车辆真实运动。底盘 twist 超过 `0.5s` 未更新时会回退到 GNSS 运动估计。
+
+`cruise` 和 `obstacle` 当前都默认关闭双天线航向跳变保护，导航直接使用每一帧
+满足 `SOL_COMPUTED + NARROW_INT` 的实时航向。真车记录表明，旧保护在持续小偏差
+下可能长时间保持旧 yaw，最终让 TF 方向错误并诱发 TEB 徘徊，因此正常巡航不要
+启用它。原始 `/gps/heading` 仍可用于现场诊断。
+
+为避免继承 shell 中可能残留的旧设置，也可以显式指定关闭：
+
+```bash
+GPS_HEADING_JUMP_GUARD_ENABLED=false \
+./scripts/bringup.sh gps 2.7 cruise
+```
+
+航向数据超时或质量降级时，原有定位安全门和停车逻辑仍然有效。
+
+如果现场确实需要临时启用轮式里程计的位姿积分，可以设置：
+
+```bash
+GPS_USE_WHEEL_ODOM=true ./scripts/bringup.sh gps
+```
+
+GPS 模式默认要求双天线航向解算质量为：
+
+- `solution_status=SOL_COMPUTED`
+- `position_type=NARROW_INT`
+
+在默认严格双天线模式下，启动时只有收到新鲜且满足上述质量的航向后才会发布
+`/gps/pose`、`/gps/odom` 和导航 TF；运行中航向超过 `1.0s` 未更新或质量降级时，
+这些导航输出会暂停，GPS 目标安全继电器随后因 odom 超时输出完整零速度。`/gps/fix` 会继续
+发布，便于诊断，但不会拿陈旧航向继续导航。
+
+启动器默认等待最多 `120s` 让双天线从 `NARROW_FLOAT` 收敛到
+`NARROW_INT`，可通过 `GPS_ODOM_STARTUP_TIMEOUT` 调整。等待期间 GPS
+终端会打印当前基线长度和航向标准差；如果超时后仍是 `NARROW_FLOAT`，应检查
+车辆是否位于开阔天空、两个天线和馈线是否连接可靠，以及接收机定向/固定基线
+配置，不应在高速导航中放宽该质量门槛。
+
+不启动 ROS、只读一帧 GGA 和双天线航向质量：
+
+```bash
+./scripts/test_gps_heading_reader.py --port /dev/ttyUSB1 --timeout 15
+```
+
+主 GNSS 天线安装在底盘中心后方 0.3m、右方 0.05m。按照 `base_link`
+的 X 向前、Y 向左约定，默认参数为：
+
+- `GPS_ANTENNA_OFFSET_X=-0.3`
+- `GPS_ANTENNA_OFFSET_Y=-0.05`
+
+GPS 节点会把 GGA 读到的主天线位置沿车体向前补偿 0.3m、向左补偿
+0.05m，换算成 `base_link` 底盘中心位置，再发布 `/gps/pose`、`/gps/odom`
+和 `camera_init -> base_link` TF。也就是说导航算法使用的是底盘中心位置，
+不是天线位置。
+
+默认启动即可使用双天线航向：
+
+```bash
+./scripts/bringup.sh gps
+```
+
+如果需要临时放宽或改回旧的单天线运动航向方式，可以覆盖：
+
+```bash
+GPS_HEADING_SOURCE=auto ./scripts/bringup.sh gps
+GPS_HEADING_SOURCE=gps_course ./scripts/bringup.sh gps
+```
+
+## Qt 操作与诊断台
+
+当前界面已把内嵌 RViz、相机/YOLO11、实时双天线航向、GPS 目标输入、
+RabbitMQ、GPS/视觉控制模式和录包放到同一个操作台。内嵌 RViz 工具栏的
+`2D Nav Goal` 发布 `/move_base_simple/goal`；综合页也可直接输入 WGS84
+纬度、经度并发送到 `/gps/goal_fix`。视觉页显示标注画面、结构化检测结果、
+推理状态，并提供海康相机曝光/增益和图像质量控制入口。
+
+推荐用一条命令启动完整 GPS 导航、相机/YOLO11、RabbitMQ 和 Qt：
+
+```bash
+cd /home/robot/robot_ws
+./scripts/operator_all_in_one.sh 0.3 cruise
+```
+
+脚本会关闭原独立 RViz，并等待完整导航 readiness gate。正常就绪后启动其余
+模块；如果 CAN、GNSS 或导航节点提前失败，则自动进入“降级操作台”并仍然打开
+Qt，离线项显示故障且运动入口继续被安全门控。YOLO 环境缺失同样只跳过视觉侧，
+不会阻止 Qt。关闭 Qt 窗口或在该终端按 `Ctrl+C` 会停止这次一键入口启动的整套
+进程。RabbitMQ 或视觉侧不需要自动启动时可分别设置
+`OPERATOR_START_RABBITMQ=false`、`OPERATOR_START_VISION=false`。
+
+首次编译：
+
+```bash
+cd /home/robot/robot_ws
+source /opt/ros/noetic/setup.bash
+catkin_make -DCATKIN_WHITELIST_PACKAGES=''
+source devel/setup.bash
+```
+
+原来的分终端方式仍然保留：
+
+```bash
+# 终端 1：原导航流程，仅不再额外打开独立 RViz
+NAV_START_RVIZ=false ./scripts/bringup.sh gps 0.3 cruise
+
+# 终端 2：Qt 操作台
+./scripts/operator_gui.sh
+```
+
+不设置 `NAV_START_RVIZ=false` 时，`bringup.sh` 仍默认打开原来的独立 RViz，
+所以旧流程完全保留。Qt 界面不发布 `/cmd_vel`；CAN、GNSS、雷达、
+导航或 RabbitMQ 节点缺失时只显示离线，不会阻止界面启动。
+内嵌 RViz 默认以地图为主，可用右侧按钮显示 Displays 调试面板；
+`2D Nav Goal` 适合发送 `camera_init` 局部地图目标，经纬度目标使用综合页的
+GPS 输入框。
+RabbitMQ 桥接原有终端 `1/2` 确认流程仍可独立使用；界面另外使用
+`/rabbitmq_bridge/publish_latest` 和 `/rabbitmq_bridge/clear_latest` 服务。
+
+视觉页的“立即单独启动”不会直接调用视觉伺服或发布速度。它通过
+`/fod_navigation_mode/set_fod_enabled` 先让 GPS 路线休眠并保留最终经纬度，
+取消当前滚动子目标、确认车辆停车后才把底盘控制交给视觉模块。视觉完成后自动
+恢复 GPS；异常时保持停车，需点击“退出视觉模式并恢复 GPS”明确恢复。
+
+如果已经单独启动静态误差监视节点，可避免重复启动：
+
+```bash
+./scripts/operator_gui.sh start_gps_error_monitor:=false
+```
+
+## RabbitMQ GPS 目标接入
+
+RabbitMQ 脚本负责接收队列消息、缓存并打印最新 GPS 点；只有操作员确认后才发布到 ROS：
+
+```text
+RabbitMQ 消息 -> scripts/rabbitmq_gps_goal_bridge.py 缓存并打印最新 GPS 点 -> 操作员输入 1 -> /gps/goal_fix
+
+GPS 定位模式：/gps/goal_fix -> gps_long_range_goal_manager.py -> 15m 滚动子目标 -> /move_base/goal -> move_base/TEB -> /cmd_vel_navigation -> GPS 目标安全继电器 -> /cmd_vel_gps -> GPS/FOD 仲裁器 -> /cmd_vel -> /m2_driver
+
+FAST_LIO 模式：/gps/goal_fix -> gps_goal_node.py -> /move_base_simple/goal -> move_base/TEB -> /cmd_vel -> /m2_driver
+```
+
+当前 `scripts/rabbitmq_gps_goal_bridge.py` 的默认配置：
+
+- host：`39.98.47.163`
+- port：`5672`
+- user/password：使用本机 `config/platform_credentials.local.json`（不上传 Git）；格式参照 `config/platform_credentials.example.json`，也可设置 `RABBITMQ_USER` / `RABBITMQ_PWD`。
+- vhost：`/`
+- queue：`collection_vehicle`
+- ROS 发布话题：`/gps/goal_fix`
+
+消息中需要有 `TARGETS`，每个目标至少包含 `LAT` 和 `LON`。例如当前外部设备发送：
+
+```json
+{
+  "CMD": "1007",
+  "DEVICE": "100",
+  "TARGETS": [
+    {
+      "DATA": "1783068596237_0.jpg",
+      "LAT": 30.674179252383237,
+      "LON": 104.52607620185489,
+      "TIME": "1783068596237.000000",
+      "TYPE": "0",
+      "URL": "http://gips2.baidu.com/it/u=195724436,3554684702&fm=3028&app=3028&f=JPEG&fmt=auto?w=1280&h=960"
+    }
+  ]
+}
+```
+
+桥接收到有效消息后不会自动发送导航目标，而是：
+
+- 提取并保存 `TARGETS` 中最后一个有效点。
+- 在当前桥接终端打印 `LAT`、`LON`、`TYPE`、`TIME`、`DATA`、`URL` 和接收时间。
+- 输入 `1`：把当前保存的点发布到 `/gps/goal_fix`，无人车开始处理该导航目标。
+- 输入 `2`：清空当前保存的点。
+- 新消息会覆盖内存中原来保存的点；退出或重启桥接程序后，内存缓存也会清空。
+
+### 推荐 RabbitMQ 启动流程
+
+终端 1，启动导航和 GPS 目标转换：
+
+```bash
+cd /home/robot/robot_ws
+./scripts/bringup.sh fast_lio
+```
+
+终端 2，启动 RabbitMQ 桥接：
+
+```bash
+cd /home/robot/robot_ws
+source /opt/ros/noetic/setup.bash
+source /home/robot/robot_ws/devel/setup.bash
+./scripts/rabbitmq_gps_goal_bridge.py
+```
+
+桥接连接成功后保持该终端在前台。收到消息并核对打印的经纬度无误后，在提示符 `GPS操作>` 后输入：
+
+```text
+1
+```
+
+只有这时目标才会从 `/gps/goal_fix` 进入导航链路。若不需要该点，输入：
+
+```text
+2
+```
+
+### GPS 定位模式接 RabbitMQ
+
+终端 1：
+
+```bash
+cd /home/robot/robot_ws
+./scripts/bringup.sh gps
+```
+
+终端 2：
+
+```bash
+cd /home/robot/robot_ws
+source /opt/ros/noetic/setup.bash
+source /home/robot/robot_ws/devel/setup.bash
+./scripts/rabbitmq_gps_goal_bridge.py
+```
+
+GPS 定位模式会对 TEB 做更宽松的到点设置：
+
+- `odom_topic=/gps/odom`
+- `xy_goal_tolerance=0.3`
+- `yaw_goal_tolerance=6.283`
+- `max_vel_x=1.5`
+- `max_vel_x_backwards=1.0`
+- `min_vel_x=0.0`
+- `min_vel_x_backwards=0.0`
+- `penalty_epsilon=0.03`
+- `weight_kinematics_forward_drive=100.0`（`cruise`）或 `60.0`（`obstacle`）
+
+这样做是为了避免 GPS 定位噪声和无意义的终点朝向约束导致车辆接近目标后仍持续前进。
+
+#### 长距离 GPS 滚动前视目标
+
+`./scripts/bringup.sh gps` 默认启动长距离 GPS 目标管理器。外部只需发布一次
+最终经纬度，不需要自行计算或连续发送子目标：
+
+```bash
+rostopic pub -1 /gps/goal_fix sensor_msgs/NavSatFix \
+"{header: {frame_id: 'gps'}, status: {status: 0, service: 1}, latitude: 30.674179252383237, longitude: 104.52607620185489, altitude: 0.0}"
+```
+
+管理器的默认行为：
+
+- 把 `/gps/goal_fix` 视为最终目标，并发布到
+  `/gps/long_range/final_goal` 供检查。
+- 最终目标在 15m 以外时，只向 `move_base` 下发车辆当前位置至最终点连线上的
+  15m 临时目标。
+- 距当前临时目标小于等于 5m、取得等价的向前进度、绕障后已越过临时目标，
+  或该临时目标提前成功时，立即换成下一目标；不会要求车辆回头补经过旧点。
+- 最终目标进入 15m 范围后，只下发一次最终目标，之后不再滚动更新；由 TEB
+  控制最后一段，并由安全继电器执行到点停车。默认不施加额外终点速度上限。
+- 经纬度非法、GPS odom 或 `move_base` 状态超时会拒绝或取消任务；默认还会拒绝
+  距当前位置超过 1000m 的目标，防止坐标输入错误。
+
+当前全局代价地图保持 `40×40m`、`0.1m/cell`、`rolling_window=true`，
+无需扩大。15m 前视相对约 20m 的地图半宽保留约 5m 余量，供 GPS 误差、地图
+滚动延迟和绕障使用。因此 200m 最终目标可以执行，但在任一时刻交给
+`move_base` 的目标仍不超过约 15m。
+
+中间子目标使用专属 action GoalID。安全继电器识别后不会为每个子目标触发
+1m 终点围栏或 0.2m 到点锁存；GPS odom 超时、导航命令超时、取消和 action
+失败等停车保护仍然有效。最后一个目标才启用这些终点保护；是否额外按距离
+限速由 `GPS_GOAL_SPEED_CAP_ENABLED` 控制，默认关闭。同一路线的连续子目标
+切换会保留仍在 0.5s 新鲜期内的上一条 TEB 控制指令，避免人为插入零速脉冲；
+新路线或非连续目标仍先归零。
+
+查看实时状态：
+
+```bash
+rostopic echo /gps/long_range/final_goal
+rostopic echo /gps/long_range/subgoal
+rostopic echo /gps/long_range/status
+rostopic echo /move_base/goal
+```
+
+默认参数可在启动时覆盖：
+
+```bash
+GPS_LONG_RANGE_LOOKAHEAD_DISTANCE=15.0 \
+GPS_LONG_RANGE_ADVANCE_DISTANCE=5.0 \
+GPS_LONG_RANGE_MAX_FINAL_DISTANCE=1000.0 \
+./scripts/bringup.sh gps
+```
+
+`GPS_LONG_RANGE_ADVANCE_DISTANCE` 必须小于前视距离；前视距离默认还被
+`GPS_LONG_RANGE_MAX_LOOKAHEAD_DISTANCE=18.0` 限制。现场不建议先把前视调到
+18m，因为会明显压缩 40m 地图的边界余量。
+
+GPS 定位节点还会对原始 GPS 位置做滤波：
+
+- 静止低速时，如果 GPS 抖动在 `stationary_hold_radius=0.8m` 内，保持当前位置不漂移。
+- 正常运动时，`cruise` 使用 `position_filter_alpha=0.70` 降低高速控制相位滞后；`obstacle` 和直接启动定位节点仍使用 `0.25`。
+- 明显跳点超过 `max_fix_jump=5.0m` 会被拒绝。
+- 默认使用双天线 `UNIHEADINGA` 更新车头方向，发布 `/gps/heading`，并用于 `/gps/odom` 和 `camera_init -> base_link` TF。
+
+如果没有双天线航向、临时改回 `GPS_HEADING_SOURCE=gps_course`，单天线 GPS 静止时仍无法知道车头绝对朝向。此时可以传初始弧度值，例如：
+
+```bash
+GPS_INITIAL_YAW=1.5708 ./scripts/bringup.sh gps
+```
+
+也可以直接传手机指南针读数，脚本会自动换算成 ROS 需要的弧度：
+
+```bash
+GPS_COMPASS_HEADING="东北45度" TERMINAL_MODE=split ./scripts/bringup.sh gps
+GPS_COMPASS_HEADING_DEG=45 TERMINAL_MODE=split ./scripts/bringup.sh gps
+```
+
+指南针角度约定是 `0=北`、`90=东`、`180=南`、`270=西`，也就是手机指南针常见的从正北开始顺时针计数。脚本换算公式是 `ROS yaw = 90度 - 指南针角度`。如果只写方向不写数字，也支持 `GPS_COMPASS_HEADING=正北|东北|正东|东南|正南|西南|正西|西北`；如果同时设置了 `GPS_INITIAL_YAW` 和指南针输入，优先使用 `GPS_INITIAL_YAW`。
+
+双天线航向在线检查：
+
+```bash
+rostopic echo /gps/heading
+rosparam get /gps_localization/heading_source
+rosparam get /gps_localization/heading_required_position_types
+rosparam get /gps_localization/gps_antenna_offset_x
+rosparam get /gps_localization/gps_antenna_offset_y
+```
+
+### GPS 电子围栏和避障测试任务
+
+先启动 GPS 导航，并等待终端显示 `Robot bringup is running in gps mode.`：
+
+```bash
+cd /home/robot/robot_ws
+./scripts/bringup.sh gps
+```
+
+另开终端启动测试菜单：
+
+```bash
+cd /home/robot/robot_ws
+source /opt/ros/noetic/setup.bash
+source /home/robot/robot_ws/devel/setup.bash
+./scripts/gps_test_tasks.py
+```
+
+测试脚本会绑定启动时的 ROS master。每次重启 `bringup.sh` 或 `roscore` 后，旧测试脚本都必须退出并重新启动；否则它不会自动注册到新的 ROS master。GPS 模式下，发布目标前脚本会检查 `/gps/goal_fix -> /gps_long_range_goal_manager -> /move_base/goal -> /move_base`，并用 `/gps/long_range/final_goal` 核对完整最终坐标；通过 `GPS_LONG_RANGE_GOAL_ENABLED=false` 启用旧兼容链路时，仍检查 `/gps_goal -> /move_base_simple/goal`。链路不完整时会拒绝发布并指出缺失节点，避免界面显示成功而无人车没有收到任务。
+
+输入数字执行对应任务：
+
+- `1`：读取当前 `/gps/odom` 位置和双天线航向，发布车头正前方 `8m` 的 GPS 目标到 `/gps/goal_fix`。
+- `2`：以当前车体朝向为坐标系，保存前后左右各 `10m` 的矩形电子围栏。围栏文件永久保存在 `/home/robot/robot_ws/config/gps_test_fence.json`，下次重新启动测试脚本会自动加载。
+- `3`：在当前位置前后左右各 `10m` 范围内随机生成 GPS 目标并发布，用于阻拦车辆测试局部避障。
+- `4`：显示当前围栏。
+- `5`：清除永久围栏文件。
+- `6`：进入基于 `FOD_FINAL_TEST_TASKS.md` 的 FOD 回收装备最终测试菜单（T01～T08）。
+
+电子围栏只由 `scripts/gps_test_tasks.py` 监控：正常只运行 `./scripts/bringup.sh gps` 时不会受这个围栏约束。测试脚本运行时，会拒绝围栏外目标；如果当前 `/gps/odom` 跑到围栏外，会取消 `move_base` 目标，由 GPS 目标安全继电器锁存零速度。测试脚本不再直接发布 `/cmd_vel`，保证正式控制链始终只有一个速度发布者。
+
+#### FOD 最终测试子菜单
+
+在 GPS 测试主菜单输入 `6`：
+
+```text
+1: T01 设备与 GPS 检查（默认静止采样 120 秒）
+2: T02 基础回收测试
+3: T03 机坪处置效率测试（中心/左上/右下，共 3 次）
+4: T04 滑行道处置效率测试（近/中/远，共 3 次）
+5: T05 单个固定障碍物测试
+6: T06 多个固定障碍物测试
+7: T07 同一位置重复回收测试（共 3 次）
+8: T08 异常与急停检查表
+9: 显示测试记录和效率汇总
+0: 返回 GPS 测试主菜单
+```
+
+T01 自动检查 `/canbus_msg`、`/gps/fix`、`/gps/odom`、`/gps/heading`、`/scan` 和 `/move_base/status`，并在车辆静止时采集 `/gps/odom`，计算相对首帧的位置 RMS、最大偏移和最大航向变化。清扫装置当前没有 ROS 状态接口，因此由现场人员确认是否已上电待机。
+
+T02～T07 使用外部检测车和 RabbitMQ 桥接：
+
+1. 在 FOD 测试终端选择测试项、完成现场布置，并按回车进入等待。
+2. 检测车发送 FOD 消息。
+3. 在 RabbitMQ 桥接终端确认经纬度后输入 `1`。
+4. 测试脚本收到新的 `/gps/goal_fix` 时自动记录目标和开始时刻。
+5. 车辆到达、清扫完成且确认 FOD 完全回收后，在测试终端按回车结束计时。
+6. 按提示填写自主到达、避障、清扫、碰撞、越界、人工接管和停车结果。
+
+测试记录持久化到：
+
+```text
+/home/robot/robot_ws/test_results/fod_final_test_records.jsonl
+/home/robot/robot_ws/test_results/fod_final_test_records.csv
+```
+
+`test_results/` 是现场运行输出，已加入 `.gitignore`。T03 和 T04 使用大纲公式 `η = S / t_avg` 分别汇总，合格阈值为 `50m²/s`；T07 汇总三次导航成功率、回收成功率和平均时间。
+
+T08 需要在低速且急停人员就位时完成。脚本只记录“通过/失败/跳过”，不会自动制造通信中断或触发实体急停。
+
+`./scripts/bringup.sh gps` 打开的导航 RViz 已预置 `GPS Test Fence` 显示组，订阅 `/gps/test_fence_markers`。启动测试菜单并创建或加载围栏后，绿色线框会直接显示在同一个 RViz 中。
+
+测试 `1` 会打印当前 `/gps/odom` 坐标、当前 yaw、目标坐标和直线距离。由于
+前方 8m 位于默认 15m 前视范围内，长距离管理器会直接把它作为最终
+`/move_base/goal`；目标姿态使用“当前位置指向目标点”的方向。脚本会用
+`/gps/long_range/final_goal` 核对转换后的完整最终坐标。
+
+如果测试 `1` 仍然调头或明显走反，优先检查：
+
+```bash
+rostopic echo /gps/long_range/final_goal
+rostopic echo /gps/long_range/subgoal
+rostopic echo /move_base/goal
+rostopic echo /gps/odom
+rostopic echo /gps/heading
+rosparam get /gps_long_range_goal_manager/lookahead_distance
+rosparam get /gps_long_range_goal_manager/odom_topic
+```
+
+判断标准：`gps_test_tasks.py` 打印的目标 `x/y` 应和
+`/gps/long_range/final_goal` 基本一致；8m 测试下
+`/gps/long_range/subgoal` 也应是同一点。目标 yaw 应接近从当前
+`/gps/odom` 指向目标点的方向。如果目标点本身就在真实车头后方，说明
+`/gps/odom` yaw 或双天线安装方向需要校正。
+
+RViz 手动发送目标时：
+
+- Fixed Frame 必须使用 `camera_init`。
+- RViz 的 2D Nav Goal 应发布到 `/move_base_simple/goal`，消息里的 `header.frame_id` 应是 `camera_init`。
+- 旧 GPS 直接转换节点和测试脚本不 latch 发布
+  `/move_base_simple/goal`；长距离管理器只 latch 诊断用的
+  `/gps/long_range/final_goal` 与 `/gps/long_range/subgoal`，不会借此重发
+  move_base action。
+- 如果 RViz 目标点突然变化，先查 `/move_base_simple/goal` 当前有哪些 publisher。
+
+```bash
+rostopic info /move_base_simple/goal
+rostopic echo /move_base_simple/goal
+```
+
+无障碍但车辆绕弯时，优先检查 TEB 和 M2 驱动的 `/cmd_vel` 语义：
+
+- `m2_driver` 把 `/cmd_vel.angular.z` 当角速度处理，再换算成前轮转角。
+- 倒车时换算必须保留 `/cmd_vel.linear.x` 的负号；同一个车体角速度下，
+  前进和倒车所需的前轮转角符号相反。
+- 因此 TEB 必须保持 `cmd_angle_instead_rotvel=False`，不能直接把 `/cmd_vel.angular.z` 当转角发布。
+- GPS/nomap 的共用基础配置保留 `cmd_angle_instead_rotvel=False`；`cruise` 与 `obstacle` 都把 `min_turning_radius` 覆盖为 `1.35m` 并启用 `use_proportional_saturation=True`，给约 `1.22m` 的理论硬件极限留出转向余量。
+- 当前 TEB fork 已让阿克曼 carlike 分支应用
+  `weight_kinematics_forward_drive`。这个参数是前进软偏好，不是绝对禁止倒车。
+
+现场确认：
+
+```bash
+rosparam get /move_base/TebLocalPlannerROS/cmd_angle_instead_rotvel
+rosparam get /move_base/planner_frequency
+rosparam get /move_base/TebLocalPlannerROS/max_vel_theta
+rosparam get /move_base/TebLocalPlannerROS/acc_lim_theta
+rosparam get /move_base/TebLocalPlannerROS/control_look_ahead_poses
+rosparam get /move_base/TebLocalPlannerROS/min_turning_radius
+rosparam get /move_base/TebLocalPlannerROS/use_proportional_saturation
+rosparam get /move_base/TebLocalPlannerROS/global_plan_viapoint_sep
+rosparam get /move_base/TebLocalPlannerROS/max_global_plan_lookahead_dist
+rosparam get /move_base/local_costmap/width
+rosparam get /move_base/TebLocalPlannerROS/weight_shortest_path
+rosparam get /move_base/TebLocalPlannerROS/weight_viapoint
+rosparam get /move_base/TebLocalPlannerROS/enable_homotopy_class_planning
+rosparam get /move_base/TebLocalPlannerROS/max_number_classes
+rosparam get /move_base/TebLocalPlannerROS/switching_blocking_period
+rosparam get /move_base/TebLocalPlannerROS/costmap_obstacles_behind_robot_dist
+rosparam get /gps_localization/position_filter_alpha
+```
+
+`cruise` 的关键期望值是：`cmd_angle_instead_rotvel=False`、
+`planner_frequency=0.0`、`max_vel_theta=0.85`、`acc_lim_theta=0.70`、
+`control_look_ahead_poses=2`、`min_turning_radius=1.35`、
+`use_proportional_saturation=True`、`position_filter_alpha=0.70`；其 TEB 前视和
+局部地图宽度应为 `6.5`、`16.0`。`obstacle` 的规划频率、角速度、角加速度、
+位置滤波分别保持 `1.0`、`1.2`、`0.4`、`0.25`，前视和宽度为 `10.0`、
+`24.0`。两者必须保持同比饱和，否则线速度单独被限幅时会把轨迹曲率放大到近满舵。
+
+如果仍然出现前后振荡，记录这些信息：
+
+```bash
 rostopic echo /cmd_vel
+rostopic echo /move_base/TebLocalPlannerROS/local_plan
+rostopic echo /move_base/status
+rostopic info /move_base_simple/goal
 ```
 
-`/fod_visual_servo/status` 中应重点看 `state/reason`、`raw_can_age_sec`、
-`detection_age_sec`、`odom_age_sec`、`wheel_angle_age_sec`、`target_depth_m`、
-`horizontal_error`、`vertical_fraction` 和实际命令。原始 CAN 四项查询只由
-`/m2_driver` 负责，平均尝试率 `3.0 Hz`、周期抖动 ±20%、每项最多重试 4 次；视觉端
-`8.0 s` 没有新回复会停车，明确急停回复立即停车。同一物体偶尔被模型同时标成两个类别
-时，只有框 IoU 不低于 `0.80`、锚点距离不超过画面对角线 `0.02` 且注册深度相差不超过
-`0.15 m` 才作为同一几何目标继续跟踪；两个真实相邻目标仍按歧义停车。
+同时在 RViz 截图显示 `local_costmap`、`global_costmap`、`local_plan`、`global_plan` 和 `/scan`。
 
-当前底部门限仍保持 `bottom_fraction=0.88`。如果目标在到达画面底部中央前被车体前缘
-遮挡，状态会以 `target was lost before reaching the bottom gate` 中止；按现场决定通过
-调整相机安装角度保证目标能进入底部门，不要为绕过机械遮挡直接放宽该安全门。任何
-`ABORT` 都会锁存零速；排除原因后先执行 `./scripts/fod_mode.sh stop` 明确退出，再开始下一轮。
+RViz 显示电子围栏：
 
-整套双机栈停止仍只用统一入口：
+- Fixed Frame 使用 `camera_init`。
+- 导航 RViz 已预置 `GPS Test Fence` 显示组，Topic 为 `/gps/test_fence_markers`。
+- 绿色线框是围栏边界，橙色点和文字分别标出 `front/back/left/right`。
+
+### GPS 静止漂移监测
+
+GPS 模式静止时，如果 `camera_init -> base_link` 或 `/gps/odom` 仍在漂移，会影响导航：move_base 会认为车在移动，目标距离、局部代价地图和避障控制都会抖动。
+
+启动导航后，另开终端运行：
 
 ```bash
-/home/slam/robot_j6m_ws/scripts/start_dual_host.sh --stop </dev/null
+cd /home/robot/robot_ws
+source /opt/ros/noetic/setup.bash
+source /home/robot/robot_ws/devel/setup.bash
+roslaunch robot_diagnostics gps_static_error_monitor.launch
 ```
 
-### AI 语音控制与本地 ASR
+查看实时误差：
 
-Qt“AI语音控制”页使用 NVIDIA 本机的 OpenAI Whisper，不把原始音频上传
-云端。`sweeper_ai` 通过隔离的 JSON-lines 子进程托管 ASR worker；worker 没有 ROS、
-DeepSeek 密钥、Qt 会话令牌或 MCP 控制能力。Qt 可在 `small`、`medium`、`large` 三档
-切换，默认 `medium`；界面中的 `large` 对应官方 `large-v3`。checkpoint 位于：
+```bash
+rostopic echo /gps/static_error/summary
+rostopic echo /gps/static_error/current
+rostopic echo /gps/static_error/rms
+rostopic echo /gps/static_error/max
+```
+
+默认会等待 5 秒预热，然后把第一帧 `/gps/odom` 作为静止参考点。重置参考点：
+
+```bash
+rostopic pub -1 /gps/static_error/reset std_msgs/Empty "{}"
+```
+
+调试换算结果时可以不启动整车，只打印弧度值：
+
+```bash
+GPS_COMPASS_HEADING="东北45度" ./scripts/bringup.sh --print-gps-yaw
+```
+
+如果要现场调滤波强度，可从 `robot_bringup gps_localization.launch` 传参。
+
+### 手动补启动 GPS 目标管理
+
+正常使用一键启动不需要手动补节点。若调试时只启动了部分 GPS 定位导航
+launch，应启动滚动前视管理器：
+
+```bash
+cd /home/robot/robot_ws
+source /opt/ros/noetic/setup.bash
+source /home/robot/robot_ws/devel/setup.bash
+roslaunch gps_module gps_long_range_goal.launch \
+  frame_id:=camera_init odom_topic:=/gps/odom \
+  lookahead_distance:=15.0 advance_distance:=5.0
+```
+
+FAST_LIO/`fast_lio_gps` 模式仍使用原直接转换节点，手动补启动时使用
+`roslaunch gps_module gps_goal.launch frame_id:=camera_init`。
+
+## 单独底盘键盘测试
+
+不启动导航，只测 CAN 底盘和键盘控制：
+
+```bash
+cd /home/robot/robot_ws
+./scripts/keyboard_drive.sh
+```
+
+该脚本会启动 roscore、CAN 底盘驱动，并运行 `autolabor_keyboard_teleop.py`。
+
+## 一键启动内部检查
+
+`bringup.sh` 会按顺序检查：
+
+- CAN 设备是否存在且可读写。
+- `/canbus_msg` 是否出现。
+- `/livox/lidar`、`/livox/imu` 是否出现。
+- FAST_LIO 模式下 `/Odometry`、`/cloud_registered_body` 是否出现。
+- GPS 模式下 `/gps/fix`、`/gps/pose`、`/gps/odom` 是否出现。
+- `camera_init -> base_link` TF 是否可用。
+- `/scan` 是否出现。
+- `/move_base/status` 和 costmap 是否出现。
+- GPS 模式检查 `/gps/goal_fix` 只有长距离管理器一个订阅者，并检查
+  `/gps_long_range_goal_manager -> /move_base/goal -> /move_base`。
+- GPS 模式默认检查三段速度链路：`/cmd_vel_navigation` 从 `/move_base` 到
+  `/gps_goal_speed_limiter`，`/cmd_vel_gps` 与 `/cmd_vel_fod` 分别进入
+  `/fod_navigation_mode`，最后仅由该仲裁器发布 `/cmd_vel` 到 `/m2_driver`。
+  FAST_LIO 模式仍是 `/move_base -> /cmd_vel -> /m2_driver`。
+
+常用手动检查命令：
+
+```bash
+rostopic list
+rostopic echo /gps/fix
+rostopic echo /gps/goal_fix
+rostopic echo /gps/long_range/status
+rostopic echo /gps/long_range/subgoal
+rostopic info /move_base/goal
+rostopic echo /move_base_simple/goal
+rostopic info /cmd_vel_navigation
+rostopic info /cmd_vel
+rosrun tf tf_echo camera_init base_link
+rosnode list
+```
+
+## 关键坐标和话题
+
+- FAST_LIO odom：`/Odometry`
+- GPS odom：`/gps/odom`
+- 点云输入：`/cloud_registered_body`
+- 激光投影：`/scan`
+- GPS 最终目标（本地坐标）：`/gps/long_range/final_goal`
+- GPS 当前滚动子目标：`/gps/long_range/subgoal`
+- GPS 滚动路线状态：`/gps/long_range/status`
+- move_base action 目标：`/move_base/goal`
+- RViz/FAST_LIO 简单目标：`/move_base_simple/goal`
+- RabbitMQ GPS 目标中转：`/gps/goal_fix`
+- GPS 导航原始控制：`/cmd_vel_navigation`
+- 底盘最终控制：`/cmd_vel`
+- 底盘控制器保护：`/m2_driver/chassis_monitor`（`*_stuck` 兼容字段实际表示协议 bit 2 电流超限）
+- 底盘控制超时：`/m2_driver/control_timeout`
+- 导航全局帧：`camera_init`
+- 机器人底盘帧：`base_link`
+
+导航流程里 CAN 底盘 launch 使用 `publish_tf:=false`，避免底盘自己的 `odom -> base_link` TF 和 FAST_LIO/GPS 的定位 TF 冲突。单独键盘测试脚本默认允许底盘发布 TF。
+
+## 常见问题
+
+### RabbitMQ 收到消息但车不走
+
+新的桥接流程默认只保存目标，不会自动让车移动。先查看桥接终端是否已经打印最新 GPS 点，然后在 `GPS操作>` 后输入 `1`。
+
+GPS 定位模式先检查是否有长距离目标管理器：
+
+```bash
+rosnode list | grep gps_long_range_goal_manager
+```
+
+再检查链路：
+
+```bash
+rostopic echo /gps/goal_fix
+rostopic echo /gps/long_range/status
+rostopic echo /gps/long_range/subgoal
+rostopic info /move_base/goal
+rostopic info /cmd_vel_navigation
+rostopic info /cmd_vel
+```
+
+如果是手动拆分启动的流程，确认已经启动：
+
+```bash
+roslaunch gps_module gps_long_range_goal.launch \
+  frame_id:=camera_init odom_topic:=/gps/odom
+```
+
+状态为 `REJECTED_NEW_GOAL` 时，按 `reason` 检查 GPS 原点、`/gps/odom`、
+`/move_base/status` 或 1000m 最大距离限制，修复后重新发送最终点。FAST_LIO
+模式仍查看 `/gps_goal` 和 `/move_base_simple/goal`。
+
+### 一直等不到 /scan
+
+检查 Livox 和 FAST_LIO：
+
+```bash
+rostopic echo /livox/lidar
+rostopic echo /cloud_registered_body
+rosnode list | grep laserMapping
+```
+
+`/scan` 来自 `robot_bringup scan_fast_lio.launch`，由 `pointcloud_self_filter` 和 `pointcloud_to_laserscan` 生成。
+
+### move_base 有目标但速度没接到底盘
+
+检查：
+
+```bash
+rostopic info /cmd_vel_navigation
+rostopic info /cmd_vel
+```
+
+GPS 模式期望看到：
+
+- `/cmd_vel_navigation`：publisher 为 `/move_base`，subscriber 为 `/gps_goal_speed_limiter`。
+- `/cmd_vel`：publisher 为 `/gps_goal_speed_limiter`，subscriber 为 `/m2_driver`。
+
+### GPS 模式下车一直往目标前进但不判定到达
+
+先确认 GPS 模式下 TEB 参数被正确覆盖：
+
+```bash
+rosparam get /move_base/TebLocalPlannerROS/odom_topic
+rosparam get /move_base/TebLocalPlannerROS/xy_goal_tolerance
+rosparam get /move_base/TebLocalPlannerROS/yaw_goal_tolerance
+rosparam get /move_base/TebLocalPlannerROS/max_vel_x
+rosparam get /move_base/TebLocalPlannerROS/max_vel_x_backwards
+rosparam get /move_base/TebLocalPlannerROS/min_vel_x
+rosparam get /move_base/TebLocalPlannerROS/weight_kinematics_forward_drive
+```
+
+默认 `cruise` 的期望值分别是 `/gps/odom`、`0.3`、`6.283`、`1.5`、`1.0`、`0.0`、`100.0`。如果以 `obstacle` 启动，最后一个值应为 `60.0`；如果传入了速度参数，`max_vel_x` 应等于该参数或底盘上报的更低 `max_speed`。如果不是，重新使用一键脚本启动：
+
+```bash
+./scripts/bringup.sh gps
+```
+
+再确认 GPS 定位和 GPS 目标转换使用的是同一个原点：
+
+```bash
+rosparam get /gps/origin_lat
+rosparam get /gps/origin_lon
+```
+
+### 没有图形界面或不想自动开多个终端
+
+```bash
+TERMINAL_MODE=same ./scripts/bringup.sh fast_lio
+```
+
+### 串口不是默认值
+
+```bash
+CAN_PORT=/dev/ttyUSB2 GPS_PORT=/dev/ttyUSB3 ./scripts/bringup.sh fast_lio
+```
+
+### GPS 串口权限不足
+
+如果启动时报：
 
 ```text
-/home/slam/robot_j6m_ws/runtime/asr/models/small.pt
-/home/slam/robot_j6m_ws/runtime/asr/models/medium.pt
-/home/slam/robot_j6m_ws/runtime/asr/models/large-v3.pt
+Device is not writable and non-interactive sudo is unavailable
 ```
 
-首次安装只在 NVIDIA 执行，安装器会创建 `runtime/asr/venv`，复制并校验适配当前
-JetPack 的 CUDA PyTorch wheel，固定 Whisper Git commit，再把模型先下载到 `.partial`；
-三套 checkpoint 都只有 SHA-256 校验通过才原子改名。运行时缺少或损坏目标模型时切换
-失败并保留当前 worker，绝不
-联网补下载：
+先在本机终端执行：
 
 ```bash
-cd /home/slam/robot_j6m_ws
-bash ./scripts/install_whisper_asr.sh
+sudo chmod 666 /dev/ttyUSB1
 ```
 
-真实 AI/ASR 配置仍写在 Git 忽略的 `src/sweeper_mcp/config/sweeper_mcp.yaml`，文件必须由
-当前用户持有且权限为 `0600`。`input_device: auto`（空值也等价）会在 worker 启动时
-只读枚举 ALSA capture 端点，优先选择 USB 麦克风，并使用稳定的 ALSA card ID 生成
-`plughw:CARD=<id>,DEV=<n>`；枚举不会打开麦克风。仍可显式配置设备，且不会把
-`auto_null.monitor`、Jetson APE fabric 端点当成实体麦克风。实际采集仍必须经过 Qt
-语音授权。
-
-每次启动后三项授权和智能语音模式都默认关闭。操作员先确认“授权语音输入”，再在两种
-互斥模式中选择。模型下拉框不需要语音授权，但只能在未录音、未监听和未识别时切换：
-
-1. 手动录音：点击“开始录音”，说完后点击“停止并识别”；只采集两次点击之间的音频。
-2. 智能语音：另行点击“启用智能语音”并在默认选择“否”的确认框中确认。此后持续监听，
-   本地能量 VAD 自动判断起句和停顿，停顿约 `0.8 s` 后形成一句并交给当前所选模型；无需为
-   每句话手动开始或结束。关闭智能语音后立即停止采集并废弃该会话的排队及迟到结果。
-3. 未授权“AI 语义解析”时，两种模式的识别文字都只在本机显示；授权后，智能语音识别出的
-   每句非空文本进入有界 FIFO，由云端逐句拆解并严格串行处理。
-4. 未授权“AI 控制”时，只显示完整计划和解析结果；三项授权均满足且 Qt 心跳新鲜时，
-   MCP 变更类工具才可能按顺序执行，并继续受定位、急停、CAN、避障和运动门限制。授权状态
-   变化会清除尚未提交的旧语音，避免旧口令在之后获得更高权限。
-
-智能语音是“持续监听 + 自动断句 + 逐句批量识别”，不是边说边显示 partial token 的流式
-Whisper。正常情况下，从说完到开始云端请求还需等待断句静音以及当前模型的本地推理时间。
-
-手工输入不需要语音授权，但发送云端仍需要 AI 语义解析授权，实际控制仍需要 AI 控制
-授权。撤销语音授权、关闭 Qt 或心跳超时会停止手动录音或智能监听，并丢弃迟到结果。ASR、Qt、AI
-规划和 MCP 客户端都只运行在 NVIDIA；仅修改这些组件时重新构建 NVIDIA 工作区即可，
-无需执行 `deploy_j6m.sh` 或切换 J6M release。
-
-AI 地图绝对导航支持用户明确提供的任意 `map` x/y/yaw，以及固定语义的“地图坐标原点”
-`(0,0,0°)`。`/map` 是锁存静态数据，只要求成功接收并保持有效缓存，不使用秒级消息新鲜度；
-执行前改为核对本地完整 OccupancyGrid 摘要与新鲜 `/coverage/status.map_digest`，再检查
-`LOCALIZED`、地图范围、原点旋转和占用栅格，并在发布导航请求前复核地图未切换。AI 使用
-预先生成唯一 GoalID 的 `/navigation_goal/action_request`，由 J6M 安全桥
-改写本机时间后转发到 `/move_base/goal`；只有同 ID 的 action 回显和唯一状态均匹配才算
-接受，精确撤销和心跳租约也只作用于该 AI ID。Qt/RViz 手工设点仍保留原 simple-goal 入口。
-动态定位、控制模式、里程计和覆盖状态仍保留各自的新鲜度安全门。未提供精确坐标
-的“基地、充电点、起点”等名称不能由云端自行编造。
-
-### 无静态地图启动
-
-日常建图、录包或只需要 FAST-LIO 增量里程计时，使用默认启动：
+长期修复建议把 `robot` 用户加入串口设备组，然后重新登录：
 
 ```bash
-cd /home/slam/robot_j6m_ws
-./scripts/start_dual_host.sh
+sudo usermod -aG dialout robot
 ```
 
-不传 `--map-set` 时不会加载历史 PCD，也不会启动 map_server 和已知地图定位器。
-FAST-LIO 在本次启动建立的 `camera_init` 坐标系内输出增量里程计。这也是 Qt
-“录入静态地图”功能要求的运行模式。
+## 维护备注
 
-### 实验性可选项：加载静态地图启动
+当前根目录 `.git` 目录存在但内容为空，`git status` 不能正常使用。如果需要版本管理，需要重新初始化或恢复 `.git`。
 
-三维已知地图定位加二维导航目前按实验功能交付，只有显式传入 `--map-set` 才会启用；
-默认启动不会读取历史地图，也不会启动定位器或改变现有无图导航基线。
+`robot_bringup` 的 launch 里实际使用了 `pointcloud_to_laserscan` 和 `tf`，新环境部署时要确认这两个 ROS 包已经安装。
 
-注意：下面的一键命令只负责加载地图并拉起定位链，不包含车辆当前初始位姿。
-地图文件本身不知道车辆本次上电后停在旧地图的什么位置，因此每次静态地图模式
-冷启动后都必须重新发送 `/initialpose`。
-
-从完全停止状态首次加载最近完成的地图集：
-
-```bash
-./scripts/start_dual_host.sh --start \
-  --map-set global_maps/map_sets/latest
-```
-
-如果双机栈已经在运行，切换到静态地图模式必须冷重启：
-
-```bash
-./scripts/start_dual_host.sh --restart \
-  --map-set global_maps/map_sets/latest
-```
-
-启动器会验证 `manifest.yaml` 和三类地图是否完整，将选中的地图集原子同步到 J6M，
-然后启动以下链路：
-
-```text
-map_server ------------------------------> /map（move_base 二维静态地图）
-FAST-LIO --------------------------------> camera_init -> body
-fast_lio_localization + map_3d/map.pcd --> map -> camera_init
-静态外参 --------------------------------> body -> base_link
-```
-
-默认给 move_base 加载 `map_fused_2d`。需要只使用前后 LD19 建成的二维图时：
-
-```bash
-./scripts/start_dual_host.sh --restart \
-  --map-set global_maps/map_sets/latest \
-  --static-map-source lidar2d
-```
-
-`--static-map-source` 只影响 move_base 使用的二维占据图；三维重定位始终加载同一
-地图集的 `map_3d/map.pcd`。此模式不启动 AMCL，map_server 也不负责定位。
-
-### 静态地图启动后的必做步骤：设置初始位姿
-
-一键启动命令返回成功，只表示双机节点和传感器链已经就绪，不表示车辆已经完成
-全局定位。此时定位器正常状态应为 `WAITING_INITIAL_POSE`，导航速度门保持关闭。
-
-推荐在 Qt 内嵌 RViz 中操作：
-
-1. 打开“综合”页；静态地图加载后，RViz 会自动缩放到完整二维地图。若视角被拖走，
-   点击地图上方的“① 显示整张地图”。
-2. 点击“② 设置初始位姿”（等价于 RViz 工具栏 `2D Pose Estimate`）。按钮只选择
-   工具，不会自动发布位姿。
-3. 在地图中车辆实际所在位置按下鼠标，并沿车头方向拖动后松开。这里指定的是
-   `base_link` 在 `map` 中的二维位置和朝向，不是 MID360 的安装位置。
-4. 等待 `/fast_lio/localization_status` 变为 `LOCALIZED`；Qt 随后自动进入二维跟车
-   视角，也可点击“③ 跟随车辆”。该模式仍以 `map` 为 Fixed Frame，只把视角目标改为
-   `base_link`，因此局部代价地图和实时点云会随车体居中更新。
-5. 定位完成后再发送导航目标。
-
-查看三维先验地图是可选操作：点击“④ 显示静态三维先验”后，界面按需订阅
-`/fast_lio_localization/prior_map` 并切换为可旋转视角；再次点击恢复二维全图。
-点击“① 显示整张地图”或“② 设置初始位姿”也会自动返回二维视角。三维显示默认关闭，
-不会改变上述二维初始位姿和导航流程。该 PCD 是锁存的已知先验，本来不会更新；
-实时匹配点云由 `/fast_lio_localization/aligned_scan` 显示。
-
-综合页和清扫页使用亮绿色二维矩形显示 move_base 当前生效的车辆安全轮廓。矩形来自
-`/move_base/local_costmap/footprint`，会按 `base_link` 位姿移动并自动跟随
-导航 footprint 参数；当前基础车体为 `1.04 × 0.70 m`，加 `0.10 m` padding 后外框约为
-`1.24 × 0.90 m`。静态地图冷启动时必须先完成初始位姿，并有新鲜里程计/TF 建立
-`map -> base_link`，车框才会出现在地图中的真实位置；暂时没有数据流时不显示是正常的。
-综合页右侧“FAST-LIO / map 全局定位”栏同时显示里程计局部坐标和只读的
-`map -> base_link` 全局 `X/Y/Yaw`；全局定位未完成、状态过期或 TF 不可用时明确显示等待
-原因，不会把局部里程计坐标冒充为 map 坐标。
-
-初始位姿前 RViz 视角固定在 `map` 并显示全图，不跟随尚未接入全局坐标系的
-`base_link`；因此不应再出现必须盲点位姿的黑色空视图。
-`operator_gui.launch` 会在静态地图模式发布无害的
-`map -> autolabor_map_display_anchor` 静态叶子帧，使 RViz 在定位前能识别并渲染
-`/map`。该叶子不连接 `camera_init`、`base_link` 或任何车辆坐标系，不代表车辆初值；
-真实的 `map -> camera_init` 仍只能由已知地图定位器在接受人工 `/initialpose` 后发布。
-Qt 还会在收到 `/map` 后检查 RViz `MapDisplay` 自身加载的宽、高和分辨率；若内嵌
-RViz 在初始化窗口时漏接了 `map_server` 的锁存消息，会自动重新订阅，最多重试 5 次。
-只有 `/autolabor_operator_gui/map_display_status` 报告 `READY`，一键启动的运行态自检
-才会把二维地图判为已渲染，避免仅凭 GUI 自己的地图订阅误报“完整显示”。
-静态模式下 Qt 默认以 `0.55` 透明度显示
-`/move_base/global_costmap/costmap`，并把 `0.90` 透明度的滚动局部代价图放在其上层；
-综合页顶部“⑤ 显示/隐藏全局代价图”可直接切换，不再要求打开 RViz 调试面板。右侧栏
-还显示全局代价图的尺寸、分辨率、消息年龄或缺流原因，从而区分“显示层关闭”和
-“move_base 尚未发布 topic”。
-
-地图上路线颜色固定为：青色是覆盖条带预览，橙色是当前直接 Hybrid A* 完整连接
-（包含全部前进、倒车和换档段），蓝色是当前交给 move_base 的全局参考路线，红色是 TEB
-当前优化的局部轨迹，绿色是覆盖任务实际执行记录。Hybrid 阶段的速度权威同样是 TEB；
-安全 mux 只执行 fail-closed 检查，不计算路径跟踪速度。橙/蓝/红路线只在相应目标活动期间显示，终止或取消后 Qt 会清空
-RViz 缓存，避免旧路线残留。静态
-模式的滚动局部代价地图同时加载二维静态层和实时 `/scan` 障碍层；TEB 最终可行性检查
-扩展到局部时域最多前 51 个姿态，并将静态障碍和未知区 footprint 判为不可行。预测
-足迹仅超出滚动窗口时不再误报碰撞，但当前姿态位于窗口外仍保持 fail-closed；静态模式
-还在全部静态、实时障碍和膨胀层之后运行 `UnknownSpaceGuardLayer`，把原始地图 `-1` 格及
-地图边界外重新写为 `NO_INFORMATION=255`；因此雷达清空射线不能把静态未知区变成自由区。
-local costmap 为 `20 × 20 m`，障碍标记/射线清除距离为 `10/11 m`；TEB 普通导航、首线
-入场和扫掠的全局计划前视为 `4 m`，Hybrid 转场后台诊断前视为 `2 m`。静态导航额外以
-`control_look_ahead_poses=2` 跨两个优化轨迹间隔提取控制指令，减少单个 10 Hz 周期的
-小幅左右反向修正，同时保留完整转向和避障能力。move_base仍以`1 Hz`重做全局路线、TEB
-仍以`10 Hz`做局部优化；这两个频率是正常在线规划机制，不由前视距离触发。
-
-静态层中的占用格始终比实时障碍层的清空射线更权威：`/scan` 可以清掉此前由实时传感器
-标记的动态障碍，却不能把 `/map` 里已经建成障碍的格子改为空闲。否则同一逻辑也会把真实
-墙体清掉。因此，建图时的临时物体需要在对应 map-set 中修订，不能靠局部代价图自动猜测。
-
-也可以从命令行发布初值。以下示例仅适用于车辆回到该地图的建图起点、车头方向与
-建图开始时一致的情况。`/initialpose` 表示 `base_link` 的位姿，定位器会根据
-`MID360_SENSOR_X/Y` 自动换算到 FAST-LIO 的 `body`，因此不要手工减去雷达安装偏置。
-当前地图集 `map_20260822_slice_zm040_hw020_final` 记录的首帧底盘位姿约为
-`(-0.180, -0.047, 0.0015 rad)`；车辆确实位于建图起点附近且车头方向一致时，可以
-发送近似初值 `(0, 0, 0)`：
-
-```bash
-rostopic pub -1 /initialpose geometry_msgs/PoseWithCovarianceStamped \
-"header:
-  frame_id: map
-pose:
-  pose:
-    position: {x: 0.0, y: 0.0, z: 0.0}
-    orientation: {x: 0.0, y: 0.0, z: 0.0, w: 1.0}"
-```
-
-其中四元数 `z=0,w=1` 表示 `yaw=0`；其他朝向应使用
-`z=sin(yaw/2), w=cos(yaw/2)`。如果车辆不在建图起点，必须填写其在二维地图上的
-实际近似位置，不能照抄示例。初值不需要厘米级精确，但位置和朝向必须落在 ICP
-能够收敛的邻域内。
-
-定位器收到初值后执行粗、精两级 scan-to-map ICP。观察定位状态和 TF：
-
-```bash
-rostopic echo /fast_lio/localization_status
-rosrun tf tf_echo map camera_init
-```
-
-只有连续两次 ICP 质量检查通过、状态消息以 `state=LOCALIZED;` 开头时，导航速度门
-才会放行 move_base 的速度。状态退化、丢失或超时会立即输出零速并取消当前
-move_base 目标，重新定位后也不会自动恢复旧目标。
-当前 `start_dual_host.sh` 没有 `--initial-pose` 参数，也不会复用上一次初值，这是为了
-避免车辆被移动后仍套用旧位姿造成错误定位和危险导航。
-
-### 覆盖清扫 V1
-
-#### 可用条件与安全边界
-
-覆盖清扫只在带 `--map-set` 的静态地图模式下启用。无图启动时，Qt“清扫”页的
-框定、规划参数和开始按钮全部置灰；即使 ROS 图中偶然出现其他 `/map`，界面仍同时
-检查一键启动传入的 `static_map_mode`，不会把无图建图模式误判为可清扫模式。
-
-界面只有在以下地图身份链全部就绪后，才允许框定、保存、载入或管理区域：
-
-- 本次一键启动显式加载了静态地图；
-- Qt 已收到 `/map`，内嵌 RViz 的 MapDisplay 已核对宽、高和分辨率并报告 `READY`；
-- J6M `/coverage/status` 新鲜，且其中的地图 SHA-256 与 Qt 当前区域库一致。
-
-“开始覆盖清扫”和“开始队列清扫”还要求全局定位为 `LOCALIZED`、底盘反馈与急停状态
-正常、`/scan` 新鲜、MID360 和前后 LD19 均参与融合，并且没有另一个覆盖任务占用
-move_base。按钮置灰时先看右侧“全局地图、底盘执行门、障碍感知、详情”，不要绕过 Qt
-直接调用服务。若任务已经活动后地图显示掉线，暂停、跳过和取消等安全出口会在后端状态
-仍可确认时继续保留，不会因为普通编辑功能置灰而一起消失。V1 只执行覆盖导航，不控制
-主刷、边刷、风机或喷淋。
-
-#### 单区域：框定、规划和执行
-
-推荐操作流程：
-
-1. 按上一节发送车辆真实 `/initialpose`，等待定位状态为 `LOCALIZED`。
-2. 打开 Qt“清扫”页，点击“框定覆盖清扫范围”。左侧专用 RViz 会自动切换到
-   `Publish Point`，可在全局地图上连续点选 `3–4096` 个顶点。
-3. 可使用“撤销一点”逐点修改，或随时“取消框定”。点击“确认区域并生成轨迹”后，
-   首尾自动闭合；自交、重复边、面积过小和非有限坐标都会被拒绝。
-4. 检查青色覆盖条带、可覆盖面积、不可覆盖估算和预计总时间。界面不再把条带之间的
-   直线连接画成可执行路径；开始执行后，橙线显示当前直接 Hybrid A* 完整连接，蓝线显示
-   move_base 的当前全局参考，红线显示 TEB 实时局部轨迹。每个区域第一条线和跨区后的新
-   区域首线使用一个 Navfn + TEB 普通导航 action；只有同一区域换行使用直接 Hybrid A*，
-   按 cusp 拆为固定档位 action 后仍由 TEB 闭环跟踪。默认有效
-   宽度为 `1.00 m`、重叠率 `15%`，所以默认车道中心距为 `0.85 m`。规划参数还包括前进
-   速度 `0.80 m/s`、倒车速度 `0.30 m/s`、最大转弯角速度 `0.60 rad/s`、最大线/角
-   加速度 `1.00 m/s² / 0.50 rad/s²`、换向附加时间 `1.0 s` 和每段交接附加时间
-   `0.5 s`。覆盖任务段失败后的固定重试等待默认为 `0.5 s`，可在 `0–10 s`
-   内由 Qt 调节；`0 s` 表示旧 action 确认终态后立即重试。生产事件模式不会按该周期
-   主动替换有效缓存。连续 `2.0 s` 移动不足 `0.10 m` 才判为无进展；清扫线间转场
-   重试会从实时位姿重新执行 Hybrid A*。
-   最高前进速度可在 `0.10–1.60 m/s` 内选择；NVIDIA 最终看门狗的
-   `1.70 m/s` 是绝对软件边界；任务开始时还会读取 VCU 实际速度上限，不能把任一上限
-   当作室内推荐巡航速度。此时可点击“取消已生成轨迹”丢弃区域和预览，再重新框定。
-5. 点击“开始覆盖清扫”。后端会按车辆当前全局位置重新做已知自由空间连通域裁剪，
-   再导航到兼顾距离、当前车头方向和最小转弯半径的合适轨迹端点并执行覆盖。侧栏会先
-   显示“正在复核起点与安全门”，通过后才进入“前往起点”。
-
-“规划参数”中的所有数值都会参与秒级时间代价和/或 TEB 执行约束。计划进入 `READY` 后
-整组参数会锁定；若要修改，必须先“取消已生成轨迹”并重新生成，不能把新数值套在旧路线
-上。每次在 Qt 修改参数都会立即通过 `QSettings` 写入 NVIDIA 当前用户配置；400 ms 内没有
-继续修改后，Qt 调用 `/coverage/set_planning_defaults`，由 J6M 在同一事务内校验整组参数、
-更新 TEB/覆盖管理器运行态，并原子改写当前 release 的 `coverage.yaml`。只有 J6M 回传的
-生效值与文件写入都成功，清扫页才显示“已同步”，否则确认区域、单区启动和队列启动均保持
-锁定并自动重试。Qt 重连或新 release 启动时以当前用户的 `QSettings` 为优先值重新下发，
-避免部署后回到旧参数。其中前进/倒车速度、允许倒车、最大角速度、线/角加速度写入 TEB 的
-普通导航基线，供普通点到点、首线/跨区入场和覆盖任务共同使用；宽度、重叠率、两个时间
-附加项和覆盖异常重规划重试等待同步成为后续覆盖规划默认值。下一次 Qt 单区
-规划或队列启动直接冻结当前界面的完整参数组；AI
-清扫若没有显式指定某一参数，也会在提交任务时读取同一份最新 `QSettings`，不再使用一套
-独立的 `0.8 m/s` 等固定默认值。显式 AI 参数只覆盖对应字段。该偏好不是地图区域记录的
-一部分。点击“恢复默认参数”并二次确认后，J6M 从只读
-`coverage_factory_defaults.yaml` 恢复 `1.00 m / 15% / 允许倒车 / 0.80 m/s` 等出厂基线；
-服务成功后 Qt 才更新界面和 `QSettings`。队列模式没有预先生成整批轨迹，开始时会统一
-冻结当时显示的全部参数。
-
-取消按钮会随阶段改变文字和作用；除尚未点任何顶点的“取消框定”外，都要在弹框中再次
-确认：
-
-| 当前阶段 | 按钮/操作 | 结果 |
-| --- | --- | --- |
-| 正在点选顶点 | “取消框定” | 只清空尚未提交的顶点，不调用运动服务 |
-| `PLANNING` | “取消轨迹生成” | 作废本次异步请求；迟到结果不能恢复旧草稿 |
-| `READY` | “取消已生成轨迹” | 丢弃区域、计划 ID 和预览，不发送导航目标 |
-| `PREPARING` | “取消覆盖启动” | 中止在线安全复核，保证不会再提交该任务目标 |
-| 活动单区域任务 | “取消覆盖清扫” | 取消当前 move_base 目标并终止本次任务 |
-| 活动队列 | “取消全部队列清扫” | 取消当前目标和整批，后续区域不再执行 |
-
-单区域完成、部分完成、失败或取消后，后端会清空锁存的区域、青色预览和绿色实走记录，
-Qt 同步清空草稿和计划。此后可直接再次点击“框定覆盖清扫范围”，不需要重启 Qt 或双机栈。
-
-#### 保存和复用已知清扫区
-
-当前多边形成功生成轨迹后，可点击“保存为已知清扫区”：
-
-1. 在“区域命名为：”弹框中输入名称；支持汉字和字母，去除首尾空格后长度为
-   `1–80` 个字符，不能包含控制符或换行。
-2. 同一地图内名称按大小写不敏感方式保持唯一，例如 `Area-A` 与 `area-a` 视为同名。
-3. 核对名称和顶点数，在第二个确认框中点击“是”后才真正写入。
-
-保存内容只有 UUID、名称、地图身份、`map` 坐标顶点、版本和时间信息，不包含 `plan_id`、
-生成轨迹、宽度、重叠率、速度、队列、清扫进度或自动恢复指令。再次载入记录时，它只
-恢复成可编辑多边形草稿，仍需目视核对并点击“确认区域并生成轨迹”；载入或编辑不会自动
-覆盖原记录。
-
-J6M 对实际 `/map` 的 frame、尺寸、分辨率、完整 origin pose 和全部栅格计算稳定
-SHA-256。NVIDIA 以当前规范化后的 map-set 目录作为第一层隔离边界，并在文件内复核该
-摘要和 `source_mode`；`map_sets/latest` 会先解析到它实际指向的 map-set。即使地图 A 与
-地图 B 的二维栅格摘要完全相同，只要位于不同 map-set 目录，也不会共用保存区域。地图
-上下文变化时，Qt 会清空本地草稿、预览和当前会话队列。
-
-区域库的唯一可写副本位于 NVIDIA：
-
-```text
-global_maps/map_sets/<map-set>/coverage_regions/<source_mode>/regions.json
-```
-
-它和该地图的 YAML/PGM/PCD 一起位于同一个 map-set 大目录，使用文件锁、写前文件指纹
-复核和原子替换；损坏或地图身份不符的文件会拒绝加载且不会被覆盖，持有旧快照的进程
-发现区域库已更新时会拒绝写入并重新加载。旧版集中目录
-`global_maps/coverage_regions/v1/...` 仅作只读兼容来源：只有其 JSON 内记录的规范化
-`map_source` 与当前 map-set 完全一致时才会自动复制到新位置；旧文件不会自动删除，来源
-不一致时也绝不会按摘要猜测迁移。区域库属于地图运行数据，受 `global_maps/.gitignore`
-保护，不随源码 Git 提交；备份源码仓库并不等于备份已知清扫区。
-
-#### 已保存区域和多区域队列
-
-点击“选择已保存区域 / 管理队列”后，左侧是当前地图的保存记录，右侧是本次会话队列：
-
-- “载入为可编辑区域”：恢复到地图上，确认后可按单区域执行；不会立刻发车；
-- “加入清扫队列”：加入队尾，同一 UUID 在一批中不能重复；
-- “上移 / 下移”：改变区域执行顺序；
-- “从队列移除”：只影响本次队列，不删除保存记录；
-- “删除区域记录”：从区域库永久删除该记录，但不删除地图。正常同一 Qt 会话中，界面会
-  阻止删除已排队或正在执行的区域，必须先从队列移除或取消任务；
-- 上述载入、加入、调序、移除和删除操作均有确认弹框，选择“否”不会更改状态。
-
-队列非空后，设置当前有效宽度、重叠率、前进/倒车速度、线/角加速度、最大转弯角速度、
-换向/分段附加时间和“仅在转场允许 TEB 尝试低速倒车”，
-再点击“开始队列清扫”。启动只确认一次；单批后端最多接受 `100` 个区域。J6M 收到后会
-冻结区域多边形、顺序和整批参数，批次结束或取消前不能在 Qt 修改该队列。区域记录本身
-不固化规划参数，所以同一保存区域在不同批次可以使用不同时间模型与运动约束。
-
-队列由 J6M 覆盖管理器一次接收并逐区即时规划，不依赖 Qt 在区域间持续发服务。一个区域
-`COMPLETED` 或 `COMPLETED_PARTIAL` 后自动进入下一区域，`SKIPPED` 计数后也继续；明确
-`FAILED` 或整批 `CANCELED` 会停止余下区域。“跳过当前区域”只终止当前区，“取消全部队列
-清扫”终止整批。`/coverage/active` 从批次接受到最终清理始终为 `true`，因此换区间隙普通
-导航也不能抢占 move_base。跳过后继续的前提是规划器所有权和 TEB 参数已安全清理；若
-清理失败，fail-closed 的 `FAILED` 优先并停止整批。
-
-保存区域会跨 Qt 和完整双机栈重启加载。尚未下发的队列只在 Qt 内存中，重启 Qt 后丢失；
-已接受的批次驻留 J6M 内存，仅关闭或重启 Qt 时仍可能继续执行，而重启 J6M 或完整双机栈
-后不会自动恢复、更不会自动发车。已被后端接受的整批任务在完成或取消并收到终态后，Qt
-会清空本次队列；若尚在提交阶段且后端未接受，队列可以保留供重新确认。
-
-活动任务期间直接关闭 Qt 不会取消 J6M 后端任务；若希望车辆停止，必须先在清扫页完成
-取消并确认终态，再关闭界面。当前“暂停”和“跳过”的按钮请求没有完全互锁，因此操作员
-必须在点击开始、暂停、跳过或取消后等待上一条命令返回，并确认 `/coverage/status` 已更新，
-再发下一条命令。若 Qt 在活动批次中异常重启，本地队列列表无法恢复，界面也无法识别后端
-尚未执行的全部区域；此时先取消整批或等待终态，再删除区域记录或重组队列。
-
-#### 启动事务与任务所有权
-
-单区域 `/coverage/start` 采用两阶段事务：管理器先锁定计划 ID、地图摘要和区域快照，然后
-在不占用状态锁的情况下执行 VCU/Hybrid A*/TEB 在线核对及连通域重规划，使 `/scan`、双 LD19、定位
-和里程计回调能继续刷新；最后重新核对同一计划、同一地图和全部新鲜度安全门，才原子地
-声明该区域活动。
-因此耗时重规划不会再把仍在正常流动的 `/scan` 误判为过期并让任务刚接受就永久暂停。
-准备期间若地图或计划变化，启动会明确失败且不会提交任何 move_base 目标。
-轨迹生成、启动准备和活动任务都可从清扫页取消。规划与启动各自使用不可复用的请求代际
-令牌，取消后的迟到回调不能恢复旧计划；活动任务完成、部分完成、失败或取消后，后端会
-失效计划 ID，并把区域、青色条带和绿色实走记录的锁存消息清空。Qt 同步清除本地草稿，
-随后可直接开始下一次框定，无需重启。
-
-队列的 `/coverage/start_batch` 返回 `accepted=true` 只表示 J6M 已冻结队列快照并取得任务
-所有权，不表示第一个区域已经规划成功或车辆必然发车。管理器随后按顺序对每个区域执行
-即时规划和同类在线复核；第一个区域也可能在接受队列后以 `FAILED` 结束，因此必须继续观察
-`/coverage/status`，不能只看启动服务返回值。
-
-Qt 与 AI 在调用前都会生成 `coverage-batch-<32hex>` 请求 ID，J6M 原样用作 batch ID。
-同 ID、同参数重试只回放原结果，不会生成第二个任务；同 ID、不同参数会拒绝。服务响应
-丢失、取消先于启动线程完成或界面丢弃迟到响应时，客户端调用 `/coverage/cancel_batch`
-精确建立 tombstone 或取消该 ID。旧 ID/foreign ID 不会取消当前其他批次；只有该批次已
-证明从未启动，或已完成精确 goal 终结、规划器/TEB 恢复和 owner 释放后，界面才清空 ID。
-
-覆盖状态的主要含义如下。队列换区时单区 `active` 可以短暂为 `false`，但
-`batch_active` 和 `/coverage/active` 仍保持为 `true`，这不是任务已经结束：
-
-| 原始状态 | Qt 显示 | 含义 |
-| --- | --- | --- |
-| `IDLE` | 等待框定 | 没有可执行计划 |
-| `PLANNING` | 正在生成覆盖轨迹 | 对多边形做地图裁剪和条带生成，可取消 |
-| `READY` | 轨迹已就绪 | 只有预览，尚未发送 move_base 目标 |
-| `PREPARING` | 正在复核起点与安全门 | 按最新位姿重规划并在线核对底盘、Hybrid A*、TEB 和感知 |
-| `GOING_TO_START` | 前往起点 | 每个区域首线使用一个 Navfn + TEB 普通导航 action，不计覆盖轨迹 |
-| `TRANSITING` | 转场中 | 从实时位姿直接 Hybrid A* 到同一区域下一条清扫线入口 |
-| `SWEEPING` | 覆盖路线执行中 | 使用固定清扫条带作为全局参考线 |
-| `WAITING_OBSTACLE` | 等待动态障碍 | 清扫保留本线进度并等待续扫；入场和转场仍有限次重试 |
-| `PAUSED` | 已暂停 | 任务保留，但当前 move_base 目标已取消或不再推进 |
-| `COMPLETED` / `COMPLETED_PARTIAL` | 已完成 / 部分完成 | 全部可执行分段完成，或仍有有限次重试后阻塞的分段 |
-| `CANCELED` / `FAILED` | 已取消 / 失败 | 任务终止；队列失败时不再执行余下区域 |
-
-#### 路径生成、排序和执行架构
-
-区域多边形表示“需要覆盖的面积”，不是车辆地理围栏。静态障碍、未知格和与车辆不连通
-的地图岛会被裁掉并计入不可覆盖面积；转场可以离开区域，但只能经过地图中的已知自由空间。
-
-当前正式架构不预先计算任务级可执行全局轨迹。规划器先按几何完整度选择清扫角度，再对
-已选清扫线运行确定性有界 beam search。首线入口单独使用静态已知自由距离：先把候选限制
-在最短入场距离 `+0.30 m`，再保留最佳估计 `+1.0 s` 的端点；后续边才使用无障碍 Dubins
-曲率长度、速度/加速度、角速度以及换档和停车时间构造秒级代理。线序和每条线方向联合
-优化并允许跨行，不再强制物理相邻。这个任务层不生成任何可执行条带连接路径。
-
-每个区域首线直接发送一个 Navfn + TEB 普通导航 action。只有同一区域换行时，管理器才从
-实时 `map -> base_link` 位姿直接 Hybrid A* 到最终下一入口。完整带符号连接按 cusp 拆为
-固定档位 move_base action，每段由 TEB 闭环跟踪；管理器由新鲜 M2 `/odom` 确认线速度
-不高于阈值后才提交下一档位。action 阻断、无进展、连续路径偏离或入口超差时，才精确取消
-当前 generation 并从实时位姿到最终入口整段重算。
-
-Hybrid TEB 安全 mux 不会仅因收到一条连接就转发非零速度。每条新路径先撤销旧许可，move_base
-全局插件以 1 Hz 在最新 costmap 上校验当前位置偏离与未来 3.0 m footprint，发布的新鲜
-许可为 true 后才执行；许可为 false 或超过 1.5 s 立即零速。mux 不计算任何路径跟踪速度，
-实际控制仅来自 TEB。插件不另建只对 TEB 可见的
-第二条路径，避免恢复双重重规划权威。
-
-move_base 的全局周期仍为 `1 Hz`，但
-`CoverageGlobalPlanner/hybrid_replan_every_cycle=false`；一个已经交接且仍有效的连接不会
-只因时钟触发而无条件替换。相同参数下无条件 1 Hz 对照没有缩短 A 区转场，却产生约 6 倍
-Hybrid 搜索并挤占控制/地图循环，因此没有作为默认值。
-
-`CoverageGlobalPlanner` 的普通点到点和每区首线模式仍委托 Navfn。区内换行使用
-`MODE_HYBRID_TRANSIT`，清扫线使用 `MODE_ENFORCED_SWEEP`；模式、任务 owner、plan ID、
-segment generation 或端点不匹配时 fail-closed，不会静默退回 Navfn 捷径。每个分段先通过
-同步服务完成这一交接，之后 topic 只能刷新同一代际。
-
-Hybrid A* 以 `(x,y,yaw,档位,转向档)` 搜索，使用 Reeds–Shepp 解析候选、障碍启发式和
-恒曲率格点运动，解析与格点部分都按 `0.10 m` 稠密输出并检查完整 footprint。覆盖管理器、
-Hybrid、全局规划器和 TEB 统一使用 `0.65 m` 轴距与 `1.35 m` 最小转弯半径；对应前轮
-转角约 `25.71°`，比 VCU 约 28° 的机械上限保留约 `2.29°` 裕量。TEB 的转弯半径是软
-优化边，因此最终 Twist 另硬限制 `|omega| <= |v| / 1.35`，零线速度时也不会残留原地角速度。
-
-Hybrid 路径连续 3 个样本横向偏离超过 `0.35 m`，或相对局部路径航向偏离超过
-`0.55 rad` 时，只取消当前任务 generation 的 action；确认 terminal/零速后从实时位姿
-重算。跟踪器保留路径档位和有序姿态，并在换挡前强制零速；TEB 在 Hybrid 阶段保留后台
-诊断，但不能重新取得速度权威。失败范围由偏离、无进展、有限重试和安全暂停约束。
-
-每条清扫线启动前有独立硬门：距入口、横向误差、航向误差必须分别不大于
-`0.40 m / 0.40 m / 0.436332 rad（25°）`。任一超差就保持 `TRANSITING`，不会短暂进入
-`SWEEPING`。入口恢复仍瞄准原清扫线起点，但规划代价采用前进/倒车等效速度
-`0.20/0.80 m/s` 和 `0.15 s` 换档代价以优先短倒车修正；最终入口搜索区域为
-`0.30 m / 0.349066 rad（20°）`，实际交接仍使用外层 0.40 m / 25° 合同，中间 cusp
-保持 `0.25 m / 0.20 rad`。候选总长超过
-`4.0 m` 会被拒绝；旧版累计前进 `1.20 m` 后置门已删除，避免有效直线或普通圆弧仅因
-前进距离被误判。碰撞、未知区、最小半径和实际入口合同仍保持硬约束，失败不会跳过原线。
-对恰好发生在 sweep 启动后的扰动，清扫线最初 `0.75 m` 仍有连续 3 样本的偏差检测；
-超过获取范围后暂停等待人工检查。入口 Hybrid 恢复仅用于首次清扫目标提交前，已经开始
-清扫的分段不会因中断自动倒回原入口。
-
-清扫完成不是命中终点圆。补充门要求从本线入口建立连续历史、完成至少 `90%` 有向进度、
-越过出口平面 `0.02 m`、满足 `0.30 m / 0.35 rad` 横向/航向限制，并连续两次确认实速
-不高于 `0.08 m/s`；大于 `0.50 m` 的单次定位跳变会使完成历史失效。因此制动导致略微
-冲线时先停车再完成，下一转场从实际停车位开始，不会倒回精确终点或绕圈压点。
-
-隔离仿真保留在 [coverage_gz_sim_tree](coverage_gz_sim_tree/README.md)，包含预计算基线、
-1 Hz 对照、历史滚动方案、最终分层方案，以及正/负入口偏差和冲线实验。当前 TEB 配置使用
-1.35 m 半径、真值定位且无动态障碍；放宽最终入口后 A 区连续 3 轮的 9 次线间转场全部
-完成，时长 12.996--14.506 s，且 0.220 m / 10.31° 入场扰动没有触发绕圈恢复。
-较早 A、C、自定义 D 区共 39 次、最大 8.492 s 的数据使用已删除的自定义跟踪器，仅作
-历史对照。仿真数值不能替代实车跟踪验收。生产实现和验证边界详见
-[全覆盖导航当前架构](docs/COVERAGE_NAVIGATION_ARCHITECTURE_20260903.md)与
-[转场重复实验](docs/COVERAGE_TRANSITION_EXPERIMENT_20260903.md)。
-另有独立 [Navfn+TEB 转场对比树](coverage_gz_sim_navfn_teb_tree/README.md)：在同一路线和
-初值下把所有区内换线改为 Navfn+TEB、前视 8 m，三次转场耗时 308.510 s并出现大量停车
-与反号，结果不作为生产架构。
-#### 障碍、暂停和失败恢复
-
-分段 action 返回可信的 `ABORTED/REJECTED` 或执行超时并成功取消后，按阻塞处理；
-`LOST` 或无法确认旧目标终态则失败并保留所有权保护，不作为可直接重发的阻塞。
-已经开始的清扫线保留原始起终点、连续进度和已有面积记录：确认旧目标终态及新鲜底盘
-`/odom` 连续两次不高于 `0.08 m/s` 后，只提交当前位置在原直线上的投影至原终点的
-剩余路径。等待使用 Qt 的 `0–10 s` 参数，默认 `0.5 s`；`0 s` 仍须确认停稳。
-持续阻挡时留在本线自动等待和重试，不耗尽转场重试次数、不跳到后续清扫线。
-新目标仍须通过原全局路径和 TEB 碰撞检查，清障不会绕过未知区或传感器新鲜度检查。
-中止后的制动和等待期间继续核对原有有向完成条件，已越过本线出口且停稳时可直接完成
-该线；不能把“已走 90%”单独当作完成，也不以缩短后的路径重新生成入口历史。
-位姿跳变、缺少可信入口历史、横向/航向超差或无法确认停稳时进入人工暂停。
-
-首次入场和线间转场保留最多 `3` 次重试；Hybrid 连续 `2 s` 移动不足 `0.10 m` 仍会
-触发转场事件恢复。超过次数后不跳过依赖的下一条清扫线，而是进入人工暂停，待路线恢复
-后由操作员恢复或取消。FOD 进入视觉/安全暂停时，
-覆盖管理器保留当前精确分段并在恢复后自行重发，暂停桥不会把覆盖端点当普通目标重发。
-定位丢失会暂停且要求人工恢复。覆盖活动期间 `/move_base_simple/goal` 先经过 J6M 目标
-入口仲裁器；Qt 相对目标和 RViz `SetGoal` 不得抢占覆盖分段，清扫页选择普通目标工具也会
-自动退回地图浏览工具。
-
-操作员点击“暂停覆盖清扫”时，管理器取消当前 move_base 目标但保留当前分段；排除问题并
-确认定位、底盘和障碍融合重新就绪后，点击“恢复覆盖清扫”才会继续。感知缺流、底盘故障
-或定位丢失同样要求人工恢复；外部 FOD 导航安全暂停则由仲裁器控制，安全暂停解除后管理器
-会重发自己保留的分段。任何情况下都不会由 Qt 把旧端点当成普通导航目标重发。
-
-覆盖启动和恢复还要求 `/scan` 的消息时间、`base_link` 帧和几何有效，并要求
-`/avoidance/dual_lidar_active=true`，即 MID360 与前、后 LD19 都在参与实时融合。
-单个异常 `/scan` 在最近有效样本仍处于 `0.5 s` 新鲜窗口内时不会永久锁停；异常持续到
-窗口耗尽、扫描缺流或 LD19 融合失效时才会取消当前分段并进入人工暂停。暂停原因会保留
-在 `/coverage/status.detail` 和日志中；持续缺流不会重复发送取消，感知恢复后也不会自行
-继续。普通点到点导航仍可按现有策略在 LD19 缺失时退化为 MID360-only，
-这一更严格条件只施加在覆盖任务层。
-
-覆盖启动和恢复还要求 M2 的 `/odom` 反馈里程计新鲜，并要求
-`/m2_driver/chassis_info` 在实际轮询周期内更新，且硬急停、软件急停、手柄/遥控器急停和
-机器人急停全部解除。VCU 的 `ControllerMonitor` 在当前固件上是事件/故障帧，活动
-故障会高频重复，健康时可能不发；管理器因此把最新 TCU、左 ECU、右 ECU 的 emergency、
-通信超时、电流超限和制动故障锁存 `3 s`，而不把健康时的静默误判为离线。任务执行中
-出现任一急停或控制器故障会取消当前 move_base 目标并进入人工暂停，状态恢复后也不会
-自动继续旧目标。`/odom` 的 10 Hz 反馈门负责快速识别 VCU/CAN 数据中断。周期性状态查询
-只允许 M2 驱动持有；它把平均尝试率限制为 `3.0 Hz`，以 ±20% 周期抖动避免与 VCU 广播
-形成固定相位；硬急停、软急停、手柄急停和整车运行状态各自最多重试 4 次，再发送一项
-轮换电池遥测。视觉控制器不再调用 `/canbus_server`，只监听 `/canbus_msg`，从而进入视觉
-模式不会叠加查询流。组合状态继续使用 `3 s` 新鲜门，视觉原始四项使用 `8 s` 新鲜门；
-该窗口覆盖一次全字段均漏回的有界公平轮询，任何明确不安全回包仍会立即中止。Qt“底盘
-执行门”显示具体原因，并在未就绪时禁用开始按钮。
-
-#### Qt 显示与只读诊断
-
-每次任务开始时，覆盖管理器会把 Qt 选择的前进速度写入 TEB，并核对该值不超过 NVIDIA
-看门狗和 VCU 实时上限；精确扫掠时还应用上面的直线跟踪配置，任务结束后恢复原 TEB
-配置。清扫地图同时显示当前车辆模型和
-最近 `120` 个有效 `/Odometry` 位姿采样，便于观察最近一段行驶轨迹；白色清扫侧栏还显示
-当前 `map -> base_link` 位姿（未完成全局定位时明确标注并回退到里程计坐标系），以及最近
-`10 s` 的里程计样本数、累计距离和消息年龄。Qt 明确区分“覆盖
-导航状态”和“清扫机构”；面积进度按实际覆盖航段的栅格扫掠并集估算，重复、重试不再
-重复累计，但它仍不是刷盘或清洁效果传感器的实测结果。白色/浅色侧栏、输入框和弹窗均
-使用黑色或深色文字；深色地图和有色安全告警仍使用各自的高对比前景色。
-
-清扫地图的固定颜色含义为：青色是覆盖条带预览，橙色是当前直接 Hybrid A* 完整连接，
-蓝色是 move_base 当前接收的全局参考路线，红色是 TEB 当前局部优化轨迹，绿色是覆盖扫掠
-段的实际执行记录。橙线可直接看出连接是否包含倒车、换向以及本次是否已到最终入口；
-入场和换道转场的橙/蓝/红路线不累计到绿色覆盖记录，任务终止后都会被清空。
-
-需要排查而不发送运动命令时，可在 NVIDIA 终端查看：
-
-```bash
-source /home/slam/robot_j6m_ws/scripts/load_config.sh
-source /home/slam/robot_j6m_ws/scripts/setup_env.sh
-rostopic echo -n 1 /coverage/status
-rostopic echo -n 1 /coverage/active
-rostopic info /coverage/planned_path
-rostopic echo -n 1 /coverage/hybrid_transition_path
-rostopic info /coverage/executed_path
-```
-
-`/coverage/status` 中单区域看 `state/plan_id/current_segment/total_segments/detail`；队列另看
-`batch_id/batch_active/batch_current_index/batch_total_regions`、完成/部分完成/跳过计数和
-`current_region_name`。正常操作仍以 Qt 为唯一入口，不建议手工调用 `/coverage/plan`、
-`/coverage/start`、`/coverage/start_batch`、`/coverage/set_paused`、
-`/coverage/skip_current` 或 `/coverage/cancel`。
-
-`/coverage/cancel` 和 `/coverage/skip_current` 是请求型 Trigger；服务返回成功只代表后端已
-记录请求，不代表目标已经停止或状态已经提交。整批取消或终结应等待
-`/coverage/status` 进入批次终态且 `/coverage/active=false`；跳过当前区后批次仍保持
-active，应等待 `last_region_id/last_region_state=SKIPPED` 或当前区域索引前进，不能等待
-`/coverage/active=false`。正常操作使用 Qt 跟踪这些变化。
-
-#### 当前 V1 约束和判读注意
-
-- 当前 GridMap 的世界坐标换算按轴对齐二维占据栅格实现。使用的 `/map` 必须是 `map`
-  frame、平面地图且 origin yaw 为 `0`；当前 `latest` 地图满足这一条件。不要直接换成带
-  旋转 origin 或非平面 origin 的外部 OccupancyGrid 后执行覆盖。
-- 人工“恢复覆盖清扫”会重新检查定位、障碍融合和底盘状态，但当前不会完整重跑最初的
-  watchdog、FOD 放行、任务速度上限和全部启动代际事务。短暂停顿且配置未变化时才使用
-  恢复；长时间中断、节点重启或配置/授权变化后应取消旧任务并重新开始。
-- 批次两个区域之间的即时规划阶段若恰逢定位、感知或底盘状态失鲜，当前策略是 fail-closed
-  结束整批为 `FAILED`，不是无限等待后自动恢复。
-- `COMPLETED_PARTIAL` 只表示执行器完成了所有仍可执行的段并保留阻塞段记录，当前没有设置
-  “最低覆盖率”门槛，不能仅凭“部分完成”就认定清扫合格。若需要按覆盖率验收，必须在
-  任务终态清理前由外部程序持续记录 `coverage_ratio`、阻塞段数和不可覆盖面积。
-- 终态清理会清空计划和实时覆盖栅格；当前状态消息不保存整批累计面积，也不作为历史报表。
-  未提前留档时，终态只能依据保留下来的阻塞计数和区域结果等有限信息，无法还原最终
-  覆盖率；需要完整报告时应另接任务日志系统。
-
-V1 只完成导航覆盖，不控制主刷、边刷、风机或喷淋。点击开始前仍必须满足现场运动
-安全条件；后端还会复核全局定位、NVIDIA 主运动门、FOD 目标放行、里程计新鲜度、
-车辆静止、VCU 急停/控制器状态、完整障碍融合、静态/未知区碰撞策略和 move_base action
-server，任何一项失败都不会发车。
-
-如果当前正在静态地图模式运行，要返回无图增量模式：
-
-```bash
-./scripts/start_dual_host.sh --restart
-```
-
-### 启停和状态管理
-
-一键启动器会先按硬件身份找回可能改名的 USB 网卡，恢复 NetworkManager 托管、修正并
-激活两个静态地址 profile，等待载波和双向网络检查通过；这些操作发生在首次远程停机
-之前，避免断网导致冷启动提前退出。随后才回收能由运行令牌或工作区来源严格确认的旧
-进程，完成 J6M 时间同步、双端冷启动和运行态健康检查。
-启动时暂时缺少传感器消息会显示降级 `WARN`，不会拆掉已经正确建立的 ROS 图；节点
-缺失、主机归属错误、参数或 topic 所有权错误仍是启动硬失败。启动成功后栈由用户级
-`autolabor-dual-host.service` 托管，终端可以直接关闭。
-
-常用管理入口：
-
-```bash
-./scripts/start_dual_host.sh --status   # 查看服务与完整运行态
-./scripts/start_dual_host.sh --restart  # 清理后以无图 FAST-LIO 模式冷启动
-./scripts/start_dual_host.sh --stop     # 同步停止并验证无残留
-./scripts/start_dual_host.sh --foreground  # 前台诊断，不交给用户服务托管
-```
-
-`--status` 会读取当前运行实例保存的地图模式和地图集，并在静态地图模式下同时显示
-`/fast_lio/localization_status`。脚本不会为了抢占 CAN 串口而杀死无法证明属于本项目
-的程序。完整现场交接见 [终端交接文档](/home/slam/robot_j6m_ws/docs/HANDOFF.md)。
-
-只有在分端诊断时才使用下面的手工顺序；它不能替代带 `--map-set` 的一键地图同步
-和模式管理。
-
-先在 J6M 的 VS Code 终端或 SSH 终端执行：
-
-```bash
-/map/autolabor_runtime/dual_host/bin/start.sh
-```
-
-它先启动 J6M `roscore`，然后等待 NVIDIA 的 Livox、看门狗和 CAN，不满足条件时不会启动导航。
-
-再在 NVIDIA 执行：
-
-```bash
-cd /home/slam/robot_j6m_ws
-./scripts/start_nvidia.sh
-```
-
-该命令依次建立 NVIDIA 硬件网关，等待 J6M FAST-LIO/move_base 就绪，再启动 ZED、YOLO 和 Qt/RViz。
-
-当前室内版本已移除 GPS/WGS84 目标发送、GNSS 状态页和 RabbitMQ 模块。Qt 使用
-`/Odometry`、注册点云和 IMU 判断 FAST-LIO 健康度，人工目标统一使用
-`camera_init` 局部坐标或相对车体坐标。
-
-停止 NVIDIA 端但保留 J6M：
-
-```bash
-./scripts/start_nvidia.sh --stop
-```
-
-停止两端：
-
-```bash
-./scripts/stop_dual_host.sh
-```
-
-该命令是同步关停：先停 NVIDIA 上的 Qt/视觉，再停 Livox/CAN 网关，自动回收具有本项目严格来源证据的遗留进程，确认 ROS 注册和 CAN 串口都已释放后，最后停 J6M。脚本正常返回即可立即重新启动；若仍有无法证明归属的占用者，会返回非零状态并列出具体 PID，避免误杀主机上的其他程序。
-
-## 静态地图建图与录包
-
-静态地图建图必须先使用无图模式启动完整双机栈，并确保 MID360、IMU、前后两只
-固定物理口 LD19 都在线：
-
-```bash
-./scripts/start_dual_host.sh --restart
-```
-
-随后在 Qt 中执行：
-
-1. 点击“录入静态地图”。后台同时启动 MID360 三维体素累积和双 LD19 二维占据建图。
-2. 如需观察累计结果，在综合页点击“显示历史点云图”；它按需显示已经达到持久观测门槛的
-   三维体素地图，约 `1 Hz` 更新，再次点击即停止预览传输，不影响最终地图内容。
-3. 在符合运动安全条件的情况下覆盖需要建图的区域；建图过程中不要切换静态地图模式。
-4. 点击“结束静态地图录入”，等待界面提示“三类静态地图均已保存，latest 已更新”。
-5. 使用上面的 `--restart --map-set global_maps/map_sets/latest` 加载新地图。
-
-每次成功建图会生成自包含目录：
-
-```text
-global_maps/map_sets/map_<时间>/
-├── manifest.yaml
-├── map_3d/       # MID360 /cloud_registered 跨帧体素 PCD，供三维重定位
-├── map_2d/       # 前后 LD19 跨帧确认后的 PGM/YAML
-└── map_fused_2d/ # LD19 占据图与 MID360 持久高度切片的占据并集
-```
-
-只有三类地图全部保存并且 `manifest.yaml` 标记为 `complete` 后，
-`global_maps/map_sets/latest` 才会原子切换到新地图集。
-
-Qt 的“开始录包”与“录入静态地图”是两个独立功能：“开始录包”只运行 rosbag 记录，
-不会自动启动或保存地图。已有 bag 必须包含 `/cloud_registered`、
-`/dual_lidar/scan` 和 `/Odometry`，才能离线生成同样的三地图地图集：
-
-```bash
-./scripts/build_static_map_from_bag.sh \
-  rosbags/example.bag example_map
-```
-
-二维原始图严格只使用 `/dual_lidar/scan`；FAST-LIO `/Odometry` 只负责放置扫描。
-历史虚拟 360° scan 会再次按前向/后向各 `120°` 截取，并删除车体矩形内的自反射。
-某个 LD19 栅格至少需要在 5 个不同的已积分扫描帧中被命中，才会保存为静态障碍。
-
-MID360 数据进入三维 PCD 前会按 FAST-LIO `/Odometry` 限制为车体周围 `20 m`，三维
-体素至少需要在 3 个不同点云帧中出现。融合二维图不是直接投影整张 PCD，而是在
-FAST-LIO 的 `camera_init`/地图坐标中截取 `Z=-0.4±0.2 m`，即闭区间
-`[-0.6,-0.2] m`、总厚度 `0.4 m`。按当前
-`base_link -> body ≈ (0.211, 0.02329, 0.95588) m` 和水平建图起点换算，该带约对应
-离地 `0.356–0.756 m`，中心约为 `0.556 m`，用于补充 LD19 平面之上的中高度障碍。
-该二维栅格还必须在至少 20 个不同 MID360 点云帧中出现才参与并集，因此跟车行人、
-飞点和单帧远点不会直接固化为全局地图。若雷达高度、FAST-LIO 内部激光到 IMU 外参
-或建图初始姿态发生变化，必须同步重算 `MAPPING_SLICE_CENTER_Z`；建图起点应位于水平
-地面并保持车体姿态正常。
-
-为避免上述中高度切片把车体反射或沿建图轨迹拖出的残影固化为静态障碍，生成器只对
-二维切片启用两级随姿态裁剪，三维定位使用的 PCD 保持完整不变：每个点云必须与同时间戳
-的 FAST-LIO `/Odometry` 精确配对，先逆变换到当时的 `base_link`，删除
-`X=[-0.75,+0.75] m、Y=[-0.50,+0.50] m` 内的点；保存前再用导航实际含 padding 的
-`1.24×0.90 m` footprint 沿完整轨迹做保守栅格扫掠，删除与扫掠区域相交的 MID360
-切片格。轨迹按不超过 `0.05 m / 2°` 插值，`slice_observations.yaml` 会记录裁剪范围、
-扫掠格和过滤计数；缺少这些 schema-2 证据的旧切片会被融合器拒绝，不能切换为新地图。
-
-## 关键退化行为
-
-- 前后 LD19 未连接：MID360 仍独立生成 `/scan`，FAST-LIO 与避障不受影响。
-- 任一 LD19 数据超过 0.35 秒未更新：`/scan` 自动退回纯 MID360。
-- MID360 或 IMU 缺失：J6M 主链不应进入可导航状态。
-- 静态地图模式未发送 `/initialpose`、ICP 质量不合格或定位数据超时：状态不会保持
-  `LOCALIZED`，导航速度门持续输出零速度。
-- 建图时任一固定物理口 LD19 不在线：三地图建图拒绝启动，不会用 MID360 `/scan`
-  冒充双 LD19 二维建图数据。
-- CAN 未确认且 `REQUIRE_CAN=true`：J6M 一直等待，不会启动运动链。
-- J6M 指令超过 0.25 秒未更新、节点所有权异常或 NVIDIA 视觉端退出：NVIDIA 看门狗持续输出零速度。
-
-## 如何判断 FAST-LIO 与全局定位质量
-
-Qt 的“FAST-LIO”页主要判断局部 FAST-LIO 里程计是否连续可靠，而不是只看 RViz
-轨迹是否在动：
-
-- `/Odometry` 与注册点云应稳定在约 `10 Hz`，IMU 应约 `200 Hz`；
-- 三路数据年龄应分别小于约 `0.30 s / 0.30 s / 0.10 s`；
-- `camera_init -> base_link` TF 必须连通；
-- 近 2 秒不应出现大于 `0.15 m` 或 `5°` 的单帧跳变；
-- 车辆静止满 5 秒后，窗口漂移小于 `0.05 m` 为正常，超过 `0.15 m` 判为异常；
-- FAST-LIO 内部协方差只能反映估计器自信程度，不能替代外部真值测量。
-
-界面综合为 `0–100` 分：`≥85` 且无关键故障为“健康”，`65–84` 为“注意”，
-其余或任一关键流中断为“异常”。只有“健康”时 Qt 相对目标按钮才会放行。
-
-静态地图模式还必须单独检查全局定位状态：
-
-```bash
-rostopic echo -n 1 /fast_lio/localization_status
-```
-
-- `WAITING_INITIAL_POSE`：尚未在 RViz 中设置初始位姿；
-- `ALIGNING`：已经收到初值，正在进行粗、精两级 ICP；
-- `LOCALIZED`：重叠率、RMSE 和内点数满足阈值，速度门可以放行；
-- `DEGRADED` 或 `LOST`：匹配失败、成功结果过期或传感器数据过期，速度立即受阻。
-
-状态消息同时包含 `overlap`、`rmse` 和 `inliers`。调试时可查看
-`/fast_lio_localization/aligned_scan` 与 `/fast_lio_localization/prior_map` 是否重合，
-以及 `/localization` 是否持续输出 `map -> body` 位姿。Qt 的 FAST-LIO 健康分正常
-并不等价于全局地图定位已经达到 `LOCALIZED`。
-
-## 安全启用运动
-
-当前正常交付配置为：
-
-```text
-MOTION_ENABLED=true
-FOD_MOTION_ENABLED=false
-```
-
-`MOTION_ENABLED=true` 只表示主控制链功能已启用，不等于允许任意实车测试。
-`runtime/motion_authorized.ok` 是独立现场授权门；首次授权或标记缺失时，只有车辆架空或位于
-封闭净空区、人员远离车轮、实体急停可用且 CAN 端口已逐个确认后，才执行：
-
-```bash
-./scripts/authorize_motion.sh --confirm-elevated-estop
-```
-
-未经当前任务明确授权，不发送导航目标或非零速度。获准做首轮运动验证时先限制在
-`0.3 m/s` 以内，并保留全部定位、感知、急停、FOD 仲裁和跨机看门狗；不得为验证清扫逻辑
-绕过这些 fail-closed 安全门。只有操作员明确要求撤销运动授权时才执行：
-
-```bash
-./scripts/authorize_motion.sh --revoke
-```
-
-## 构建、部署和检查
-
-均在 NVIDIA 执行。包含 `fast_lio_localization` 的代码更新需要先停止双机栈，再重新
-构建并部署到 J6M：
-
-```bash
-./scripts/start_dual_host.sh --stop
-./scripts/build_workspace.sh
-./scripts/health_check.sh --static
-./scripts/deploy_j6m.sh
-./scripts/sync_j6m_time.sh
-```
-
-部署完成后，可按需要使用无图或静态地图的一键启动命令。网络切换后可运行
-`./scripts/health_check.sh --network`，实际主链启动后运行
-`./scripts/health_check.sh --runtime` 做严格数据流验收；它发现缺流时返回非零但不会
-停止服务。J6M 自身检查命令是：
-
-```bash
-/map/autolabor_runtime/dual_host/bin/health_check.sh
-```
-
-详细 topic 链和回滚说明见 [架构说明](/home/slam/robot_j6m_ws/docs/ARCHITECTURE.md)；当前未完成事项见 [工作交接](/home/slam/robot_j6m_ws/docs/HANDOFF.md)。
+</details>

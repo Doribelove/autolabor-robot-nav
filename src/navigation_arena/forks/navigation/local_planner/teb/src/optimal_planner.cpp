@@ -680,10 +680,7 @@ void TebOptimalPlanner::AddEdgesDynamicObstacles(double weight_multiplier)
 
 void TebOptimalPlanner::AddEdgesViaPoints()
 {
-  const bool use_position_cost = cfg_->optim.weight_viapoint != 0;
-  const bool use_direction_cost = cfg_->optim.weight_viapoint_lateral != 0 ||
-                                  cfg_->optim.weight_viapoint_heading != 0;
-  if ((!use_position_cost && !use_direction_cost) || via_points_==NULL || via_points_->empty() )
+  if (cfg_->optim.weight_viapoint==0 || via_points_==NULL || via_points_->empty() )
     return; // if weight equals zero skip adding edges!
 
   int start_pose_idx = 0;
@@ -692,10 +689,10 @@ void TebOptimalPlanner::AddEdgesViaPoints()
   if (n<3) // we do not have any degrees of freedom for reaching via-points
     return;
   
-  for (std::size_t vp_idx = 0; vp_idx < via_points_->size(); ++vp_idx)
+  for (ViaPointContainer::const_iterator vp_it = via_points_->begin(); vp_it != via_points_->end(); ++vp_it)
   {
-    const Eigen::Vector2d& via_point = via_points_->at(vp_idx);
-    int index = teb_.findClosestTrajectoryPose(via_point, NULL, start_pose_idx);
+    
+    int index = teb_.findClosestTrajectoryPose(*vp_it, NULL, start_pose_idx);
     if (cfg_->trajectory.via_points_ordered)
       start_pose_idx = index+2; // skip a point to have a DOF inbetween for further via-points
      
@@ -715,67 +712,14 @@ void TebOptimalPlanner::AddEdgesViaPoints()
         continue; // skip via points really close or behind the current robot pose
       }
     }
-    if (use_position_cost)
-    {
-      Eigen::Matrix<double,1,1> information;
-      information.fill(cfg_->optim.weight_viapoint);
-
-      EdgeViaPoint* edge_viapoint = new EdgeViaPoint;
-      edge_viapoint->setVertex(0,teb_.PoseVertex(index));
-      edge_viapoint->setInformation(information);
-      edge_viapoint->setParameters(*cfg_, &via_point);
-      optimizer_->addEdge(edge_viapoint);
-    }
-
-    if (use_direction_cost)
-    {
-      Eigen::Vector2d tangent = Eigen::Vector2d::Zero();
-      bool tangent_valid = false;
-      for (std::size_t next = vp_idx + 1; next < via_points_->size(); ++next)
-      {
-        tangent = via_points_->at(next) - via_point;
-        if (tangent.squaredNorm() > 1e-12)
-        {
-          tangent_valid = true;
-          break;
-        }
-      }
-      if (!tangent_valid)
-      {
-        for (std::size_t previous = vp_idx; previous > 0; --previous)
-        {
-          tangent = via_point - via_points_->at(previous - 1);
-          if (tangent.squaredNorm() > 1e-12)
-          {
-            tangent_valid = true;
-            break;
-          }
-        }
-      }
-
-      if (tangent_valid)
-      {
-        Eigen::Matrix<double,2,2> information = Eigen::Matrix<double,2,2>::Zero();
-        information(0,0) = cfg_->optim.weight_viapoint_lateral;
-        information(1,1) = cfg_->optim.weight_viapoint_heading;
-
-        double reference_heading = std::atan2(tangent.y(), tangent.x());
-        // Via-point tangents describe path travel, whereas TEB pose headings
-        // describe the vehicle's forward axis.  They coincide for a forward
-        // fixed-gear action but differ by pi while reversing.  Without this
-        // conversion the heading edge fights the reverse kinematics edge and
-        // can fold the first optimized pose forward at every replan.
-        if (cfg_->robot.motion_direction_mode < 0)
-          reference_heading = g2o::normalize_theta(reference_heading + M_PI);
-
-        EdgeViaPointDirection* edge_direction = new EdgeViaPointDirection;
-        edge_direction->setVertex(0, teb_.PoseVertex(index));
-        edge_direction->setInformation(information);
-        edge_direction->setParameters(
-            *cfg_, via_point, reference_heading);
-        optimizer_->addEdge(edge_direction);
-      }
-    }
+    Eigen::Matrix<double,1,1> information;
+    information.fill(cfg_->optim.weight_viapoint);
+    
+    EdgeViaPoint* edge_viapoint = new EdgeViaPoint;
+    edge_viapoint->setVertex(0,teb_.PoseVertex(index));
+    edge_viapoint->setInformation(information);
+    edge_viapoint->setParameters(*cfg_, &(*vp_it));
+    optimizer_->addEdge(edge_viapoint);   
   }
 }
 
@@ -1142,8 +1086,7 @@ void TebOptimalPlanner::computeCurrentCost(double obst_cost_scale, double viapoi
     {
       cur_cost *= obst_cost_scale;
     }
-    else if (dynamic_cast<EdgeViaPoint*>(*it) != nullptr ||
-             dynamic_cast<EdgeViaPointDirection*>(*it) != nullptr)
+    else if (dynamic_cast<EdgeViaPoint*>(*it) != nullptr)
     {
       cur_cost *= viapoint_cost_scale;
     }
@@ -1210,8 +1153,31 @@ bool TebOptimalPlanner::getVelocityCommand(double& vx, double& vy, double& omega
   }
   look_ahead_poses = std::max(1, std::min(look_ahead_poses, teb_.sizePoses() - 1));
   double dt = 0.0;
+  int driving_direction = 0;
+  const bool carlike = cfg_->robot.max_vel_y == 0 && cfg_->robot.min_turning_radius > 0;
   for(int counter = 0; counter < look_ahead_poses; ++counter)
   {
+    if (carlike)
+    {
+      const PoseSE2& pose = teb_.Pose(counter);
+      const Eigen::Vector2d displacement = teb_.Pose(counter + 1).position() - pose.position();
+      const Eigen::Vector2d forward(std::cos(pose.theta()), std::sin(pose.theta()));
+      const double longitudinal = displacement.dot(forward);
+      const int direction = (longitudinal > 1e-6) - (longitudinal < -1e-6);
+      if (direction != 0)
+      {
+        // Averaging across a forward/reverse cusp can cancel displacement,
+        // reverse the first command and collapse its turning radius even
+        // when each planned segment is feasible. End the command horizon
+        // before the cusp, excluding the opposite segment's time as well.
+        if (driving_direction != 0 && direction != driving_direction)
+        {
+          look_ahead_poses = counter;
+          break;
+        }
+        driving_direction = direction;
+      }
+    }
     dt += teb_.TimeDiff(counter);
     if(dt >= cfg_->trajectory.dt_ref * look_ahead_poses)  // TODO: change to look-ahead time? Refine trajectory?
     {
@@ -1228,7 +1194,7 @@ bool TebOptimalPlanner::getVelocityCommand(double& vx, double& vy, double& omega
     return false;
   }
 	  
-  // Get velocity from the first two configurations
+  // Get velocity over the selected horizon within the current driving direction.
   extractVelocity(teb_.Pose(0), teb_.Pose(look_ahead_poses), dt, vx, vy, omega);
   return true;
 }
@@ -1319,30 +1285,10 @@ bool TebOptimalPlanner::isTrajectoryFeasible(base_local_planner::CostmapModel* c
   if (look_ahead_idx < 0 || look_ahead_idx >= teb().sizePoses())
     look_ahead_idx = teb().sizePoses() - 1;
   
-  auto footprint_is_blocked = [this](double footprint_cost, int pose_index)
-  {
-    // CostmapModel uses distinct negative return codes: -1 is a lethal
-    // collision, -2 is unknown space, and -3 means that the sampled footprint
-    // is only outside the current rolling costmap.  Collapsing all negative
-    // values made a valid long-horizon trajectory permanently infeasible as
-    // soon as a future pose touched the moving window boundary.
-    return footprint_cost == -1 ||
-           (cfg_->trajectory.treat_unknown_as_obstacle && footprint_cost == -2) ||
-           (footprint_cost == -3 && pose_index == 0);
-  };
-
   for (int i=0; i <= look_ahead_idx; ++i)
   {           
-    const double footprint_cost = costmap_model->footprintCost(
-        teb().Pose(i).x(), teb().Pose(i).y(), teb().Pose(i).theta(),
-        footprint_spec, inscribed_radius, circumscribed_radius);
-    if (footprint_is_blocked(footprint_cost, i))
+    if ( costmap_model->footprintCost(teb().Pose(i).x(), teb().Pose(i).y(), teb().Pose(i).theta(), footprint_spec, inscribed_radius, circumscribed_radius) == -1 )
     {
-      ROS_WARN_THROTTLE(1.0,
-                        "TEB trajectory footprint rejected: pose=%d cost=%.0f "
-                        "x=%.3f y=%.3f (-1 lethal, -2 unknown, -3 current "
-                        "pose outside map)",
-                        i, footprint_cost, teb().Pose(i).x(), teb().Pose(i).y());
       if (visualization_)
       {
         visualization_->publishInfeasibleRobotPose(teb().Pose(i), *robot_model_);
@@ -1367,19 +1313,9 @@ bool TebOptimalPlanner::isTrajectoryFeasible(base_local_planner::CostmapModel* c
           intermediate_pose.position() = intermediate_pose.position() + delta_dist / (n_additional_samples + 1.0);
           intermediate_pose.theta() = g2o::normalize_theta(intermediate_pose.theta() + 
                                                            delta_rot / (n_additional_samples + 1.0));
-          const double intermediate_cost = costmap_model->footprintCost(
-              intermediate_pose.x(), intermediate_pose.y(),
-              intermediate_pose.theta(), footprint_spec,
-              inscribed_radius, circumscribed_radius);
-          if (footprint_is_blocked(intermediate_cost, i))
+          if ( costmap_model->footprintCost(intermediate_pose.x(), intermediate_pose.y(), intermediate_pose.theta(),
+            footprint_spec, inscribed_radius, circumscribed_radius) == -1 )
           {
-            ROS_WARN_THROTTLE(1.0,
-                              "TEB trajectory footprint rejected: pose=%d "
-                              "intermediate=%d cost=%.0f x=%.3f y=%.3f "
-                              "(-1 lethal, -2 unknown, -3 current segment "
-                              "outside map)",
-                              i, step, intermediate_cost,
-                              intermediate_pose.x(), intermediate_pose.y());
             if (visualization_) 
             {
               visualization_->publishInfeasibleRobotPose(intermediate_pose, *robot_model_);

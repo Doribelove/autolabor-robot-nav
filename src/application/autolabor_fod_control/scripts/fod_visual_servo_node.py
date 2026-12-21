@@ -9,25 +9,33 @@ also requires both ``~allow_motion:=true`` and an explicit SetBool(true) call.
 Its normal mode is fail-closed on CAN/VCU safety feedback; an explicit
 ``~external_estop_override:=true`` delegates those checks to an attended
 external emergency-stop operator while retaining the visual, odometry, wheel,
-command-ownership, lease, distance, and absolute-time guards.
+command-ownership, distance, and absolute-time guards.
 """
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import math
+import os
 import threading
 import time
 from typing import Optional, Tuple
 
 import rosgraph
 import rospy
+import tf2_ros
+from autolabor_fod_control.pickup_review import (
+    Assessment, MAX_SHIFT_M, REVIEW_STATE, SEARCH_STATE, WAIT_ALERT_SEC, displacement,
+    central_box, extra_small_candidate, loss_warning, screen,
+)
+from autolabor_fod_control.gps_recovery import (
+    FOD_ACQUIRE_MAX_RANGE_M, FOD_GOAL_RADIUS_M, depth_point_in_world, depth_steering_curvature,
+    detection_outside_vehicle, point_matches_recovery_goal,
+)
 from autolabor_canbus_driver.msg import CanBusMessage, ChassisStatusInfo
-from autolabor_canbus_driver.srv import ChassisParameterServer
-from autolabor_fod_control.cfg import VisualServoConfig
+from autolabor_canbus_driver.srv import CanBusService, ChassisParameterServer
 from autolabor_fod_msgs.msg import FodDetectionArray
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
-from dynamic_reconfigure.server import Server as DynamicReconfigureServer
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import CameraInfo
@@ -37,12 +45,11 @@ from std_srvs.srv import SetBool, SetBoolResponse
 from autolabor_fod_control.visual_servo import (
     ACQUIRE,
     APPROACH,
-    EDGE_ARMED,
-    LOSS_CONFIRM,
-    REACQUIRE,
-    STEER_SETTLE,
+    TRACK_WAIT,
+    BLIND_ADVANCE,
     AssociationConfig,
     BlindDistanceTracker,
+    EdgeTurnCarry,
     MotionLease,
     PixelDetection,
     TerminalSensorFence,
@@ -55,10 +62,10 @@ from autolabor_fod_control.visual_servo import (
     find_forbidden_publishers,
     horizontal_error,
     interpolate_planar_pose,
-    depth_rejection_reason,
-    matching_detections,
-    nearest_depth_target,
+    off_center_steering_curvature,
+    recovery_depth_allowed,
     renew_motion_lease_now,
+    same_target_observations,
     terminal_feedback_is_fresh,
     terminal_sensor_fence_unchanged,
     validate_detection,
@@ -67,17 +74,17 @@ from autolabor_fod_control.visual_servo import (
 
 DISABLED = "DISABLED"
 PRECHECK = "PRECHECK"
-BLIND_ADVANCE = "BLIND_ADVANCE"
 FINAL_STOP = "FINAL_STOP"
 COMPLETE = "COMPLETE"
 ABORT = "ABORT"
+GPS_HANDOFF = "GPS_HANDOFF"
 
-MAX_COMMAND_SPEED_MPS = 0.20
-MAX_BLIND_DISTANCE_M = 0.50
-MAX_BLIND_HARD_DISTANCE_M = 0.55
+MAX_COMMAND_SPEED_MPS = 0.60
+MAX_BLIND_DISTANCE_M = 0.80
+MAX_BLIND_HARD_DISTANCE_M = 0.90
+GROUP_BLIND_DISTANCE_M = 1.0
+GROUP_BLIND_HARD_DISTANCE_M = 1.1
 MAX_STEERING_ANGLE_DEG = 12.0
-MIN_LOCK_CONFIDENCE = 0.25
-MAX_LOCK_CONFIDENCE = 0.95
 
 VCU_NODE_TYPE = 0x10
 VCU_NODE_ID = 0x00
@@ -93,6 +100,7 @@ RAW_REQUIRED_TYPES = {
     VCU_GAMEPAD_EMERGENCY: "gamepad emergency stop",
     VCU_COMMON_STATE: "vehicle running state",
 }
+RAW_QUERY_ORDER = tuple(RAW_REQUIRED_TYPES)
 RAW_OBSERVED_TYPES = dict(RAW_REQUIRED_TYPES)
 RAW_OBSERVED_TYPES[VCU_CONTROLLER_MONITOR] = "controller monitor"
 
@@ -110,9 +118,8 @@ class DetectionFrame:
     height: int
     observations: Tuple[PixelDetection, ...]
     candidates: Tuple[PixelDetection, ...]
-    depth_rejected: Tuple[PixelDetection, ...] = tuple()
-    depth_rejections: Tuple[str, ...] = tuple()
     error: str = ""
+    rejected_track_ids: Tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -124,6 +131,7 @@ class CameraState:
     cx: float
     frame_id: str
     error: str = ""
+    projection: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -173,6 +181,11 @@ def parse_class_names(value):
 class FodVisualServoNode:
     def __init__(self):
         self.detections_topic = rospy.get_param("~detections_topic", "/fod/detections")
+        detection_type, detection_cb = FodDetectionArray, self._detection_cb
+        if os.environ.get("FOD_AIRPORT_CANDIDATES") == "1":
+            from autolabor_fod_msgs.msg import FodCandidateFrame
+            self.detections_topic = "/fod/airport_frame"
+            detection_type, detection_cb = FodCandidateFrame, self._airport_frame_cb
         self.camera_info_topic = rospy.get_param(
             "~camera_info_topic", "/fod_camera/camera_info"
         )
@@ -189,6 +202,7 @@ class FodVisualServoNode:
             "~control_timeout_topic", "/m2_driver/control_timeout"
         )
         self.canbus_topic = rospy.get_param("~canbus_topic", "/canbus_msg")
+        self.canbus_service = rospy.get_param("~canbus_service", "/canbus_server")
         self.chassis_parameter_service = rospy.get_param(
             "~chassis_parameter_service", "/m2_driver/chassis_parameter"
         )
@@ -219,12 +233,12 @@ class FodVisualServoNode:
         self.expected_canbus_node = rospy.get_param(
             "~expected_canbus_node", "/canbus_driver"
         )
-        self.expected_image_width = int(rospy.get_param("~expected_image_width", 640))
+        self.expected_image_width = int(rospy.get_param("~expected_image_width", 1280))
         self.expected_image_height = int(
-            rospy.get_param("~expected_image_height", 360)
+            rospy.get_param("~expected_image_height", 1024)
         )
         self.expected_camera_frame = rospy.get_param(
-            "~expected_camera_frame", "zed2_left_camera_optical_frame"
+            "~expected_camera_frame", "fod_camera_optical_frame"
         )
         self.expected_odom_frame = rospy.get_param("~expected_odom_frame", "odom")
         self.expected_base_frame = rospy.get_param("~expected_base_frame", "base_link")
@@ -239,33 +253,6 @@ class FodVisualServoNode:
             )
         )
         self.min_confidence = float(rospy.get_param("~min_confidence", 0.30))
-        self.require_depth_for_acquisition = strict_bool_param(
-            "~require_depth_for_acquisition", True
-        )
-        self.min_target_depth_m = float(
-            rospy.get_param("~min_target_depth_m", 0.35)
-        )
-        self.max_target_depth_m = float(
-            rospy.get_param("~max_target_depth_m", 5.0)
-        )
-        self.min_depth_sample_count = int(
-            rospy.get_param("~min_depth_sample_count", 20)
-        )
-        self.min_depth_valid_fraction = float(
-            rospy.get_param("~min_depth_valid_fraction", 0.20)
-        )
-        self.max_depth_mad_m = float(
-            rospy.get_param("~max_depth_mad_m", 0.35)
-        )
-        self.max_depth_sync_delta_sec = float(
-            rospy.get_param("~max_depth_sync_delta_sec", 0.08)
-        )
-        self.nearest_depth_hysteresis_m = float(
-            rospy.get_param("~nearest_depth_hysteresis_m", 0.10)
-        )
-        self.locked_depth_invalid_abort_frames = int(
-            rospy.get_param("~locked_depth_invalid_abort_frames", 5)
-        )
         self.allow_motion = strict_bool_param("~allow_motion", False)
         self.external_estop_override = strict_bool_param(
             "~external_estop_override", False
@@ -292,18 +279,14 @@ class FodVisualServoNode:
         self.publish_rate_hz = float(rospy.get_param("~publish_rate_hz", 20.0))
         self.control_rate_hz = float(rospy.get_param("~control_rate_hz", 20.0))
         self.status_rate_hz = float(rospy.get_param("~status_rate_hz", 2.0))
-        self.command_lease_sec = float(rospy.get_param("~command_lease_sec", 0.25))
         self.stop_publish_sec = float(rospy.get_param("~stop_publish_sec", 1.0))
 
-        self.detection_timeout_sec = float(
-            rospy.get_param("~detection_timeout_sec", 0.50)
-        )
         self.camera_info_timeout_sec = float(
             rospy.get_param("~camera_info_timeout_sec", 0.60)
         )
         self.odom_timeout_sec = float(rospy.get_param("~odom_timeout_sec", 0.60))
         self.source_stamp_timeout_sec = float(
-            rospy.get_param("~source_stamp_timeout_sec", 0.50)
+            rospy.get_param("~source_stamp_timeout_sec", 0.80)
         )
         self.detection_odom_sync_tolerance_sec = float(
             rospy.get_param("~detection_odom_sync_tolerance_sec", 0.20)
@@ -314,7 +297,10 @@ class FodVisualServoNode:
         self.chassis_status_timeout_sec = float(
             rospy.get_param("~chassis_status_timeout_sec", 3.0)
         )
-        self.raw_can_timeout_sec = float(rospy.get_param("~raw_can_timeout_sec", 8.0))
+        self.raw_can_timeout_sec = float(rospy.get_param("~raw_can_timeout_sec", 2.5))
+        self.raw_can_query_interval_sec = float(
+            rospy.get_param("~raw_can_query_interval_sec", 0.20)
+        )
         self.graph_check_interval_sec = float(
             rospy.get_param("~graph_check_interval_sec", 0.50)
         )
@@ -323,7 +309,7 @@ class FodVisualServoNode:
             rospy.get_param("~min_acquire_anchor_v_fraction", 0.20)
         )
         self.max_acquire_anchor_v_fraction = float(
-            rospy.get_param("~max_acquire_anchor_v_fraction", 0.80)
+            rospy.get_param("~max_acquire_anchor_v_fraction", 1.0)
         )
         self.acquire_max_abs_horizontal_error = float(
             rospy.get_param("~acquire_max_abs_horizontal_error", 0.65)
@@ -335,41 +321,16 @@ class FodVisualServoNode:
             ),
             min_area_ratio=float(rospy.get_param("~association_min_area_ratio", 0.35)),
             max_area_ratio=float(rospy.get_param("~association_max_area_ratio", 2.80)),
-            duplicate_min_iou=float(
-                rospy.get_param("~duplicate_detection_min_iou", 0.80)
-            ),
-            duplicate_max_anchor_distance_ratio=float(
-                rospy.get_param(
-                    "~duplicate_detection_max_anchor_distance_ratio", 0.02
-                )
-            ),
-            duplicate_max_depth_delta_m=float(
-                rospy.get_param("~duplicate_detection_max_depth_delta_m", 0.15)
-            ),
         )
         machine_config = TargetMachineConfig(
+            select_nearest_by_depth=bool(rospy.get_param("~select_nearest_by_depth", False)),
+            roi_top_fraction=float(rospy.get_param("~roi_top_fraction", 0.0)),
+            roi_bottom_fraction=float(rospy.get_param("~roi_bottom_fraction", 1.0)),
             acquire_frames=int(rospy.get_param("~acquire_frames", 6)),
-            bottom_fraction=float(rospy.get_param("~bottom_fraction", 0.88)),
-            bottom_center_tolerance_fraction=float(
-                rospy.get_param("~bottom_center_tolerance_fraction", 0.05)
-            ),
-            bottom_confirm_frames=int(rospy.get_param("~bottom_confirm_frames", 6)),
-            min_approach_distance_m=float(
-                rospy.get_param("~min_approach_distance_m", 0.10)
-            ),
-            min_vertical_progress_fraction=float(
-                rospy.get_param("~min_vertical_progress_fraction", 0.06)
-            ),
-            loss_confirm_frames=int(rospy.get_param("~loss_confirm_frames", 5)),
-            loss_confirm_min_sec=float(
-                rospy.get_param("~loss_confirm_min_sec", 0.20)
-            ),
-            early_loss_grace_frames=int(
-                rospy.get_param("~early_loss_grace_frames", 20)
-            ),
-            early_loss_max_frames=int(
-                rospy.get_param("~early_loss_max_frames", 60)
-            ),
+            recovery_region_top_fraction=float(rospy.get_param("~recovery_region_top_fraction", 0.50)),
+            recovery_region_width_fraction=float(rospy.get_param("~recovery_region_width_fraction", 0.60)),
+            tracking_loss_grace_sec=float(rospy.get_param("~tracking_loss_grace_sec", 0.30)),
+            recovery_loss_grace_sec=float(rospy.get_param("~recovery_loss_grace_sec", 0.0)),
             filter_alpha=float(rospy.get_param("~pixel_filter_alpha", 0.35)),
         )
         self.machine_config = machine_config
@@ -377,6 +338,7 @@ class FodVisualServoNode:
 
         self.steering_sign = float(rospy.get_param("~steering_sign", -1.0))
         self.curvature_gain = float(rospy.get_param("~curvature_gain", 0.65))
+        self.off_center_steering_gain = float(rospy.get_param("~off_center_steering_gain", 1.0))
         self.horizontal_deadband = float(
             rospy.get_param("~horizontal_deadband", 0.025)
         )
@@ -386,8 +348,8 @@ class FodVisualServoNode:
         self.max_runtime_horizontal_error = float(
             rospy.get_param("~max_runtime_horizontal_error", 0.70)
         )
-        self.far_speed_mps = float(rospy.get_param("~far_speed_mps", 0.20))
-        self.near_speed_mps = float(rospy.get_param("~near_speed_mps", 0.20))
+        self.far_speed_mps = float(rospy.get_param("~far_speed_mps", 0.60))
+        self.near_speed_mps = float(rospy.get_param("~near_speed_mps", 0.60))
         self.slow_start_fraction = float(
             rospy.get_param("~slow_start_fraction", 0.65)
         )
@@ -422,24 +384,17 @@ class FodVisualServoNode:
             rospy.get_param("~approach_progress_step_m", 0.02)
         )
         self.max_measured_speed_mps = float(
-            rospy.get_param("~max_measured_speed_mps", 0.30)
+            rospy.get_param("~max_measured_speed_mps", 0.80)
         )
-        self.max_pose_step_m = float(rospy.get_param("~max_pose_step_m", 0.05))
+        self.max_pose_step_m = float(rospy.get_param("~max_pose_step_m", 0.10))
 
-        self.settle_wheel_angle_deg = float(
-            rospy.get_param("~settle_wheel_angle_deg", 2.0)
-        )
-        self.settle_speed_mps = float(rospy.get_param("~settle_speed_mps", 0.03))
-        self.settle_confirm_sec = float(rospy.get_param("~settle_confirm_sec", 0.30))
-        self.settle_timeout_sec = float(rospy.get_param("~settle_timeout_sec", 3.0))
-        self.preblind_max_displacement_m = float(
-            rospy.get_param("~preblind_max_displacement_m", 0.05)
-        )
-        self.blind_speed_mps = float(rospy.get_param("~blind_speed_mps", 0.20))
-        self.blind_distance_m = float(rospy.get_param("~blind_distance_m", 0.50))
+        self.blind_speed_mps = float(rospy.get_param("~blind_speed_mps", 0.60))
+        self.blind_distance_m = float(rospy.get_param("~blind_distance_m", 0.80))
         self.blind_hard_distance_m = float(
-            rospy.get_param("~blind_hard_distance_m", 0.55)
+            rospy.get_param("~blind_hard_distance_m", 0.90)
         )
+        self.normal_blind_distances = (self.blind_distance_m, self.blind_hard_distance_m)
+        self.group_profile = False
         self.blind_timeout_sec = float(rospy.get_param("~blind_timeout_sec", 12.0))
         self.blind_no_motion_timeout_sec = float(
             rospy.get_param("~blind_no_motion_timeout_sec", 2.0)
@@ -449,12 +404,6 @@ class FodVisualServoNode:
         )
         self.blind_progress_step_m = float(
             rospy.get_param("~blind_progress_step_m", 0.01)
-        )
-        self.blind_max_heading_change_deg = float(
-            rospy.get_param("~blind_max_heading_change_deg", 4.0)
-        )
-        self.blind_max_lateral_deviation_m = float(
-            rospy.get_param("~blind_max_lateral_deviation_m", 0.08)
         )
         self.final_stop_confirm_sec = float(
             rospy.get_param("~final_stop_confirm_sec", 0.50)
@@ -487,9 +436,10 @@ class FodVisualServoNode:
         self.latest_odom = None
         self.odom_queue = deque(maxlen=300)
         self.odom_history = deque(maxlen=300)
+        self.pickup_frames = deque(maxlen=48)
+        self._clear_pickup_evidence()
         self.odom_sequence = 0
         self.odom_queue_overflow = False
-        self.last_unstopped_odom_sequence = 0
         self.last_final_unstopped_odom_sequence = 0
         self.invalid_odom_generation = 0
         self.session_invalid_odom_generation = 0
@@ -499,7 +449,6 @@ class FodVisualServoNode:
         self.latest_wheel_angle = None
         self.latest_wheel_angle_monotonic = None
         self.wheel_sequence = 0
-        self.last_uncentered_wheel_sequence = 0
         self.invalid_wheel_generation = 0
         self.session_invalid_wheel_generation = 0
         self.invalid_wheel_reason = "waiting for wheel angle"
@@ -514,11 +463,16 @@ class FodVisualServoNode:
         self.raw_can_fault_generation = 0
         self.session_raw_can_fault_generation = 0
         self.last_raw_can_fault_reason = ""
+        self.last_raw_query_monotonic = 0.0
+        self.raw_can_query_index = 0
         self.m2_bypass_event_generation = 0
         self.session_m2_bypass_event_generation = 0
         self.last_m2_bypass_event_topic = ""
 
         self.phase = DISABLED
+        self.remote_pause_requested = threading.Event()
+        self.remote_pause_started = None
+        self.remote_pause_ros_started = None
         self.reason = "motion disabled; call set_enabled only after clearing the area"
         self.machine = TargetPhaseMachine(machine_config, association_config)
         self.mode_started_monotonic = None
@@ -527,11 +481,17 @@ class FodVisualServoNode:
         self.last_processed_detection_sequence = 0
         self.session_detection_floor = 0
         self.last_processed_odom_sequence = 0
+        self.steering_source = "pixel"
+        self.target_lateral_m = None
         self.target_u_px = None
         self.horizontal_error_value = None
         self.vertical_fraction_value = None
         self.target_visible = False
-        self.locked_depth_invalid_frames = 0
+        self.last_locked_frame = None
+        self.group_pickup_key = ""
+        self.last_carried_pickup_key = None
+        self.edge_turn = EdgeTurnCarry()
+        self.recovery_reference_goal = None
         self.approach_path_m = 0.0
         self.approach_last_odom = None
         self.approach_motion_started_monotonic = None
@@ -549,22 +509,11 @@ class FodVisualServoNode:
         self.blind_last_progress_monotonic = None
         self.blind_next_progress_m = self.blind_progress_step_m
         self.blind_max_forward_m = 0.0
-        self.blind_seen_uncentered_wheel_sequence = 0
         self.final_stop_started_monotonic = None
         self.final_stop_last_odom_sequence = 0
-        self.final_stop_last_wheel_sequence = 0
         self.final_stop_seen_unstopped_odom_sequence = 0
-        self.final_stop_seen_uncentered_wheel_sequence = 0
         self.final_stop_good_start_odom_stamp = None
-        self.final_stop_good_start_wheel_receipt = None
         self.final_stop_good_start_path_m = None
-        self.settle_started_monotonic = None
-        self.settle_last_odom_sequence = 0
-        self.settle_last_wheel_sequence = 0
-        self.settle_seen_unstopped_odom_sequence = 0
-        self.settle_seen_uncentered_wheel_sequence = 0
-        self.settle_good_start_odom_stamp = None
-        self.settle_good_start_wheel_receipt = None
         self.wheelbase_m = None
         self.max_curvature = None
         self.last_command_update_monotonic = time.monotonic()
@@ -573,7 +522,7 @@ class FodVisualServoNode:
         self.last_logged_phase = ""
         self.shutdown_started = False
 
-        self.motion_lease = MotionLease(self.command_lease_sec)
+        self.motion_lease = MotionLease()
         self.master = rosgraph.Master(rospy.get_name())
         self.master_pid = self.master.getPid()
 
@@ -587,10 +536,12 @@ class FodVisualServoNode:
 
         self.detection_sub = rospy.Subscriber(
             self.detections_topic,
-            FodDetectionArray,
-            self._detection_cb,
+            detection_type,
+            detection_cb,
             queue_size=50,
         )
+        self.steering_tf_buffer = tf2_ros.Buffer()
+        self.steering_tf_listener = tf2_ros.TransformListener(self.steering_tf_buffer)
         self.camera_sub = rospy.Subscriber(
             self.camera_info_topic, CameraInfo, self._camera_cb, queue_size=20
         )
@@ -603,6 +554,7 @@ class FodVisualServoNode:
         self.chassis_sub = None
         self.control_timeout_sub = None
         self.canbus_sub = None
+        self.canbus_proxy = None
         if not self.external_estop_override:
             self.chassis_sub = rospy.Subscriber(
                 self.chassis_status_topic,
@@ -621,6 +573,9 @@ class FodVisualServoNode:
                 CanBusMessage,
                 self._raw_canbus_cb,
                 queue_size=100,
+            )
+            self.canbus_proxy = rospy.ServiceProxy(
+                self.canbus_service, CanBusService
             )
 
         m2_bypass_subscribers = [
@@ -663,9 +618,8 @@ class FodVisualServoNode:
         self.enable_service = rospy.Service(
             "~set_enabled", SetBool, self._set_enabled_cb
         )
-        self.dynamic_reconfigure_server = DynamicReconfigureServer(
-            VisualServoConfig, self._dynamic_reconfigure_cb
-        )
+        self.remote_pause_service = rospy.Service(
+            "~set_paused", SetBool, self._set_paused_cb)
 
         self.command_timer = rospy.Timer(
             rospy.Duration(1.0 / self.publish_rate_hz), self._publish_command
@@ -687,61 +641,22 @@ class FodVisualServoNode:
         )
         if self.external_estop_override:
             rospy.logwarn(
-                "EXTERNAL ESTOP OVERRIDE ACTIVE: raw CAN observation, aggregated "
-                "chassis emergency, VCU command-timeout, CAN publisher graph, and ROS "
+                "EXTERNAL ESTOP OVERRIDE ACTIVE: raw CAN, aggregated chassis "
+                "emergency, VCU command-timeout, CAN graph/service, and ROS "
                 "emergency-stop-topic gates are disabled. Keep the attended "
                 "remote emergency stop immediately operable throughout the run."
             )
 
-    def _dynamic_reconfigure_cb(self, config, _level):
-        requested = float(config["min_confidence"])
-        if not math.isfinite(requested):
-            config["min_confidence"] = self.min_confidence
-            rospy.logwarn("Rejected non-finite visual lock confidence")
-            return config
-        requested = max(MIN_LOCK_CONFIDENCE, min(MAX_LOCK_CONFIDENCE, requested))
-        with self.run_lock:
-            if (
-                self.phase not in (DISABLED, COMPLETE, ABORT)
-                and not math.isclose(requested, self.min_confidence, abs_tol=1e-9)
-            ):
-                config["min_confidence"] = self.min_confidence
-                rospy.logwarn(
-                    "Visual lock confidence can only change while stopped; "
-                    "controller state is %s",
-                    self.phase,
-                )
-                return config
-            previous = self.min_confidence
-            self.min_confidence = requested
-            config["min_confidence"] = requested
-            if not math.isclose(previous, requested, abs_tol=1e-9):
-                rospy.loginfo(
-                    "Visual target lock confidence changed from %.3f to %.3f",
-                    previous,
-                    requested,
-                )
-                self._publish_status(force=True)
-        return config
-
     def _validate_parameters(self):
         numeric = {
             "min_confidence": self.min_confidence,
-            "min_target_depth_m": self.min_target_depth_m,
-            "max_target_depth_m": self.max_target_depth_m,
-            "min_depth_valid_fraction": self.min_depth_valid_fraction,
-            "max_depth_mad_m": self.max_depth_mad_m,
-            "max_depth_sync_delta_sec": self.max_depth_sync_delta_sec,
-            "nearest_depth_hysteresis_m": self.nearest_depth_hysteresis_m,
             "target_u_offset_px": self.target_u_offset_px,
             "precheck_timeout_sec": self.precheck_timeout_sec,
             "mode_timeout_sec": self.mode_timeout_sec,
             "publish_rate_hz": self.publish_rate_hz,
             "control_rate_hz": self.control_rate_hz,
             "status_rate_hz": self.status_rate_hz,
-            "command_lease_sec": self.command_lease_sec,
             "stop_publish_sec": self.stop_publish_sec,
-            "detection_timeout_sec": self.detection_timeout_sec,
             "camera_info_timeout_sec": self.camera_info_timeout_sec,
             "odom_timeout_sec": self.odom_timeout_sec,
             "source_stamp_timeout_sec": self.source_stamp_timeout_sec,
@@ -751,6 +666,7 @@ class FodVisualServoNode:
             "wheel_angle_timeout_sec": self.wheel_angle_timeout_sec,
             "chassis_status_timeout_sec": self.chassis_status_timeout_sec,
             "raw_can_timeout_sec": self.raw_can_timeout_sec,
+            "raw_can_query_interval_sec": self.raw_can_query_interval_sec,
             "graph_check_interval_sec": self.graph_check_interval_sec,
             "min_acquire_anchor_v_fraction": self.min_acquire_anchor_v_fraction,
             "max_acquire_anchor_v_fraction": self.max_acquire_anchor_v_fraction,
@@ -761,27 +677,11 @@ class FodVisualServoNode:
             ),
             "association_min_area_ratio": self.association_config.min_area_ratio,
             "association_max_area_ratio": self.association_config.max_area_ratio,
-            "duplicate_detection_min_iou": (
-                self.association_config.duplicate_min_iou
-            ),
-            "duplicate_detection_max_anchor_distance_ratio": (
-                self.association_config.duplicate_max_anchor_distance_ratio
-            ),
-            "duplicate_detection_max_depth_delta_m": (
-                self.association_config.duplicate_max_depth_delta_m
-            ),
-            "bottom_fraction": self.machine_config.bottom_fraction,
-            "bottom_center_tolerance_fraction": (
-                self.machine_config.bottom_center_tolerance_fraction
-            ),
-            "min_approach_distance_m": self.machine_config.min_approach_distance_m,
-            "min_vertical_progress_fraction": (
-                self.machine_config.min_vertical_progress_fraction
-            ),
-            "loss_confirm_min_sec": self.machine_config.loss_confirm_min_sec,
+            "tracking_loss_grace_sec": self.machine_config.tracking_loss_grace_sec,
             "pixel_filter_alpha": self.machine_config.filter_alpha,
             "steering_sign": self.steering_sign,
             "curvature_gain": self.curvature_gain,
+            "off_center_steering_gain": self.off_center_steering_gain,
             "horizontal_deadband": self.horizontal_deadband,
             "max_steering_angle_deg": self.max_steering_angle_deg,
             "max_runtime_horizontal_error": self.max_runtime_horizontal_error,
@@ -800,11 +700,6 @@ class FodVisualServoNode:
             "approach_progress_step_m": self.approach_progress_step_m,
             "max_measured_speed_mps": self.max_measured_speed_mps,
             "max_pose_step_m": self.max_pose_step_m,
-            "settle_wheel_angle_deg": self.settle_wheel_angle_deg,
-            "settle_speed_mps": self.settle_speed_mps,
-            "settle_confirm_sec": self.settle_confirm_sec,
-            "settle_timeout_sec": self.settle_timeout_sec,
-            "preblind_max_displacement_m": self.preblind_max_displacement_m,
             "blind_speed_mps": self.blind_speed_mps,
             "blind_distance_m": self.blind_distance_m,
             "blind_hard_distance_m": self.blind_hard_distance_m,
@@ -812,8 +707,6 @@ class FodVisualServoNode:
             "blind_no_motion_timeout_sec": self.blind_no_motion_timeout_sec,
             "blind_no_progress_timeout_sec": self.blind_no_progress_timeout_sec,
             "blind_progress_step_m": self.blind_progress_step_m,
-            "blind_max_heading_change_deg": self.blind_max_heading_change_deg,
-            "blind_max_lateral_deviation_m": self.blind_max_lateral_deviation_m,
             "final_stop_confirm_sec": self.final_stop_confirm_sec,
             "final_stop_speed_mps": self.final_stop_speed_mps,
             "final_stop_max_drift_m": self.final_stop_max_drift_m,
@@ -833,6 +726,7 @@ class FodVisualServoNode:
             "chassis_status_topic": self.chassis_status_topic,
             "control_timeout_topic": self.control_timeout_topic,
             "canbus_topic": self.canbus_topic,
+            "canbus_service": self.canbus_service,
             "chassis_parameter_service": self.chassis_parameter_service,
             "steer_center_bias_topic": self.steer_center_bias_topic,
             "reset_odom_topic": self.reset_odom_topic,
@@ -862,26 +756,8 @@ class FodVisualServoNode:
             char not in "0123456789abcdef" for char in self.expected_model_sha256
         ):
             raise ValueError("expected_model_sha256 must be exactly 64 hex characters")
-        if not MIN_LOCK_CONFIDENCE <= self.min_confidence <= MAX_LOCK_CONFIDENCE:
-            raise ValueError("min_confidence must be between 0.25 and 0.95")
-        if not 0.30 <= self.min_target_depth_m < self.max_target_depth_m:
-            raise ValueError("target depth range is invalid")
-        if not self.max_target_depth_m <= 15.0:
-            raise ValueError("max_target_depth_m exceeds the configured ZED range")
-        if not 10 <= self.min_depth_sample_count <= 10000:
-            raise ValueError("min_depth_sample_count is invalid")
-        if not 0.05 <= self.min_depth_valid_fraction <= 1.0:
-            raise ValueError("min_depth_valid_fraction is invalid")
-        if not 0.0 <= self.max_depth_mad_m <= 1.0:
-            raise ValueError("max_depth_mad_m is invalid")
-        if not 0.0 < self.max_depth_sync_delta_sec <= 0.20:
-            raise ValueError("max_depth_sync_delta_sec is invalid")
-        if not 0.0 <= self.nearest_depth_hysteresis_m <= 0.50:
-            raise ValueError("nearest_depth_hysteresis_m is invalid")
-        if not 1 <= self.locked_depth_invalid_abort_frames <= 30:
-            raise ValueError(
-                "locked_depth_invalid_abort_frames must be between 1 and 30"
-            )
+        if not 0.10 <= self.min_confidence <= 0.95:
+            raise ValueError("min_confidence must be between 0.10 and 0.95")
         if abs(self.target_u_offset_px) > 0.15 * self.expected_image_width:
             raise ValueError("target_u_offset_px exceeds the conservative calibration range")
         if not 5.0 <= self.precheck_timeout_sec <= 60.0:
@@ -894,15 +770,10 @@ class FodVisualServoNode:
             raise ValueError("control_rate_hz must be between 10 and 50")
         if not 0.5 <= self.status_rate_hz <= 10.0:
             raise ValueError("status_rate_hz must be between 0.5 and 10")
-        if not 0.15 <= self.command_lease_sec <= 0.35:
-            raise ValueError("command_lease_sec must be between 0.15 and 0.35")
-        if self.command_lease_sec <= 2.0 / self.control_rate_hz:
-            raise ValueError("command lease must exceed two control periods")
         if not 0.5 <= self.stop_publish_sec <= 3.0:
             raise ValueError("stop_publish_sec must be between 0.5 and 3")
 
         for name, value, low, high in (
-            ("detection_timeout_sec", self.detection_timeout_sec, 0.15, 0.60),
             ("camera_info_timeout_sec", self.camera_info_timeout_sec, 0.20, 1.50),
             ("odom_timeout_sec", self.odom_timeout_sec, 0.20, 1.00),
             ("source_stamp_timeout_sec", self.source_stamp_timeout_sec, 0.30, 2.00),
@@ -914,15 +785,23 @@ class FodVisualServoNode:
             ),
             ("wheel_angle_timeout_sec", self.wheel_angle_timeout_sec, 0.20, 1.00),
             ("chassis_status_timeout_sec", self.chassis_status_timeout_sec, 1.00, 5.00),
-            ("raw_can_timeout_sec", self.raw_can_timeout_sec, 1.00, 10.00),
+            ("raw_can_timeout_sec", self.raw_can_timeout_sec, 1.00, 5.00),
+            ("raw_can_query_interval_sec", self.raw_can_query_interval_sec, 0.10, 0.50),
             ("graph_check_interval_sec", self.graph_check_interval_sec, 0.20, 1.00),
         ):
             if not low <= value <= high:
                 raise ValueError("%s must be between %.2f and %.2f" % (name, low, high))
+        minimum_raw_can_timeout = (
+            2.0 * len(RAW_QUERY_ORDER) * self.raw_can_query_interval_sec
+        )
+        if self.raw_can_timeout_sec < minimum_raw_can_timeout:
+            raise ValueError(
+                "raw CAN timeout must cover at least two complete query rounds"
+            )
 
-        if not 0.05 <= self.min_acquire_anchor_v_fraction < 0.70:
+        if not 0.0 <= self.min_acquire_anchor_v_fraction < 0.70:
             raise ValueError("min acquisition vertical fraction is invalid")
-        if not 0.50 <= self.max_acquire_anchor_v_fraction <= 0.85:
+        if not 0.50 <= self.max_acquire_anchor_v_fraction <= 1.0:
             raise ValueError("max acquisition vertical fraction is invalid")
         if self.min_acquire_anchor_v_fraction >= self.max_acquire_anchor_v_fraction:
             raise ValueError("acquisition vertical range is empty")
@@ -938,36 +817,6 @@ class FodVisualServoNode:
             raise ValueError("association minimum area ratio is invalid")
         if not 1.0 < self.association_config.max_area_ratio <= 5.0:
             raise ValueError("association maximum area ratio is invalid")
-        if not 0.60 <= self.association_config.duplicate_min_iou <= 0.95:
-            raise ValueError("duplicate detection IoU gate is invalid")
-        if not (
-            0.001
-            <= self.association_config.duplicate_max_anchor_distance_ratio
-            <= 0.05
-        ):
-            raise ValueError("duplicate detection anchor distance is invalid")
-        if not 0.02 <= self.association_config.duplicate_max_depth_delta_m <= 0.50:
-            raise ValueError("duplicate detection depth delta is invalid")
-        if not 0.80 <= self.machine_config.bottom_fraction <= 0.96:
-            raise ValueError("bottom_fraction must be between 0.80 and 0.96")
-        if not 0.02 <= self.machine_config.bottom_center_tolerance_fraction <= 0.10:
-            raise ValueError("bottom center tolerance is invalid")
-        if not 3 <= self.machine_config.bottom_confirm_frames <= 20:
-            raise ValueError("bottom_confirm_frames must be between 3 and 20")
-        if not 0.05 <= self.machine_config.min_approach_distance_m <= 0.50:
-            raise ValueError("minimum approach distance is invalid")
-        if not 0.02 <= self.machine_config.min_vertical_progress_fraction <= 0.25:
-            raise ValueError("minimum vertical progress is invalid")
-        if not 3 <= self.machine_config.loss_confirm_frames <= 15:
-            raise ValueError("loss_confirm_frames must be between 3 and 15")
-        if not 0.10 <= self.machine_config.loss_confirm_min_sec <= 1.0:
-            raise ValueError("loss_confirm_min_sec is invalid")
-        if not 0 <= self.machine_config.early_loss_grace_frames <= 30:
-            raise ValueError("early_loss_grace_frames must be between 0 and 30")
-        if not 3 <= self.machine_config.early_loss_max_frames <= 100:
-            raise ValueError("early_loss_max_frames must be between 3 and 100")
-        if self.machine_config.early_loss_grace_frames >= self.machine_config.early_loss_max_frames:
-            raise ValueError("early loss grace must be below the loss fault threshold")
         if not 0.05 <= self.machine_config.filter_alpha <= 1.0:
             raise ValueError("pixel_filter_alpha is invalid")
 
@@ -975,6 +824,8 @@ class FodVisualServoNode:
             raise ValueError("steering_sign must be exactly -1.0 or +1.0")
         if not 0.05 <= self.curvature_gain <= 2.0:
             raise ValueError("curvature_gain is invalid")
+        if self.off_center_steering_gain < 1.0:
+            raise ValueError("off_center_steering_gain must be at least 1.0")
         if not 0.0 <= self.horizontal_deadband <= 0.10:
             raise ValueError("horizontal_deadband is invalid")
         if not 2.0 <= self.max_steering_angle_deg <= MAX_STEERING_ANGLE_DEG:
@@ -988,7 +839,7 @@ class FodVisualServoNode:
         if not 0.02 <= self.near_speed_mps <= self.far_speed_mps:
             raise ValueError("near_speed_mps must be positive and no greater than far speed")
         if self.far_speed_mps > MAX_COMMAND_SPEED_MPS:
-            raise ValueError("far_speed_mps exceeds the 0.20 m/s hard limit")
+            raise ValueError("far_speed_mps exceeds the 0.60 m/s hard limit")
         if not 0.40 <= self.slow_start_fraction < self.near_start_fraction <= 0.90:
             raise ValueError("approach vertical speed thresholds are invalid")
         if not 0.15 <= self.lateral_slowdown_error <= 1.0:
@@ -1009,29 +860,19 @@ class FodVisualServoNode:
             raise ValueError("approach no-progress timeout is invalid")
         if not 0.005 <= self.approach_progress_step_m <= 0.10:
             raise ValueError("approach progress step is invalid")
-        if not self.far_speed_mps <= self.max_measured_speed_mps <= 0.50:
+        if not self.far_speed_mps <= self.max_measured_speed_mps <= 1.0:
             raise ValueError("max measured speed is invalid")
         if not 0.02 <= self.max_pose_step_m <= 0.10:
             raise ValueError("max pose step is invalid")
 
-        if not 0.5 <= self.settle_wheel_angle_deg <= 3.0:
-            raise ValueError("settle wheel angle is invalid")
-        if not 0.01 <= self.settle_speed_mps <= 0.05:
-            raise ValueError("settle speed is invalid")
-        if not 0.20 <= self.settle_confirm_sec <= 1.0:
-            raise ValueError("settle confirmation duration is invalid")
-        if not 1.0 <= self.settle_timeout_sec <= 8.0:
-            raise ValueError("settle timeout is invalid")
-        if not 0.02 <= self.preblind_max_displacement_m <= 0.15:
-            raise ValueError("preblind displacement limit is invalid")
         if not 0.03 <= self.blind_speed_mps <= MAX_COMMAND_SPEED_MPS:
-            raise ValueError("blind_speed_mps must be between 0.03 and 0.20")
+            raise ValueError("blind_speed_mps must be between 0.03 and 0.60")
         if not 0.05 <= self.blind_distance_m <= MAX_BLIND_DISTANCE_M:
-            raise ValueError("blind_distance_m exceeds the 0.50 m hard target limit")
+            raise ValueError("blind_distance_m exceeds the 0.80 m target limit")
         if not self.blind_distance_m <= self.blind_hard_distance_m:
             raise ValueError("blind hard distance must not be below the target distance")
         if self.blind_hard_distance_m > MAX_BLIND_HARD_DISTANCE_M:
-            raise ValueError("blind hard distance exceeds the 0.55 m absolute limit")
+            raise ValueError("blind commanded advance exceeds the 0.90 m limit")
         if not 3.0 <= self.blind_timeout_sec <= 20.0:
             raise ValueError("blind timeout is invalid")
         if not 0.5 <= self.blind_no_motion_timeout_sec <= 5.0:
@@ -1040,22 +881,19 @@ class FodVisualServoNode:
             raise ValueError("blind no-progress timeout is invalid")
         if not 0.005 <= self.blind_progress_step_m <= 0.05:
             raise ValueError("blind progress step is invalid")
-        if not 1.0 <= self.blind_max_heading_change_deg <= 8.0:
-            raise ValueError("blind heading limit is invalid")
-        if not 0.03 <= self.blind_max_lateral_deviation_m <= 0.20:
-            raise ValueError("blind lateral limit is invalid")
         if not 0.20 <= self.final_stop_confirm_sec <= 1.50:
             raise ValueError("final stop confirmation duration is invalid")
         if not 0.005 <= self.final_stop_speed_mps <= 0.02:
             raise ValueError("final stop speed threshold is invalid")
-        if self.final_stop_speed_mps >= self.settle_speed_mps:
-            raise ValueError("final stop speed threshold must be below settle speed")
         if not 0.002 <= self.final_stop_max_drift_m <= 0.01:
             raise ValueError("final stop drift limit is invalid")
         if not 1.0 <= self.final_stop_timeout_sec <= 8.0:
             raise ValueError("final stop timeout is invalid")
 
-    def _detection_cb(self, msg):
+    def _airport_frame_cb(self, frame):
+        self._detection_cb(frame.raw, tuple(frame.rejected_track_ids))
+
+    def _detection_cb(self, msg, rejected_track_ids=()):
         receipt = time.monotonic()
         errors = []
         stamp_sec = float(msg.header.stamp.to_sec())
@@ -1083,35 +921,8 @@ class FodVisualServoNode:
         if str(msg.model_task).strip().lower() not in ("detect", "segment"):
             errors.append("unsupported detector model task %r" % msg.model_task)
 
-        depth_frame_trusted = bool(msg.depth_synchronized)
-        if depth_frame_trusted:
-            depth_stamp_sec = float(msg.depth_header.stamp.to_sec())
-            depth_delta_sec = float(msg.depth_sync_delta_sec)
-            measured_delta_sec = abs(depth_stamp_sec - stamp_sec)
-            if not math.isfinite(depth_stamp_sec) or depth_stamp_sec <= 0.0:
-                errors.append("synchronized depth source stamp is invalid")
-                depth_frame_trusted = False
-            if msg.depth_header.frame_id != msg.header.frame_id:
-                errors.append("registered depth frame does not match the RGB frame")
-                depth_frame_trusted = False
-            if (
-                not math.isfinite(depth_delta_sec)
-                or depth_delta_sec < 0.0
-                or depth_delta_sec > self.max_depth_sync_delta_sec
-            ):
-                errors.append("registered depth synchronization delta is invalid")
-                depth_frame_trusted = False
-            elif (
-                math.isfinite(measured_delta_sec)
-                and abs(measured_delta_sec - depth_delta_sec) > 0.002
-            ):
-                errors.append("registered depth synchronization metadata is inconsistent")
-                depth_frame_trusted = False
-
         observations = []
         candidates = []
-        depth_rejected = []
-        depth_rejections = []
         for index, item in enumerate(msg.detections):
             detection = PixelDetection(
                 class_id=int(item.class_id),
@@ -1123,41 +934,29 @@ class FodVisualServoNode:
                 height=float(item.bbox.height),
                 anchor_u=float(item.anchor_px.x),
                 anchor_v=float(item.anchor_px.y),
+                track_id=int(item.track_id),
                 depth_valid=bool(item.depth_valid),
                 depth_m=float(item.depth_m),
-                depth_mad_m=float(item.depth_mad_m),
-                depth_sample_count=int(item.depth_sample_count),
-                depth_valid_fraction=float(item.depth_valid_fraction),
+                range_m=float(item.range_m),
             )
+            if not recovery_depth_allowed(detection):
+                # A known far object is not a stereo hole: do not turn it
+                # into a pixel-only tracking observation below.
+                continue
+            if detection.depth_valid and (
+                not all(math.isfinite(v) and v > 0 for v in (detection.depth_m, detection.range_m))
+            ):
+                # Stereo holes do not erase a valid pixel of the locked object.
+                detection = replace(detection, depth_valid=False, depth_m=0.0, range_m=0.0)
             try:
                 validate_detection(detection, width, height)
             except ValueError as exc:
-                errors.append("detection[%d] is invalid: %s" % (index, exc))
+                rospy.logwarn_throttle(2.0, "Ignoring malformed FOD observation: %s", exc)
                 continue
             if detection.class_name in self.allowed_class_names:
                 observations.append(detection)
                 if detection.confidence >= self.min_confidence:
-                    rejection = ""
-                    if self.require_depth_for_acquisition:
-                        if not depth_frame_trusted:
-                            rejection = "registered RGB/depth frame is not synchronized"
-                        else:
-                            rejection = depth_rejection_reason(
-                                detection,
-                                self.min_target_depth_m,
-                                self.max_target_depth_m,
-                                self.min_depth_sample_count,
-                                self.min_depth_valid_fraction,
-                                self.max_depth_mad_m,
-                            )
-                    if rejection:
-                        depth_rejected.append(detection)
-                        depth_rejections.append(
-                            "detection[%d] %s: %s"
-                            % (index, detection.class_name, rejection)
-                        )
-                    else:
-                        candidates.append(detection)
+                    candidates.append(detection)
 
         with self.sensor_lock:
             if (
@@ -1166,10 +965,9 @@ class FodVisualServoNode:
                 and self.last_detection_stamp is not None
                 and stamp_sec <= self.last_detection_stamp
             ):
-                errors.append(
-                    "detection source stamp did not increase (%.9f <= %.9f)"
-                    % (stamp_sec, self.last_detection_stamp)
-                )
+                # Old transport frames are not new visual evidence. Keep the
+                # last fresh frame and let its normal freshness timeout apply.
+                return
             if math.isfinite(stamp_sec) and stamp_sec > 0.0:
                 self.last_detection_stamp = max(
                     stamp_sec,
@@ -1186,13 +984,14 @@ class FodVisualServoNode:
                 height=height,
                 observations=tuple(observations),
                 candidates=tuple(candidates),
-                depth_rejected=tuple(depth_rejected),
-                depth_rejections=tuple(depth_rejections),
                 error="; ".join(errors),
+                rejected_track_ids=rejected_track_ids,
             )
             if len(self.detection_queue) == self.detection_queue.maxlen:
                 self.detection_queue_overflow = True
             self.detection_queue.append(frame)
+            if not frame.error:
+                self.pickup_frames.append(frame)
             self.latest_detection = frame
 
     def _camera_cb(self, msg):
@@ -1229,6 +1028,7 @@ class FodVisualServoNode:
             cx=cx,
             frame_id=msg.header.frame_id,
             error="; ".join(errors),
+            projection=tuple(msg.P),
         )
         with self.sensor_lock:
             if state.error:
@@ -1295,8 +1095,6 @@ class FodVisualServoNode:
                 frame_id=msg.header.frame_id,
                 child_frame_id=msg.child_frame_id,
             )
-            if abs(state.linear_x) > self.settle_speed_mps:
-                self.last_unstopped_odom_sequence = state.sequence
             if abs(state.linear_x) > self.final_stop_speed_mps:
                 self.last_final_unstopped_odom_sequence = state.sequence
             self.latest_odom = state
@@ -1314,8 +1112,6 @@ class FodVisualServoNode:
                 self.latest_wheel_angle = value
                 self.latest_wheel_angle_monotonic = receipt
                 self.wheel_sequence += 1
-                if abs(math.degrees(value)) > self.settle_wheel_angle_deg:
-                    self.last_uncentered_wheel_sequence = self.wheel_sequence
                 self.invalid_wheel_reason = ""
             else:
                 self.invalid_wheel_generation += 1
@@ -1416,6 +1212,9 @@ class FodVisualServoNode:
     def _format_nodes(nodes):
         return ", ".join(sorted(nodes)) if nodes else "none"
 
+    def _vision_required(self):
+        return self.phase not in (BLIND_ADVANCE, FINAL_STOP, COMPLETE)
+
     def _check_graph(self, force=False):
         now = time.monotonic()
         if not force and now - self.last_graph_check_monotonic < self.graph_check_interval_sec:
@@ -1427,11 +1226,17 @@ class FodVisualServoNode:
 
         publishers, subscribers, services = self.master.getSystemState()
         expected_publishers = [
-            (self.detections_topic, self.expected_detector_node),
-            (self.camera_info_topic, self.expected_camera_node),
             (self.odom_topic, self.expected_driver_node),
             (self.wheel_angle_topic, self.expected_driver_node),
         ]
+        if self._vision_required():
+            expected_publishers.append((self.camera_info_topic, self.expected_camera_node))
+            # A detector disconnect is also a stream interruption. It must
+            # not reintroduce the removed timeout via publisher existence.
+            detector_nodes = self._topic_nodes(publishers, self.detections_topic)
+            if detector_nodes - {self.expected_detector_node}:
+                raise ControllerAbort("unexpected detection publisher: %s"
+                                      % self._format_nodes(detector_nodes))
         if not self.external_estop_override:
             expected_publishers.extend(
                 (
@@ -1479,6 +1284,17 @@ class FodVisualServoNode:
                 "publishers) to exit" % details
             )
 
+        if not self.external_estop_override:
+            canbus_services = self._topic_nodes(services, self.canbus_service)
+            if canbus_services != {self.expected_canbus_node}:
+                raise ControllerAbort(
+                    "%s provider must be exactly %s; current: %s"
+                    % (
+                        self.canbus_service,
+                        self.expected_canbus_node,
+                        self._format_nodes(canbus_services),
+                    )
+                )
         parameter_services = self._topic_nodes(
             services, self.chassis_parameter_service
         )
@@ -1518,13 +1334,32 @@ class FodVisualServoNode:
             )
         self.last_graph_check_monotonic = now
 
-    def _check_raw_can(self):
+    def _query_and_check_raw_can(self):
         if self.external_estop_override:
             return
 
-        # The NVIDIA M2 driver is the sole periodic-query owner.  This J6M
-        # controller only observes /canbus_msg, so enabling visual control
-        # cannot increase the VCU request rate or starve either query stream.
+        now = time.monotonic()
+        if now - self.last_raw_query_monotonic >= self.raw_can_query_interval_sec:
+            # The serial bridge writes every request in one service call
+            # back-to-back.  The VCU can drop replies when all four safety
+            # queries arrive as a burst, so send one query per interval and
+            # rotate through the complete safety set.  Unsafe replies are
+            # still latched immediately by _raw_canbus_cb.
+            msg_type = RAW_QUERY_ORDER[self.raw_can_query_index]
+            request = CanBusMessage()
+            request.node_type = VCU_NODE_TYPE
+            request.node_seq = VCU_NODE_ID
+            request.msg_type = msg_type
+            request.payload = []
+            try:
+                self.canbus_proxy([request])
+            except (rospy.ROSException, rospy.ServiceException) as exc:
+                raise ControllerAbort("raw CAN emergency query failed: %s" % exc)
+            self.raw_can_query_index = (
+                self.raw_can_query_index + 1
+            ) % len(RAW_QUERY_ORDER)
+            self.last_raw_query_monotonic = now
+
         with self.sensor_lock:
             statuses = dict(self.raw_can_status)
             fault_generation = self.raw_can_fault_generation
@@ -1599,17 +1434,17 @@ class FodVisualServoNode:
         return TerminalSensorFence(
             odom_sequence=self.odom_sequence,
             wheel_sequence=self.wheel_sequence,
-            detection_sequence=self.detection_sequence,
-            invalid_camera_generation=self.invalid_camera_generation,
+            detection_sequence=0,
+            invalid_camera_generation=0,
             invalid_odom_generation=self.invalid_odom_generation,
             invalid_wheel_generation=self.invalid_wheel_generation,
             chassis_fault_generation=self.chassis_fault_generation,
             raw_can_fault_generation=self.raw_can_fault_generation,
             m2_bypass_event_generation=self.m2_bypass_event_generation,
             control_timeout_seen=self.control_timeout_seen,
-            detection_queue_size=len(self.detection_queue),
+            detection_queue_size=0,
             odom_queue_size=len(self.odom_queue),
-            detection_queue_overflow=self.detection_queue_overflow,
+            detection_queue_overflow=False,
             odom_queue_overflow=self.odom_queue_overflow,
         )
 
@@ -1633,15 +1468,9 @@ class FodVisualServoNode:
         if self.final_stop_started_monotonic is None:
             raise ControllerAbort("terminal commit has no final-stop deadline")
 
-        detection = self.latest_detection
-        camera = self.latest_camera
         odom = self.latest_odom
         wheel_angle = self.latest_wheel_angle
         wheel_receipt = self.latest_wheel_angle_monotonic
-        if detection is None or detection.error:
-            raise ControllerAbort("terminal commit lacks valid detections")
-        if camera is None or camera.error:
-            raise ControllerAbort("terminal commit lacks valid CameraInfo")
         if odom is None:
             raise ControllerAbort("terminal commit lacks valid odometry")
         if wheel_angle is None or wheel_receipt is None or not math.isfinite(
@@ -1650,8 +1479,6 @@ class FodVisualServoNode:
             raise ControllerAbort("terminal commit lacks valid wheel feedback")
 
         receipt_limits = [
-            (detection.receipt_monotonic, self.detection_timeout_sec),
-            (camera.receipt_monotonic, self.camera_info_timeout_sec),
             (odom.receipt_monotonic, self.odom_timeout_sec),
             (wheel_receipt, self.wheel_angle_timeout_sec),
         ]
@@ -1696,11 +1523,7 @@ class FodVisualServoNode:
             now_monotonic=now_monotonic,
             now_source_time=now_source_time,
             receipt_limits=receipt_limits,
-            source_stamps=(
-                detection.stamp_sec,
-                camera.stamp_sec,
-                odom.stamp_sec,
-            ),
+            source_stamps=(odom.stamp_sec,),
             source_timeout=self.source_stamp_timeout_sec,
             absolute_deadlines=(
                 self.mode_deadline_monotonic,
@@ -1762,43 +1585,41 @@ class FodVisualServoNode:
     def _check_sensor_health(self, require_new_detection=False, ignore_control_timeout=False):
         now = time.monotonic()
         snapshot = self._sensor_snapshot()
-        detection = snapshot["detection"]
-        if detection is None:
-            raise ControllerAbort("no detection messages have been received")
-        if detection.error:
-            raise ControllerAbort("invalid detection stream: %s" % detection.error)
-        detection_age = now - detection.receipt_monotonic
-        if detection_age > self.detection_timeout_sec:
-            raise ControllerAbort(
-                "%s receipt timeout %.3fs" % (self.detections_topic, detection_age)
-            )
-        self._source_age_check("detections", detection.stamp_sec)
-        if require_new_detection and detection.sequence <= self.session_detection_floor:
-            raise ControllerAbort("waiting for a new detection frame after enable")
-        if snapshot["detection_overflow"]:
-            raise ControllerAbort("detection processing queue overflowed")
         if snapshot["odom_overflow"]:
             raise ControllerAbort("odometry processing queue overflowed")
+        if self._vision_required():
+            detection = snapshot["detection"]
+            if detection is None:
+                raise ControllerAbort("no detection messages have been received")
+            if detection.error:
+                raise ControllerAbort("invalid detection stream: %s" % detection.error)
+            # Detection interruptions have no age-based abort. Keep the last
+            # locked observation until a new real frame arrives; silence is
+            # not synthesized into an empty frame or a new recovery trigger.
+            if require_new_detection and detection.sequence <= self.session_detection_floor:
+                raise ControllerAbort("waiting for a new detection frame after enable")
+            if snapshot["detection_overflow"]:
+                raise ControllerAbort("detection processing queue overflowed")
 
-        camera = snapshot["camera"]
-        if camera is None:
-            raise ControllerAbort("no CameraInfo has been received")
-        if camera.error:
-            raise ControllerAbort("invalid CameraInfo: %s" % camera.error)
-        if (
-            self.phase != PRECHECK
-            and snapshot["invalid_camera_generation"]
-            > self.session_invalid_camera_generation
-        ):
-            raise ControllerAbort(
-                "an invalid CameraInfo sample was observed during the active session"
-            )
-        camera_age = now - camera.receipt_monotonic
-        if camera_age > self.camera_info_timeout_sec:
-            raise ControllerAbort(
-                "%s receipt timeout %.3fs" % (self.camera_info_topic, camera_age)
-            )
-        self._source_age_check("CameraInfo", camera.stamp_sec)
+            camera = snapshot["camera"]
+            if camera is None:
+                raise ControllerAbort("no CameraInfo has been received")
+            if camera.error:
+                raise ControllerAbort("invalid CameraInfo: %s" % camera.error)
+            if (
+                self.phase != PRECHECK
+                and snapshot["invalid_camera_generation"]
+                > self.session_invalid_camera_generation
+            ):
+                raise ControllerAbort(
+                    "an invalid CameraInfo sample was observed during the active session"
+                )
+            camera_age = now - camera.receipt_monotonic
+            if camera_age > self.camera_info_timeout_sec:
+                raise ControllerAbort(
+                    "%s receipt timeout %.3fs" % (self.camera_info_topic, camera_age)
+                )
+            self._source_age_check("CameraInfo", camera.stamp_sec)
 
         odom = snapshot["odom"]
         if odom is None:
@@ -1829,7 +1650,11 @@ class FodVisualServoNode:
                 "measured speed %.3f m/s exceeds %.3f m/s"
                 % (odom.linear_x, self.max_measured_speed_mps)
             )
-        if odom.linear_x < -0.03:
+        # At FINAL_STOP zero is already commanded. The M2 can briefly rebound
+        # while braking (field trace: -0.056 m/s, 0.0188 m rollback). Judge that
+        # phase by the existing 0.02 m rollback bound and fresh stationary
+        # confirmation, rather than aborting on a signed velocity sample alone.
+        if self.phase != FINAL_STOP and odom.linear_x < -0.03:
             raise ControllerAbort("unexpected reverse motion %.3f m/s" % odom.linear_x)
 
         wheel_angle = snapshot["wheel_angle"]
@@ -1916,7 +1741,7 @@ class FodVisualServoNode:
         if rospy.is_shutdown():
             raise ControllerAbort("ROS is shutting down")
         self._check_graph(force=force_graph)
-        self._check_raw_can()
+        self._query_and_check_raw_can()
         self._check_sensor_health(
             require_new_detection=require_new_detection,
             ignore_control_timeout=ignore_control_timeout,
@@ -1961,8 +1786,34 @@ class FodVisualServoNode:
         with self.command_lock:
             self.motion_lease.stop()
             self.last_command_update_monotonic = time.monotonic()
+            # At 0.6 m/s another publisher period adds 3 cm. Send this stop
+            # immediately under the same lock as every positive publication.
+            self.cmd_pub.publish(Twist())
+
+    def _pickup_curvature(self, requested, previous, odom, now):
+        turn = self.edge_turn
+        if (self.phase == APPROACH and self.target_visible and self.last_locked_frame is not None
+                and self.target_lateral_m is not None):
+            target = self.machine.locked
+            raw_error = horizontal_error(target.anchor_u, self.target_u_px, self.expected_image_width)
+            # Empty frames and repeated control ticks cannot renew the last sighting.
+            valid_until = (self.last_locked_frame.receipt_monotonic
+                           + self.machine_config.recovery_loss_grace_sec + 0.30)
+            turn.observe(self.horizontal_error_value, raw_error, self.target_lateral_m,
+                         requested, previous, valid_until)
+        was_armed = turn.state == "armed"
+        result = turn.apply(requested, previous, (odom.x, odom.y) if odom is not None else None, now)
+        if was_armed and turn.state == "carrying":
+            if self.group_pickup_key:
+                self.last_carried_pickup_key = self.group_pickup_key
+            rospy.loginfo("FOD 边缘目标短距离带舵 track_id=%s 曲率=%.3f/m 最多=%.2fm",
+                          self.machine.locked.track_id, turn.curvature, turn.DISTANCE_M)
+        return result
 
     def _set_motion(self, target_speed, target_curvature):
+        if self._is_remote_paused():
+            self._hard_stop()
+            return
         if self.operator_disable_requested.is_set():
             raise ControllerAbort("operator disable request inhibits motion")
         if self.mode_deadline_monotonic is None:
@@ -1974,6 +1825,8 @@ class FodVisualServoNode:
         if self.max_curvature is None or abs(target_curvature) > self.max_curvature + 1e-9:
             raise ControllerAbort("computed curvature is outside the steering envelope")
 
+        with self.sensor_lock:
+            odom = self.latest_odom
         with self.command_lock:
             # Take time only after acquiring the publisher's lock.  A timestamp
             # sampled before a lock wait could predate the old lease deadline
@@ -1987,6 +1840,7 @@ class FodVisualServoNode:
             dt = min(0.20, max(1.0 / self.control_rate_hz, now - self.last_command_update_monotonic))
             previous_speed = self.motion_lease.linear_x
             previous_curvature = self.motion_lease.curvature
+            target_curvature = self._pickup_curvature(target_curvature, previous_curvature, odom, now)
             speed_step = self.max_linear_acceleration_mps2 * dt
             curvature_step = self.max_curvature_rate_per_sec * dt
             speed = max(
@@ -1997,6 +1851,8 @@ class FodVisualServoNode:
                 previous_curvature - curvature_step,
                 min(previous_curvature + curvature_step, target_curvature),
             )
+            if self.phase == BLIND_ADVANCE:
+                curvature = target_curvature
             speed = min(speed, MAX_COMMAND_SPEED_MPS)
             curvature = max(-self.max_curvature, min(self.max_curvature, curvature))
             try:
@@ -2016,7 +1872,7 @@ class FodVisualServoNode:
         command = Twist()
         try:
             with self.command_lock:
-                if self.operator_disable_requested.is_set():
+                if self.operator_disable_requested.is_set() or self._is_remote_paused():
                     self.motion_lease.stop()
                 linear_x, curvature, expired_reason = self.motion_lease.sample(
                     time.monotonic()
@@ -2027,7 +1883,7 @@ class FodVisualServoNode:
                     expired_reason = self.motion_lease.expired_reason
                     linear_x = 0.0
                     curvature = 0.0
-                if self.operator_disable_requested.is_set():
+                if self.operator_disable_requested.is_set() or self._is_remote_paused():
                     self.motion_lease.stop()
                     linear_x = 0.0
                     curvature = 0.0
@@ -2041,7 +1897,76 @@ class FodVisualServoNode:
         if expired_reason:
             rospy.logerr_throttle(1.0, "%s", expired_reason)
 
+    def _is_remote_paused(self):
+        event = getattr(self, 'remote_pause_requested', None)
+        return event is not None and event.is_set()
+
+    def _set_paused_cb(self, request):
+        # Keep the chosen FOD, measured crossing distance and phase. This is
+        # deliberately different from set_enabled(false), which ends the run.
+        if request.data:
+            self.remote_pause_requested.set()
+            self._hard_stop()
+        with self.run_lock:
+            if request.data:
+                if self.remote_pause_started is None:
+                    self.remote_pause_started = time.monotonic()
+                    self.remote_pause_ros_started = rospy.Time.now().to_sec()
+                    self.last_locked_frame = None
+                    if self._uses_pickup_review() and self.phase == APPROACH:
+                        self.pickup_hold = True
+                        self.pickup_depth = self.pickup_depth_stamp = None
+                    self.edge_turn.cancel()
+            elif self.remote_pause_started is not None:
+                if self.phase in (ABORT, REVIEW_STATE):
+                    return SetBoolResponse(False, '视觉任务已中止，不能用继续命令清除故障')
+                now = time.monotonic()
+                elapsed = now-self.remote_pause_started
+                for attr in ('mode_started_monotonic', 'mode_deadline_monotonic',
+                             'precheck_deadline_monotonic', 'approach_motion_started_monotonic',
+                             'approach_last_progress_monotonic', 'pending_loss_monotonic',
+                             'blind_started_monotonic', 'blind_drive_started_monotonic',
+                             'blind_last_progress_monotonic', 'final_stop_started_monotonic'):
+                    value = getattr(self, attr)
+                    if value is not None:
+                        setattr(self, attr, value+elapsed)
+                if getattr(self, 'pickup_acquire_started', None) is not None:
+                    self.pickup_acquire_started += elapsed
+                self.pickup_rejected_since = None
+                self.pickup_search_start = self.pickup_search_latest = None
+                # Do not alter measured sensor timestamps. Restart only the
+                # pending loss grace and stationary-confirmation windows.
+                if self.machine.loss_started_stamp is not None:
+                    self.machine.loss_started_stamp = rospy.Time.now().to_sec()
+                self.final_stop_good_start_odom_stamp = None
+                self.final_stop_good_start_path_m = None
+                self.remote_pause_started = self.remote_pause_ros_started = None
+                self.remote_pause_requested.clear()
+            else:
+                self.remote_pause_requested.clear()
+            self._publish_status(force=True)
+        return SetBoolResponse(True, '视觉任务已暂停并保留进度' if request.data else '继续原视觉任务')
+
+    def _configure_recovery_profile(self):
+        self._clear_pickup_evidence()
+        self.group_profile = bool(rospy.get_param('~group_profile', False))
+        self.group_pickup_key = rospy.get_param('~group_pickup_key', '') if self.group_profile else ''
+        self.blind_distance_m, self.blind_hard_distance_m = (
+            (GROUP_BLIND_DISTANCE_M, GROUP_BLIND_HARD_DISTANCE_M)
+            if self.group_profile else self.normal_blind_distances)
+        self.preferred_track_id = int(rospy.get_param("~preferred_track_id", 0))
+        preferred = rospy.get_param("~preferred_target", {})
+        self.preferred_target = PixelDetection(**preferred) if preferred else None
+        self.recovery_reference_goal = rospy.get_param("~recovery_reference_goal", {}) or None
+        self.gps_handoff_on_approach_limit = bool(rospy.get_param("~gps_handoff_on_approach_limit", False))
+        config = self.machine_config
+        if self.group_profile and self.recovery_reference_goal:
+            config = replace(config, acquire_frames=1)
+        self.machine = TargetPhaseMachine(config, self.association_config)
+
     def _set_enabled_cb(self, request):
+        if request.data and self._is_remote_paused():
+            return SetBoolResponse(False, '远端暂停中，请先继续当前任务')
         if not request.data:
             # Set this before taking either lock.  Both the control path and
             # command publisher consult it, so an in-flight control tick can
@@ -2049,9 +1974,11 @@ class FodVisualServoNode:
             self.operator_disable_requested.set()
             self._hard_stop()
             with self.run_lock:
+                detail = self.pickup_hint if self.phase == REVIEW_STATE else ''
                 self._reset_session(DISABLED, "motion disabled by operator")
                 self._publish_status(force=True)
-            return SetBoolResponse(success=True, message="visual servo disabled; cmd_vel is zero")
+            return SetBoolResponse(success=True, message=(
+                '现场复核：' + detail if detail else "visual servo disabled; cmd_vel is zero"))
 
         if not self.allow_motion:
             return SetBoolResponse(
@@ -2074,6 +2001,7 @@ class FodVisualServoNode:
             now = time.monotonic()
             with self.sensor_lock:
                 self.session_detection_floor = self.detection_sequence
+                self.session_source_floor = rospy.Time.now().to_sec()
                 self.detection_queue.clear()
                 self.odom_queue.clear()
                 self.detection_queue_overflow = False
@@ -2088,12 +2016,10 @@ class FodVisualServoNode:
                     self.m2_bypass_event_generation
                 )
             with self.command_lock:
-                self.motion_lease = MotionLease(self.command_lease_sec)
+                self.motion_lease = MotionLease()
                 self.last_command_update_monotonic = now
             self.operator_disable_requested.clear()
-            self.machine = TargetPhaseMachine(
-                self.machine_config, self.association_config
-            )
+            self._configure_recovery_profile()
             self.phase = PRECHECK
             if self.external_estop_override:
                 self.reason = (
@@ -2119,28 +2045,44 @@ class FodVisualServoNode:
                 "FOD visual-servo enable requested with external emergency-stop "
                 "override. CAN/VCU safety state is not checked; the vehicle remains "
                 "stopped until visual/odometry/wheel/control-chain prechecks pass and "
-                "one target is stable. Keep the remote stop immediately operable."
+                "a camera target is acquired. Keep the remote stop immediately operable."
             )
         else:
             rospy.logwarn(
                 "FOD visual-servo enable requested. Vehicle remains stopped until all "
-                "prechecks pass and the nearest depth-qualified target is stable. Keep the physical "
+                "prechecks pass and a camera target is acquired. Keep the physical "
                 "emergency stop ready."
             )
         return SetBoolResponse(
             success=True,
             message=(
-                "enable accepted; motion waits for prechecks and one stable depth-selected target "
+                "enable accepted; motion waits for prechecks and a target "
                 "inside the steering capture range"
             ),
         )
 
+    def _clear_pickup_evidence(self):
+        self.pickup_hint = ''
+        self.pickup_score = Assessment()
+        self.pickup_acquire_started = self.pickup_rejected_since = None
+        self.pickup_depth = self.pickup_depth_stamp = None
+        self.pickup_rejection = ''
+        self.pickup_rejections = []
+        self.pickup_precheck_frame = False
+        self.pickup_search_start = self.pickup_search_latest = None
+        self.pickup_hold = False
+
     def _clear_run_metrics(self):
+        self._clear_pickup_evidence()
+        self.steering_source = "pixel"
+        self.target_lateral_m = None
+        self.last_locked_frame = None
+        self.edge_turn = EdgeTurnCarry(used=bool(self.group_pickup_key
+                                                 and self.group_pickup_key == self.last_carried_pickup_key))
         self.target_u_px = None
         self.horizontal_error_value = None
         self.vertical_fraction_value = None
         self.target_visible = False
-        self.locked_depth_invalid_frames = 0
         self.approach_path_m = 0.0
         self.approach_last_odom = None
         self.approach_motion_started_monotonic = None
@@ -2158,26 +2100,16 @@ class FodVisualServoNode:
         self.blind_last_progress_monotonic = None
         self.blind_next_progress_m = self.blind_progress_step_m
         self.blind_max_forward_m = 0.0
-        self.blind_seen_uncentered_wheel_sequence = 0
         self.final_stop_started_monotonic = None
         self.final_stop_last_odom_sequence = 0
-        self.final_stop_last_wheel_sequence = 0
         self.final_stop_seen_unstopped_odom_sequence = 0
-        self.final_stop_seen_uncentered_wheel_sequence = 0
         self.final_stop_good_start_odom_stamp = None
-        self.final_stop_good_start_wheel_receipt = None
         self.final_stop_good_start_path_m = None
-        self.settle_started_monotonic = None
-        self.settle_last_odom_sequence = 0
-        self.settle_last_wheel_sequence = 0
-        self.settle_seen_unstopped_odom_sequence = 0
-        self.settle_seen_uncentered_wheel_sequence = 0
-        self.settle_good_start_odom_stamp = None
-        self.settle_good_start_wheel_receipt = None
 
     def _reset_session(self, phase, reason):
         self.phase = phase
         self.reason = reason
+        self.group_pickup_key = ""
         self.machine = TargetPhaseMachine(
             self.machine_config, self.association_config
         )
@@ -2188,7 +2120,7 @@ class FodVisualServoNode:
         self.max_curvature = None
         self._clear_run_metrics()
         with self.command_lock:
-            self.motion_lease = MotionLease(self.command_lease_sec)
+            self.motion_lease = MotionLease()
             self.last_command_update_monotonic = time.monotonic()
 
     def _transition(self, phase, reason):
@@ -2213,18 +2145,38 @@ class FodVisualServoNode:
                 self._publish_status()
         except ControllerAbort as exc:
             with self.run_lock:
-                if self.phase not in (DISABLED, COMPLETE, ABORT):
+                if (self.operator_disable_requested.is_set()
+                        and str(exc).startswith("operator disable request")):
+                    # A normal GPS handoff can interrupt an in-flight tick.
+                    # Its immediate zero remains in force; report standby,
+                    # rather than briefly labelling the requested stop ABORT.
+                    self._hard_stop()
+                    self._reset_session(DISABLED, "motion disabled by operator")
+                elif self.phase not in (DISABLED, COMPLETE, ABORT, REVIEW_STATE):
                     self._abort_locked(str(exc))
                 self._publish_status(force=True)
         except Exception as exc:
             rospy.logerr_throttle(1.0, "unexpected visual-servo exception: %s", exc)
             with self.run_lock:
-                if self.phase not in (DISABLED, COMPLETE, ABORT):
+                if self.phase not in (DISABLED, COMPLETE, ABORT, REVIEW_STATE):
                     self._abort_locked("unexpected controller exception: %s" % exc)
                 self._publish_status(force=True)
 
     def _control_tick_locked(self):
-        if self.phase in (DISABLED, COMPLETE, ABORT):
+        if self._is_remote_paused():
+            self._hard_stop()
+            # Continue measuring braking travel without progressing the task
+            # or accumulating old camera frames during a long pause.
+            with self.sensor_lock:
+                self.detection_queue.clear()
+            if self.phase in (APPROACH, TRACK_WAIT):
+                self._update_approach_odometry()
+            elif self.phase in (BLIND_ADVANCE, FINAL_STOP) and self.blind_tracker is not None:
+                self._update_blind_odometry()
+            else:
+                self._discard_odom_events()
+            return
+        if self.phase in (DISABLED, COMPLETE, ABORT, REVIEW_STATE, GPS_HANDOFF, SEARCH_STATE):
             self._hard_stop()
             return
 
@@ -2277,30 +2229,36 @@ class FodVisualServoNode:
             self.machine.reset()
             self.last_processed_detection_sequence = detection.sequence
             self.last_processed_odom_sequence = odom.sequence
+            self.pickup_acquire_started = time.monotonic()
             self._transition(
                 ACQUIRE,
-                "prechecks passed; waiting for the nearest stable depth-qualified target inside the steering capture range",
+                "prechecks passed; waiting for a target inside the steering capture range "
+                "(required frames: %d)" % self.machine.config.acquire_frames,
             )
+            self._try_precheck_frame(detection)
             return
 
         self._check_health()
 
-        if self.phase in (APPROACH, REACQUIRE, EDGE_ARMED):
+        if self.phase in (APPROACH, TRACK_WAIT):
             self._update_approach_odometry()
+            if self.phase == GPS_HANDOFF:
+                return
         elif self.phase == ACQUIRE:
             self._discard_odom_events()
 
+        if self._group_stream_interrupted():
+            return
         self._process_detection_events()
+        if self.phase in (GPS_HANDOFF, REVIEW_STATE, SEARCH_STATE):
+            return
 
-        if self.phase in (APPROACH, EDGE_ARMED):
+        if self.phase == APPROACH:
             self._command_visual_approach()
-        elif self.phase in (ACQUIRE, REACQUIRE, LOSS_CONFIRM):
+        elif self.phase in (ACQUIRE, TRACK_WAIT):
             self._hard_stop()
-            if self.phase == LOSS_CONFIRM:
-                self._update_preblind_odometry()
-        elif self.phase == STEER_SETTLE:
-            self._settle_tick()
         elif self.phase == BLIND_ADVANCE:
+            # One crossing from first loss after entry into the recovery area.
             self._blind_advance_tick()
         elif self.phase == FINAL_STOP:
             self._final_stop_tick()
@@ -2351,14 +2309,6 @@ class FodVisualServoNode:
         self.approach_next_progress_m = self.approach_progress_step_m
         self.last_processed_odom_sequence = odom.sequence
 
-    def _pause_approach_watchdog(self):
-        self.approach_motion_started_monotonic = None
-        self.approach_motion_seen = False
-        self.approach_last_progress_monotonic = None
-        self.approach_next_progress_m = (
-            self.approach_path_m + self.approach_progress_step_m
-        )
-
     def _update_approach_odometry(self):
         events = self._take_odom_events()
         if self.approach_last_odom is None:
@@ -2378,10 +2328,15 @@ class FodVisualServoNode:
                     % state.linear_x
                 )
             step = math.hypot(state.x - previous.x, state.y - previous.y)
-            if step > self.max_pose_step_m:
+            source_dt = state.stamp_sec - previous.stamp_sec
+            step_limit = max(
+                self.max_pose_step_m,
+                self.max_measured_speed_mps * max(0.0, source_dt) + 0.010,
+            )
+            if step > step_limit:
                 raise ControllerAbort(
                     "approach odometry jump %.3fm exceeds %.3fm"
-                    % (step, self.max_pose_step_m)
+                    % (step, step_limit)
                 )
             self.approach_path_m += step
             previous = state
@@ -2392,18 +2347,31 @@ class FodVisualServoNode:
                     self.approach_next_progress_m += self.approach_progress_step_m
         self.approach_last_odom = previous
         if self.approach_path_m > self.max_approach_distance_m:
+            if getattr(self, "gps_handoff_on_approach_limit", False):
+                self._hard_stop()
+                self._transition(GPS_HANDOFF, "visual approach distance reached; continue to recorded FOD GPS endpoint")
+                return
             raise ControllerAbort(
-                "target did not reach the bottom gate within %.2fm"
+                "visual approach exceeded %.2fm before target disappearance"
                 % self.max_approach_distance_m
             )
 
+    def _try_precheck_frame(self, frame):
+        # The manager has already confirmed a stop. Use just the last *new*
+        # observation, never the pre-braking seed or an accumulated backlog.
+        if (not getattr(self, 'group_profile', False) or not self.recovery_reference_goal
+                or frame.error or frame.sequence <= self.session_detection_floor
+                or frame.stamp_sec <= self.session_source_floor
+                or frame.receipt_monotonic < self.mode_started_monotonic
+                or not 0 <= time.monotonic() - frame.receipt_monotonic < .35
+                or not 0 <= rospy.Time.now().to_sec() - frame.stamp_sec < .35
+                or self._is_remote_paused() or self.operator_disable_requested.is_set()):
+            return
+        self._process_detection_events((frame,))
+        self.pickup_precheck_frame = self.phase == APPROACH
+
     def _acquisition_candidates(self, frame):
         if not frame.candidates:
-            depth_rejections = tuple(
-                getattr(frame, "depth_rejections", tuple())
-            )
-            if depth_rejections:
-                return tuple(), depth_rejections[0]
             observations = tuple(getattr(frame, "observations", tuple()))
             if observations:
                 best_confidence = max(item.confidence for item in observations)
@@ -2412,41 +2380,23 @@ class FodVisualServoNode:
                     "best target confidence %.3f is below acquisition threshold %.3f"
                     % (best_confidence, self.min_confidence),
                 )
-        candidates = frame.candidates
-        if len(candidates) > 1 and getattr(
-            self, "require_depth_for_acquisition", False
-        ):
-            pending = getattr(getattr(self, "machine", None), "pending", None)
-            candidate = nearest_depth_target(
-                candidates,
-                preferred=pending,
-                preferred_hysteresis_m=self.nearest_depth_hysteresis_m,
-                image_width=frame.width,
-                image_height=frame.height,
-                association=self.association_config,
-            )
-            if candidate is None:
-                return tuple(), "multiple targets are visible but none has valid depth"
-            if pending is not None:
-                pending_matches = matching_detections(
-                    pending,
-                    candidates,
-                    frame.width,
-                    frame.height,
-                    self.association_config,
-                )
-                # The phase machine sees only the depth-selected candidate. If
-                # selection genuinely changes objects, reset its hit counter so
-                # a broad association gate cannot blend two targets into one
-                # six-frame acquisition.
-                if not pending_matches or candidate is not pending_matches[0]:
-                    self.machine.pending = None
-                    self.machine.pending_hits = 0
-            candidates = (candidate,)
-        elif len(candidates) != 1:
-            return candidates, ""
-        candidate = candidates[0]
-        q = candidate.anchor_v / float(frame.height - 1)
+        if self.machine_config.select_nearest_by_depth:
+            # Apply the existing capture geometry to every object before
+            # choosing the nearest one; bystanders do not veto acquisition.
+            limit = self.acquire_max_abs_horizontal_error
+            if self._uses_pickup_review():
+                limit = max(limit, min(.90, getattr(self, 'max_runtime_horizontal_error', limit)))
+            candidates = tuple(d for d in frame.candidates
+                               if self.min_acquire_anchor_v_fraction <=
+                               self.machine_config.vertical_fraction(d.anchor_v, frame.height) <=
+                               self.max_acquire_anchor_v_fraction
+                               and abs(horizontal_error(d.anchor_u, self.target_u_px, frame.width)) <=
+                               limit)
+            return candidates, ("no target inside the steering capture range" if not candidates else "")
+        if len(frame.candidates) != 1:
+            return frame.candidates, ""
+        candidate = frame.candidates[0]
+        q = self.machine_config.vertical_fraction(candidate.anchor_v, frame.height)
         error = horizontal_error(candidate.anchor_u, self.target_u_px, frame.width)
         if not (
             self.min_acquire_anchor_v_fraction
@@ -2468,111 +2418,260 @@ class FodVisualServoNode:
                 "target horizontal error %.3f exceeds steering capture limit %.3f"
                 % (error, self.acquire_max_abs_horizontal_error),
             )
-        return candidates, ""
+        return frame.candidates, ""
 
-    def _candidates_with_locked_depth_grace(self, frame):
-        """Retain one locked target through bounded registered-depth jitter."""
+    def _filter_goal_observations(self, frame):
+        reference = self.recovery_reference_goal
+        if not reference:
+            return frame  # Standalone/indoor recovery has no GPS target.
+        allowed = []
+        with self.sensor_lock:
+            camera = self.latest_camera
+        transform = None
+        has_depth = any(d.depth_valid for d in frame.observations)
+        projection_error = "缺少相机内参"
+        if camera is not None and has_depth:
+            try:
+                transform = self.steering_tf_buffer.lookup_transform(
+                    reference["frame_id"], camera.frame_id,
+                    rospy.Time.from_sec(frame.stamp_sec), rospy.Duration(0.08)).transform
+            except tf2_ros.TransformException as exc:
+                projection_error = f"TF 不可用：{exc}"
+        goal_xy = (reference["x"], reference["y"])
+        goal_errors = []
+        for detection in frame.observations:
+            if not detection.depth_valid:
+                # A stereo hole may continue this already verified target;
+                # it cannot acquire a new target or change its GPS memory.
+                allowed.append(detection)
+            elif transform is not None:
+                t, q = transform.translation, transform.rotation
+                point = depth_point_in_world(detection, camera.projection,
+                                             (t.x,t.y,t.z), (q.x,q.y,q.z,q.w))
+                if point_matches_recovery_goal(point, goal_xy):
+                    allowed.append(detection)
+                else:
+                    goal_errors.append(math.dist(point[:2], goal_xy))
+        if has_depth and not any(d.depth_valid for d in allowed):
+            reason = (f"最近候选距下发点 {min(goal_errors):.3f} 米，超出 {FOD_GOAL_RADIUS_M:g} 米"
+                      if goal_errors else projection_error)
+            rospy.logwarn_throttle(2.0, "FOD 视觉追踪 route_id=%s 未匹配到有效测深框：%s",
+                                   reference.get("route_id"), reason)
+        return replace(frame, observations=tuple(allowed),
+                       candidates=tuple(d for d in frame.candidates if d in allowed))
 
-        candidates = tuple(frame.candidates)
-        if (
-            self.phase == ACQUIRE
-            or not self.require_depth_for_acquisition
-            or self.machine.locked is None
-        ):
-            self.locked_depth_invalid_frames = 0
-            return candidates, ""
+    def _handoff_candidates(self, frame, candidates):
+        preferred_id = getattr(self, "preferred_track_id", 0)
+        group_goal = self.recovery_reference_goal if getattr(self, "group_profile", False) else None
+        if not candidates or (not preferred_id and not group_goal):
+            return candidates
+        if group_goal:
+            candidates = tuple(d for d in candidates if d.track_id > 0 and d.depth_valid)
+        seed = getattr(self, "preferred_target", None)
+        matches = (same_target_observations(seed, candidates) if seed else
+                   tuple(d for d in candidates if preferred_id and d.track_id == preferred_id))
+        if matches or not group_goal:
+            return matches
 
-        valid_matches = matching_detections(
-            self.machine.locked,
-            candidates,
-            frame.width,
-            frame.height,
-            self.association_config,
-        )
-        if valid_matches:
-            self.locked_depth_invalid_frames = 0
-            return candidates, ""
+        # These observations already passed the current GPS goal and capture-area checks.
+        # A different object must also qualify as a fresh pickup outside the vehicle.
+        alternatives = tuple(d for d in candidates if 0 < d.range_m <= FOD_ACQUIRE_MAX_RANGE_M)
+        footprint = group_goal.get("vehicle_footprint")
+        if not alternatives or not footprint:
+            return ()
+        with self.sensor_lock:
+            camera = self.latest_camera
+        if camera is None:
+            return ()
+        try:
+            body = self.steering_tf_buffer.lookup_transform(
+                self.expected_base_frame, camera.frame_id, rospy.Time.from_sec(frame.stamp_sec),
+                rospy.Duration(0.08)).transform
+            outside = tuple(d for d in alternatives if
+                            detection_outside_vehicle(d, camera.projection, body, footprint))
+            if group_goal.get('airpot_main_handoff'):
+                return outside
+            return tuple(d for d in outside if central_box(d, camera.projection)) or outside
+        except (tf2_ros.TransformException, ValueError) as exc:
+            rospy.logwarn_throttle(2.0, "分组相机等待本点新目标：车体坐标换算失败 %s", exc)
+            return ()
 
-        rejected_matches = matching_detections(
-            self.machine.locked,
-            frame.depth_rejected,
-            frame.width,
-            frame.height,
-            self.association_config,
-        )
-        if not rejected_matches:
-            # Only a depth-rejected observation of the same spatial target
-            # contributes to the consecutive counter. A true dropout or an
-            # unrelated rejected object follows the normal loss state machine.
-            self.locked_depth_invalid_frames = 0
-            return candidates, ""
+    def _uses_pickup_review(self):
+        reference = getattr(self, 'recovery_reference_goal', None)
+        return bool(getattr(self, 'group_profile', False) and reference
+                    and not reference.get('airpot_main_handoff'))
 
-        self.locked_depth_invalid_frames += 1
-        rejection_reason = "invalid depth"
-        for rejected, reason in zip(frame.depth_rejected, frame.depth_rejections):
-            if rejected in rejected_matches:
-                rejection_reason = reason
-                break
-        if (
-            self.locked_depth_invalid_frames
-            >= self.locked_depth_invalid_abort_frames
-        ):
-            raise ControllerAbort(
-                "locked target lost motion-grade registered depth for %d "
-                "consecutive frames: %s"
-                % (self.locked_depth_invalid_frames, rejection_reason)
-            )
+    def _group_stream_interrupted(self):
+        # An empty detector frame is a valid observation. A frozen stream is
+        # not a loss event and must not start or extend a blind crossing.
+        if self.phase not in (ACQUIRE, APPROACH) or not self._uses_pickup_review():
+            return False
+        with self.sensor_lock:
+            latest = self.latest_detection
+        if latest is None:
+            return False  # Existing health checks handle an absent camera.
+        src_age = rospy.Time.now().to_sec() - latest.stamp_sec
+        age = max(src_age, time.monotonic() - latest.receipt_monotonic)
+        if src_age < -.10 or age >= (.60 if self.phase == APPROACH else WAIT_ALERT_SEC):
+            self._review_pickup(f'检测消息时间异常，距最新图像 {src_age:.2f} 秒')
+            return True
+        if age >= .35:
+            self._hard_stop()
+            self.pickup_hint = f'检测消息中断 {age:.2f} 秒，停车等待新帧'
+            return True
+        return False
 
-        return (
-            candidates + rejected_matches,
-            "locked target registered depth invalid %d/%d; retaining visual "
-            "lock: %s"
-            % (
-                self.locked_depth_invalid_frames,
-                self.locked_depth_invalid_abort_frames,
-                rejection_reason,
-            ),
-        )
+    def _review_pickup(self, reason):
+        self._hard_stop()
+        self.target_visible = False
+        self.pickup_hint = reason + '，已停止，需现场复核'
+        self._transition(REVIEW_STATE, self.pickup_hint)
+        self._publish_status(force=True)
 
-    def _process_detection_events(self):
-        frames = self._take_detection_events()
-        for frame in frames:
+    def _group_screen(self, frame, candidates):
+        # The history is evidence against movement, never a source of new targets.
+        with self.sensor_lock:
+            camera = self.latest_camera
+            history = tuple(getattr(self, 'pickup_frames', ()))
+            odometry = tuple(getattr(self, 'odom_history', ()))
+        if not camera or not camera.projection:
+            return {}
+        body = None
+        if history and odometry:
+            try:
+                body = self.steering_tf_buffer.lookup_transform(
+                    self.expected_base_frame, camera.frame_id, rospy.Time(0)).transform
+            except tf2_ros.TransformException:
+                pass  # The independent mandatory GPS/footprint tests still apply.
+
+        def shift_for(d):
+            if body is None:
+                return None
+            v, q = body.translation, body.rotation
+            return displacement(d, frame.stamp_sec, history, odometry, camera.projection,
+                                (v.x, v.y, v.z), (q.x, q.y, q.z, q.w))
+        return screen(candidates, camera.projection[0], shift_for)
+
+    def _group_candidates(self, raw, frame, candidates):
+        candidates = tuple(d for d in candidates if d.track_id > 0 and d.depth_valid
+                           and 0 < d.range_m <= FOD_ACQUIRE_MAX_RANGE_M)
+        scores = self._group_screen(frame, candidates) if candidates else {}
+        rejected = [d for d, a in scores.items() if a.reason]
+        if rejected:
+            self.pickup_rejections = [
+                dict(track_id=d.track_id, stamp=frame.stamp_sec, reason=scores[d].reason,
+                     width_m=scores[d].width, shift_m=scores[d].shift) for d in rejected[:8]]
+        # Screen the full geometry first: a rejected cover must still exclude
+        # its nested holes. The background decision applies to this frame only.
+        survivors = tuple(d for d, a in scores.items()
+                          if not a.reason and d.track_id not in frame.rejected_track_ids)
+        if self.recovery_reference_goal.get('central_only'):
+            with self.sensor_lock:
+                camera = self.latest_camera
+            survivors = tuple(d for d in survivors if camera and camera.projection
+                              and central_box(d, camera.projection))
+        strong = tuple(d for d in survivors if d.confidence >= self.min_confidence)
+        accepted = self._handoff_candidates(frame, strong)
+        if not accepted and len(strong) != len(survivors):
+            accepted = self._handoff_candidates(frame, tuple(d for d in survivors if d not in strong))
+        if accepted:
+            self.pickup_rejected_since = None
+            return accepted, scores
+        now = time.monotonic()
+        elapsed = now - self.pickup_acquire_started if self.pickup_acquire_started is not None else 0.
+        if rejected:
+            candidate = min(rejected, key=lambda d: (scores[d].shift is None, d.range_m))
+            score = scores[candidate]
+            self.pickup_score = score
+            hint = f'框 {candidate.track_id} {score.reason}'
+            if score.shift is not None and score.shift > MAX_SHIFT_M:
+                self._review_pickup(hint)
+                return (), scores
+            if self.pickup_rejected_since is None:
+                self.pickup_rejected_since = now
+            self.pickup_rejection = hint
+        else:
+            if not raw.observations:
+                hint = '未检出可用类别的 FOD'
+            elif not raw.candidates:
+                hint = '置信度不足'
+            elif not any(d.depth_valid and d.track_id > 0 for d in raw.candidates):
+                hint = '缺少有效测深或跟踪编号'
+            elif not frame.candidates:
+                hint = '不匹配当前 GPS 点或缺少坐标变换'
+            elif not candidates:
+                hint = '超出捕获范围或测距无效'
+            elif scores and all(d.track_id in frame.rejected_track_ids for d in scores):
+                hint = '当前候选均被机场背景模型判为干扰'
+            else:
+                hint = '未通过车体外廓或相机几何检查'
+        # Allow a fresh replacement for two seconds, including intermittent
+        # blank frames. Do not silently convert rejected evidence into a retry.
+        if self.pickup_rejected_since is not None and now - self.pickup_rejected_since >= WAIT_ALERT_SEC:
+            self._review_pickup(self.pickup_rejection)
+            return (), scores
+        self.pickup_hint = hint
+        if elapsed >= WAIT_ALERT_SEC:
+            self.pickup_hint = f'寻框已等待 {elapsed:.1f} 秒，' + hint
+            rospy.logwarn_throttle(2., '分组回收 %s', self.pickup_hint)
+        return (), scores
+
+    def _process_detection_events(self, frames=None):
+        if frames is None:
+            frames = self._take_detection_events()
+        for index, frame in enumerate(frames):
+            if self.phase in (BLIND_ADVANCE, FINAL_STOP):
+                # Finish exactly this one measured advance. A returning box
+                # must neither abort it nor restart its distance baseline.
+                continue
             if frame.error:
                 raise ControllerAbort("invalid detection frame: %s" % frame.error)
-
-            if self.phase in (STEER_SETTLE, BLIND_ADVANCE, FINAL_STOP):
-                if frame.observations:
-                    raise ControllerAbort(
-                        "FOD remained/reappeared after blind-zone disappearance was confirmed"
-                    )
-                continue
 
             if self.phase not in (
                 ACQUIRE,
                 APPROACH,
-                REACQUIRE,
-                EDGE_ARMED,
-                LOSS_CONFIRM,
+                TRACK_WAIT,
             ):
                 continue
+            grouped = bool(getattr(self, 'group_profile', False) and self.recovery_reference_goal)
+            review_handoff = self._uses_pickup_review()
+            if review_handoff and self.phase == ACQUIRE:
+                with self.sensor_lock:
+                    camera = self.latest_camera
+                if camera and camera.projection:
+                    extra = tuple(d for d in frame.observations if
+                                  extra_small_candidate(d, camera.projection[0], self.min_confidence))
+                    if extra:
+                        frame = replace(frame, candidates=frame.candidates + extra)
+            raw = frame
+            frame = self._filter_goal_observations(frame)
             acquisition_reason = ""
-            depth_grace_reason = ""
+            scores = {}
             if self.phase == ACQUIRE:
                 candidates, acquisition_reason = self._acquisition_candidates(frame)
+                if review_handoff:
+                    candidates, scores = self._group_candidates(raw, frame, candidates)
+                    if self.phase == REVIEW_STATE:
+                        return
+                    acquisition_reason = '' if candidates else self.pickup_hint
+                else:
+                    excluded = () if grouped else getattr(frame, 'rejected_track_ids', ())
+                    if excluded:
+                        candidates = tuple(d for d in candidates if d.track_id not in excluded)
+                    candidates = self._handoff_candidates(frame, candidates)
+                # Pixel-only mode checks geometry only on a singleton. A
+                # background rejection can turn a multiple into a singleton.
+                if (getattr(frame, 'rejected_track_ids', ()) and len(frame.candidates) > 1
+                        and len(candidates) == 1 and not self.machine_config.select_nearest_by_depth):
+                    candidates, acquisition_reason = self._acquisition_candidates(
+                        replace(frame, candidates=candidates))
             else:
-                candidates, depth_grace_reason = (
-                    self._candidates_with_locked_depth_grace(frame)
-                )
-            if (
-                self.phase in (EDGE_ARMED, LOSS_CONFIRM)
-                and not candidates
-                and frame.observations
-            ):
-                raise ControllerAbort(
-                    "FOD is still visible below the motion-confidence threshold; "
-                    "blind advance is inhibited"
-                )
+                # Acquisition still requires confidence + valid depth. Once
+                # locked, use fresh real observations of that identity even
+                # through confidence/depth jitter; never a preview-held box.
+                candidates = self.machine.target_candidates(frame.observations)
             previous_state = self.machine.state
+            previous_target = self.machine.locked
             decision = self.machine.process_frame(
                 candidates=candidates,
                 image_width=frame.width,
@@ -2583,52 +2682,110 @@ class FodVisualServoNode:
             )
             if decision.fault:
                 raise ControllerAbort(decision.fault)
+            if (previous_target is not None and self.machine.locked is not None
+                    and previous_target.track_id != self.machine.locked.track_id):
+                current = self.machine.locked
+                rospy.loginfo("FOD 视觉跟踪接续 track_id=%s -> %s 同帧重叠=%s "
+                              "锚点位移=%.1fpx 新框深度=%s 图像时刻=%.3f",
+                              previous_target.track_id, current.track_id,
+                              current.track_id in self.machine.overlap_track_ids,
+                              math.hypot(current.anchor_u - previous_target.anchor_u,
+                                         current.anchor_v - previous_target.anchor_v),
+                              "%.2fm" % current.depth_m if current.depth_valid else "无",
+                              frame.stamp_sec)
             if decision.acquired:
                 self._start_approach_odometry()
+                if getattr(self, 'group_profile', False):
+                    # Group recovery has always latched the recovery region at lock.
+                    self.machine.recovery_ready = True
+                    if self.recovery_reference_goal:
+                        self.pickup_acquire_started = None
+                        self.pickup_score = scores.get(self.machine.locked, Assessment())
+                        self.pickup_hint = f'已锁定框 {self.machine.locked.track_id}'
+                        rospy.loginfo("分组相机锁定 route_id=%s 交接 track_id=%s 当前 track_id=%s",
+                                      self.recovery_reference_goal.get("route_id"),
+                                      self.preferred_track_id, self.machine.locked.track_id)
             self.phase = decision.state
-            self.reason = depth_grace_reason or acquisition_reason or decision.reason
-            self.target_visible = bool(candidates) and self.phase in (
-                APPROACH,
-                EDGE_ARMED,
-            )
+            self.reason = acquisition_reason or decision.reason
+            self.target_visible = self.phase == APPROACH and self.machine.missing_frames == 0
+            if self.target_visible:
+                self.last_locked_frame = frame
+                if grouped and self.machine.locked.depth_valid:
+                    self.pickup_depth = self.machine.locked.depth_m
+                    self.pickup_depth_stamp = frame.stamp_sec
             if decision.filtered_u is not None and decision.filtered_v is not None:
                 self.horizontal_error_value = horizontal_error(
                     decision.filtered_u, self.target_u_px, frame.width
                 )
-                self.vertical_fraction_value = decision.filtered_v / float(
-                    frame.height - 1
-                )
+                self.vertical_fraction_value = self.machine_config.vertical_fraction(
+                    decision.filtered_v, frame.height)
 
-            if self.phase in (REACQUIRE, LOSS_CONFIRM, STEER_SETTLE):
-                self._hard_stop()
-                self._pause_approach_watchdog()
-            if self.phase == LOSS_CONFIRM and previous_state == EDGE_ARMED:
+            if review_handoff and self.phase == APPROACH:
+                # Retain the identity through a brief dropout. Never drive for
+                # the full loss grace on the last bearing of a distant target.
+                self.pickup_hold = bool(
+                    not self.target_visible and (
+                        self.last_locked_frame is None or
+                        (self.machine.loss_started_stamp is not None
+                         and frame.stamp_sec - self.machine.loss_started_stamp >= .20
+                         and loss_warning(self.pickup_depth, self.pickup_depth_stamp,
+                                          self.last_locked_frame.stamp_sec))))
+                if self.pickup_hold:
+                    self.pickup_hint = '目标在近区外丢失，停车等待同一目标恢复'
+                elif self.target_visible:
+                    self.pickup_hint = f'已锁定框 {self.machine.locked.track_id}'
+            if decision.enter_blind_advance:
+                if review_handoff:
+                    last_seen = self.last_locked_frame.stamp_sec if self.last_locked_frame else frame.stamp_sec
+                    warning = loss_warning(self.pickup_depth, self.pickup_depth_stamp, last_seen)
+                    if warning:
+                        self._review_pickup(warning)
+                        return
+                if getattr(self, "gps_handoff_on_approach_limit", False):
+                    self._hard_stop()
+                    self._transition(GPS_HANDOFF, "target no longer visible; continue to recorded FOD GPS endpoint")
+                    return
                 self._start_blind_measurement(frame.stamp_sec)
-            if self.phase == EDGE_ARMED and previous_state == LOSS_CONFIRM:
-                self._cancel_blind_measurement()
-            if self.phase == STEER_SETTLE and previous_state != STEER_SETTLE:
-                # The camera runs faster than odometry, so the first sample
-                # after the loss timestamp may still be pending.  Keep zero
-                # command and let STEER_SETTLE wait for the interpolation.
-                self._ensure_blind_measurement_baseline()
-                self.settle_started_monotonic = time.monotonic()
-                with self.sensor_lock:
-                    self.settle_last_odom_sequence = self.odom_sequence
-                    self.settle_last_wheel_sequence = self.wheel_sequence
-                    self.settle_seen_unstopped_odom_sequence = (
-                        self.last_unstopped_odom_sequence
-                    )
-                    self.settle_seen_uncentered_wheel_sequence = (
-                        self.last_uncentered_wheel_sequence
-                    )
-                self.settle_good_start_odom_stamp = None
-                self.settle_good_start_wheel_receipt = None
+            if self.phase == TRACK_WAIT and previous_state != TRACK_WAIT:
+                self._hard_stop()
+            if self.phase == APPROACH and previous_state == TRACK_WAIT:
+                path_m = self.approach_path_m
+                self._start_approach_odometry()
+                self.approach_path_m = path_m
+                self.approach_next_progress_m = path_m + self.approach_progress_step_m
             if self.phase != previous_state:
                 rospy.logwarn(
                     "FOD visual servo state -> %s: %s", self.phase, self.reason
                 )
 
+            if review_handoff and self.phase == ACQUIRE and self.recovery_reference_goal.get('allow_group_search'):
+                self._note_search_frame(frame, index + 1 == len(frames))
+
+    def _note_search_frame(self, frame, last):
+        # Only continuous real frames in ACQUIRE may release the stationary
+        # search. Rejected covers, moving objects and sensor failures never do.
+        if self.pickup_rejected_since is not None or self._is_remote_paused():
+            self.pickup_search_start = self.pickup_search_latest = None
+            return
+        current = (frame.stamp_sec, frame.receipt_monotonic)
+        if self.pickup_search_latest is None or any(
+                not 0 < t-prev < .35 for t, prev in zip(current, self.pickup_search_latest)):
+            self.pickup_search_start = current
+        self.pickup_search_latest = current
+        if (not last or min(t-start for t,start in zip(current,self.pickup_search_start)) < WAIT_ALERT_SEC
+                or self.operator_disable_requested.is_set()
+                or not 0 <= time.monotonic() - frame.receipt_monotonic < .35
+                or not 0 <= rospy.Time.now().to_sec() - frame.stamp_sec < .35):
+            return
+        self._hard_stop()
+        self.pickup_hint = '未锁定目标，等待按原 GPS 路线继续寻框'
+        self._transition(SEARCH_STATE, self.pickup_hint)
+        self._publish_status(force=True)
+
     def _command_visual_approach(self):
+        if getattr(self, 'pickup_hold', False):
+            self._hard_stop()
+            return
         if (
             self.machine.filtered_u is None
             or self.machine.filtered_v is None
@@ -2641,7 +2798,7 @@ class FodVisualServoNode:
             self.target_u_px,
             self.expected_image_width,
         )
-        q = self.machine.filtered_v / float(self.expected_image_height - 1)
+        q = self.machine_config.vertical_fraction(self.machine.filtered_v, self.expected_image_height)
         if abs(error) > self.max_runtime_horizontal_error:
             raise ControllerAbort(
                 "locked target horizontal error %.3f exceeds %.3f"
@@ -2667,6 +2824,25 @@ class FodVisualServoNode:
             deadband=self.horizontal_deadband,
             max_curvature=self.max_curvature,
         )
+        self.steering_source = "pixel"
+        self.target_lateral_m = None
+        target = self.machine.locked
+        if self.machine_config.select_nearest_by_depth and target is not None and target.depth_valid:
+            with self.sensor_lock:
+                camera = self.latest_camera
+            try:
+                transform = self.steering_tf_buffer.lookup_transform(
+                    self.expected_base_frame, camera.frame_id, rospy.Time(0)).transform
+                t, rotation = transform.translation, transform.rotation
+                curvature, self.target_lateral_m = depth_steering_curvature(
+                    target, camera.projection, (t.x,t.y,t.z),
+                    (rotation.x,rotation.y,rotation.z,rotation.w), self.max_curvature)
+                self.steering_source = "registered_depth"
+            except (ValueError, IndexError, AttributeError, tf2_ros.TransformException):
+                # A stereo hole or absent optional TF retains pixel steering.
+                pass
+        curvature = off_center_steering_curvature(
+            curvature, error, self.wheelbase_m, self.max_curvature, self.off_center_steering_gain)
         self.horizontal_error_value = error
         self.vertical_fraction_value = q
         now = time.monotonic()
@@ -2696,12 +2872,11 @@ class FodVisualServoNode:
         self.blind_progress = None
         self.blind_last_odom_state = None
         self.blind_started_monotonic = self.pending_loss_monotonic
-        self.blind_drive_started_monotonic = None
-        self.blind_last_progress_monotonic = None
+        self.blind_drive_started_monotonic = self.pending_loss_monotonic
+        self.blind_last_progress_monotonic = self.pending_loss_monotonic
         self.blind_motion_seen = False
         self.blind_next_progress_m = self.blind_progress_step_m
         self.blind_max_forward_m = 0.0
-        self.blind_seen_uncentered_wheel_sequence = 0
         self._ensure_blind_measurement_baseline()
 
     def _ensure_blind_measurement_baseline(self):
@@ -2726,11 +2901,15 @@ class FodVisualServoNode:
             )
         if after is None:
             waited = time.monotonic() - self.pending_loss_monotonic
-            if waited <= self.detection_odom_sync_tolerance_sec:
+            # Source-time alignment and transport delay are different. A
+            # correctly timestamped odom sample can arrive later than the
+            # image. Use the existing stream timeout for its delivery, while
+            # keeping the stricter interpolation gaps below unchanged.
+            if waited <= self.odom_timeout_sec:
                 return False
             raise ControllerAbort(
                 "no odometry sample arrived after first loss within %.3fs"
-                % self.detection_odom_sync_tolerance_sec
+                % self.odom_timeout_sec
             )
         before_gap = target_stamp - before.stamp_sec
         after_gap = after.stamp_sec - target_stamp
@@ -2786,26 +2965,6 @@ class FodVisualServoNode:
         self.pending_loss_monotonic = None
         return True
 
-    def _cancel_blind_measurement(self):
-        with self.sensor_lock:
-            odom = self.latest_odom
-            self.odom_queue.clear()
-        self.blind_tracker = None
-        self.blind_progress = None
-        self.blind_last_odom_state = None
-        self.pending_loss_stamp_sec = None
-        self.pending_loss_monotonic = None
-        self.blind_started_monotonic = None
-        self.blind_drive_started_monotonic = None
-        self.blind_last_progress_monotonic = None
-        self.blind_motion_seen = False
-        self.blind_next_progress_m = self.blind_progress_step_m
-        self.blind_max_forward_m = 0.0
-        self.blind_seen_uncentered_wheel_sequence = 0
-        if odom is not None:
-            self.approach_last_odom = odom
-            self.last_processed_odom_sequence = odom.sequence
-
     def _update_blind_odometry(self, speed_limit=None, track_progress=False):
         if not self._ensure_blind_measurement_baseline():
             return None
@@ -2816,7 +2975,7 @@ class FodVisualServoNode:
                     "post-loss measured speed %.3fm/s exceeds %.3fm/s"
                     % (state.linear_x, self.max_measured_speed_mps)
                 )
-            if state.linear_x < -0.03:
+            if self.phase != FINAL_STOP and state.linear_x < -0.03:
                 raise ControllerAbort(
                     "post-loss odometry indicates reverse motion %.3fm/s"
                     % state.linear_x
@@ -2840,10 +2999,10 @@ class FodVisualServoNode:
                 if speed_limit is not None
                 else min(MAX_COMMAND_SPEED_MPS + 0.03, self.max_measured_speed_mps)
             )
-            dynamic_step_limit = min(
-                self.max_pose_step_m,
-                max(0.015, envelope_speed * max(0.0, source_dt) + 0.010),
-            )
+            # A missing 10 Hz sample increases legitimate displacement.
+            # Bound it by elapsed source time and speed, not a fixed 10 cm.
+            dynamic_step_limit = max(
+                0.015, envelope_speed * max(0.0, source_dt) + 0.010)
             if source_dt <= 1e-9 and raw_step > 0.002:
                 raise ControllerAbort(
                     "blind odometry pose changed %.3fm without a newer source stamp"
@@ -2857,7 +3016,12 @@ class FodVisualServoNode:
                 raise ControllerAbort("blind odometry is invalid: %s" % exc)
             self.blind_last_odom_state = state
             self.blind_progress = progress
-            if progress.path_m > self.blind_hard_distance_m:
+            # This bounds commanded advance. Once FINAL_STOP has issued zero,
+            # measured braking travel is reported rather than reclassifying a
+            # completed crossing as visual loss/ABORT. Stop timeout, rollback,
+            # and fresh stationary feedback remain enforced.
+            if (self.phase != FINAL_STOP
+                    and progress.path_m > self.blind_hard_distance_m):
                 raise ControllerAbort(
                     "post-disappearance path exceeded the %.2fm hard limit"
                     % self.blind_hard_distance_m
@@ -2872,20 +3036,6 @@ class FodVisualServoNode:
             self.blind_max_forward_m = max(
                 self.blind_max_forward_m, progress.forward_m
             )
-            if abs(progress.lateral_m) > self.blind_max_lateral_deviation_m:
-                raise ControllerAbort(
-                    "post-disappearance lateral deviation %.3fm exceeds %.3fm"
-                    % (
-                        progress.lateral_m,
-                        self.blind_max_lateral_deviation_m,
-                    )
-                )
-            heading_change_deg = abs(math.degrees(progress.yaw_change_rad))
-            if heading_change_deg > self.blind_max_heading_change_deg:
-                raise ControllerAbort(
-                    "post-disappearance heading changed %.2fdeg, limit %.2fdeg"
-                    % (heading_change_deg, self.blind_max_heading_change_deg)
-                )
             if track_progress and progress.forward_m >= self.blind_next_progress_m:
                 self.blind_motion_seen = True
                 self.blind_last_progress_monotonic = now
@@ -2893,144 +3043,9 @@ class FodVisualServoNode:
                     self.blind_next_progress_m += self.blind_progress_step_m
         return self.blind_progress
 
-    def _update_preblind_odometry(self):
-        progress = self._update_blind_odometry()
-        if progress is None:
-            return None
-        if progress.path_m > self.preblind_max_displacement_m:
-            raise ControllerAbort(
-                "vehicle moved %.3fm while confirming loss/settling steering; limit %.3fm"
-                % (progress.path_m, self.preblind_max_displacement_m)
-            )
-        return progress
-
-    def _settle_tick(self):
-        self._hard_stop()
-        progress = self._update_preblind_odometry()
-        now = time.monotonic()
-        if self.settle_started_monotonic is None:
-            self.settle_started_monotonic = now
-        if now - self.settle_started_monotonic > self.settle_timeout_sec:
-            raise ControllerAbort("front steering did not settle before blind advance")
-        if progress is None:
-            # A detection frame can arrive just ahead of the odometry sample
-            # that brackets its source timestamp.  The vehicle is already
-            # commanded to zero; remain fail-closed during the bounded sync
-            # window instead of treating that normal publisher skew as a
-            # missing-feedback fault.
-            waiting_reason = "waiting for synchronized odometry after first target loss"
-            if self.reason != waiting_reason:
-                self.reason = waiting_reason
-                self._publish_status(force=True)
-            else:
-                self.reason = waiting_reason
-            return
-        with self.sensor_lock:
-            wheel_angle = self.latest_wheel_angle
-            wheel_receipt = self.latest_wheel_angle_monotonic
-            wheel_sequence = self.wheel_sequence
-            latest_odom_sequence = self.odom_sequence
-            last_unstopped_odom_sequence = self.last_unstopped_odom_sequence
-            last_uncentered_wheel_sequence = self.last_uncentered_wheel_sequence
-        # Use the last odometry sample that was actually consumed by the
-        # post-loss distance tracker.  Reading latest_odom directly here could
-        # certify a sample whose displacement has not yet passed the hard-limit
-        # checks above.
-        odom = self.blind_last_odom_state
-        if wheel_angle is None or odom is None:
-            raise ControllerAbort("steering settle lacks wheel-angle or odometry feedback")
-        if wheel_receipt is None:
-            raise ControllerAbort("steering settle lacks timestamped wheel feedback")
-
-        centered = abs(math.degrees(wheel_angle)) <= self.settle_wheel_angle_deg
-        stopped = abs(odom.linear_x) <= self.settle_speed_mps
-        odom_window = advance_confirmation_window(
-            self.settle_last_odom_sequence,
-            self.settle_seen_unstopped_odom_sequence,
-            self.settle_good_start_odom_stamp,
-            odom.sequence,
-            odom.stamp_sec,
-            stopped,
-            last_unstopped_odom_sequence,
-        )
-        wheel_window = advance_confirmation_window(
-            self.settle_last_wheel_sequence,
-            self.settle_seen_uncentered_wheel_sequence,
-            self.settle_good_start_wheel_receipt,
-            wheel_sequence,
-            wheel_receipt,
-            centered,
-            last_uncentered_wheel_sequence,
-        )
-        self.settle_last_odom_sequence = odom_window.last_sequence
-        self.settle_seen_unstopped_odom_sequence = (
-            odom_window.seen_unsafe_sequence
-        )
-        self.settle_good_start_odom_stamp = odom_window.start_time
-        self.settle_last_wheel_sequence = wheel_window.last_sequence
-        self.settle_seen_uncentered_wheel_sequence = (
-            wheel_window.seen_unsafe_sequence
-        )
-        self.settle_good_start_wheel_receipt = wheel_window.start_time
-        new_odom = odom_window.new_sample
-        new_wheel = wheel_window.new_sample
-
-        odom_confirmed = (
-            self.settle_good_start_odom_stamp is not None
-            and odom.stamp_sec - self.settle_good_start_odom_stamp
-            >= self.settle_confirm_sec
-        )
-        wheel_confirmed = (
-            self.settle_good_start_wheel_receipt is not None
-            and wheel_receipt - self.settle_good_start_wheel_receipt
-            >= self.settle_confirm_sec
-        )
-        # At least one newly received sample must trigger the transition.  This
-        # prevents a control timer from repeatedly reusing a cached stopped
-        # sample until the wall-clock confirmation interval happens to elapse.
-        odom_queue_drained = odom.sequence == latest_odom_sequence
-        if (
-            (new_odom or new_wheel)
-            and odom_confirmed
-            and wheel_confirmed
-            and odom_queue_drained
-        ):
-            self.blind_drive_started_monotonic = now
-            self.blind_last_progress_monotonic = now
-            completed_steps = int(
-                max(0.0, progress.forward_m) / self.blind_progress_step_m
-            )
-            self.blind_next_progress_m = (
-                completed_steps + 1
-            ) * self.blind_progress_step_m
-            self.blind_motion_seen = progress.forward_m >= self.blind_progress_step_m
-            self.blind_seen_uncentered_wheel_sequence = (
-                last_uncentered_wheel_sequence
-            )
-            self._transition(
-                BLIND_ADVANCE,
-                "steering centered; advancing 0.50m to carry the FOD through the roller",
-            )
-            return
-
-        drift = progress.forward_m if progress is not None else 0.0
-        self.reason = (
-            "settling steering: wheel=%+.2fdeg speed=%+.3fm/s drift=%.3fm "
-            "fresh_odom=%s fresh_wheel=%s odom_queue_drained=%s"
-            % (
-                math.degrees(wheel_angle),
-                odom.linear_x,
-                drift,
-                new_odom,
-                new_wheel,
-                odom_queue_drained,
-            )
-        )
-
     def _blind_advance_tick(self):
         if (
-            self.blind_tracker is None
-            or self.blind_started_monotonic is None
+            self.blind_started_monotonic is None
             or self.blind_drive_started_monotonic is None
             or self.blind_last_progress_monotonic is None
         ):
@@ -3038,42 +3053,33 @@ class FodVisualServoNode:
         now = time.monotonic()
         if now - self.blind_started_monotonic > self.blind_timeout_sec:
             raise ControllerAbort("post-disappearance advance exceeded its time limit")
-        with self.sensor_lock:
-            last_uncentered_wheel_sequence = self.last_uncentered_wheel_sequence
-        if (
-            last_uncentered_wheel_sequence
-            > self.blind_seen_uncentered_wheel_sequence
-        ):
-            raise ControllerAbort(
-                "front wheel left the %.2fdeg straight-ahead gate during blind advance"
-                % self.settle_wheel_angle_deg
-            )
-
         progress = self._update_blind_odometry(
             speed_limit=self.blind_speed_mps + 0.08,
             track_progress=True,
         )
         if progress is None:
-            raise ControllerAbort("blind advance lost its synchronized odometry baseline")
+            # Image delivery may precede the odometry sample bracketing its
+            # source timestamp. Keep advancing within the existing bounded
+            # synchronization window; interpolate and include this travel once
+            # that sample arrives instead of stopping and resetting distance.
+            self.reason = "waiting for synchronized odometry after first target loss"
+            self._set_motion(min(self.blind_speed_mps, self.far_speed_mps), 0.0)
+            self._publish_status(force=True)
+            return
         if blind_goal_reached(progress, self.blind_distance_m):
             self._hard_stop()
             self.phase = FINAL_STOP
             self.reason = (
-                "roller pass distance 0.50m reached; confirming full stop while "
-                "enforcing 0.55m hard limit"
+                "%.2fm reached; zero commanded, confirming full stop and measuring braking travel"
+                % self.blind_distance_m
             )
             self.final_stop_started_monotonic = now
             with self.sensor_lock:
                 self.final_stop_last_odom_sequence = self.odom_sequence
-                self.final_stop_last_wheel_sequence = self.wheel_sequence
                 self.final_stop_seen_unstopped_odom_sequence = (
                     self.last_final_unstopped_odom_sequence
                 )
-                self.final_stop_seen_uncentered_wheel_sequence = (
-                    self.last_uncentered_wheel_sequence
-                )
             self.final_stop_good_start_odom_stamp = None
-            self.final_stop_good_start_wheel_receipt = None
             self.final_stop_good_start_path_m = None
             rospy.logwarn("FOD visual servo state -> FINAL_STOP: %s", self.reason)
             return
@@ -3093,7 +3099,22 @@ class FodVisualServoNode:
             self.blind_distance_m,
             progress.path_m,
         )
-        self._set_motion(self.blind_speed_mps, 0.0)
+        # Enter this segment already moving at up to 0.6 m/s. The former
+        # 0.25 s shaping horizon only slowed during the last 0.15 m and could
+        # not absorb chassis deceleration plus feedback/command latency.
+        # Shape the remaining distance early, keeping a continuous non-zero
+        # command through the M2 low-speed deadband until 0.80 m is reached.
+        # Delayed odometry reports a past pose. Account for its transport age
+        # when slowing down, while completion above still requires measured
+        # (not extrapolated) travel so the crossing cannot finish too early.
+        odom_age = max(0.0, rospy.Time.now().to_sec() - self.blind_last_odom_state.stamp_sec)
+        projected_forward = progress.forward_m + max(
+            0.0, self.blind_last_odom_state.linear_x) * odom_age
+        response_time = max(0.80, 2.0 / self.control_rate_hz + 2.0 / self.publish_rate_hz)
+        speed = min(self.blind_speed_mps, max(
+            self.approach_min_command_speed_mps,
+            (self.blind_distance_m - projected_forward) / response_time))
+        self._set_motion(speed, 0.0)
 
     def _final_stop_tick(self):
         self._hard_stop()
@@ -3113,14 +3134,12 @@ class FodVisualServoNode:
             wheel_sequence = self.wheel_sequence
             latest_odom_sequence = self.odom_sequence
             last_unstopped_odom_sequence = self.last_final_unstopped_odom_sequence
-            last_uncentered_wheel_sequence = self.last_uncentered_wheel_sequence
         odom = self.blind_last_odom_state
         if wheel_angle is None or odom is None:
             raise ControllerAbort("final stop lacks wheel-angle or odometry feedback")
         if wheel_receipt is None:
             raise ControllerAbort("final stop lacks timestamped wheel feedback")
 
-        centered = abs(math.degrees(wheel_angle)) <= self.settle_wheel_angle_deg
         stopped = abs(odom.linear_x) <= self.final_stop_speed_mps
         previous_odom_start = self.final_stop_good_start_odom_stamp
         odom_window = advance_confirmation_window(
@@ -3132,15 +3151,6 @@ class FodVisualServoNode:
             stopped,
             last_unstopped_odom_sequence,
         )
-        wheel_window = advance_confirmation_window(
-            self.final_stop_last_wheel_sequence,
-            self.final_stop_seen_uncentered_wheel_sequence,
-            self.final_stop_good_start_wheel_receipt,
-            wheel_sequence,
-            wheel_receipt,
-            centered,
-            last_uncentered_wheel_sequence,
-        )
         self.final_stop_last_odom_sequence = odom_window.last_sequence
         self.final_stop_seen_unstopped_odom_sequence = (
             odom_window.seen_unsafe_sequence
@@ -3150,13 +3160,7 @@ class FodVisualServoNode:
             self.final_stop_good_start_path_m = None
         elif self.final_stop_good_start_odom_stamp != previous_odom_start:
             self.final_stop_good_start_path_m = progress.path_m
-        self.final_stop_last_wheel_sequence = wheel_window.last_sequence
-        self.final_stop_seen_uncentered_wheel_sequence = (
-            wheel_window.seen_unsafe_sequence
-        )
-        self.final_stop_good_start_wheel_receipt = wheel_window.start_time
         new_odom = odom_window.new_sample
-        new_wheel = wheel_window.new_sample
 
         final_stop_drift_m = (
             progress.path_m - self.final_stop_good_start_path_m
@@ -3176,23 +3180,20 @@ class FodVisualServoNode:
             and odom.stamp_sec - self.final_stop_good_start_odom_stamp
             >= self.final_stop_confirm_sec
         )
-        wheel_confirmed = (
-            self.final_stop_good_start_wheel_receipt is not None
-            and wheel_receipt - self.final_stop_good_start_wheel_receipt
-            >= self.final_stop_confirm_sec
-        )
         odom_queue_drained = odom.sequence == latest_odom_sequence
+        # Stationary wheels need not point exactly straight. Their valid/fresh
+        # feedback is still checked, but actual odom speed and pose drift are
+        # what establish that the recovery has finished moving.
         if (
-            (new_odom or new_wheel)
+            new_odom
             and odom_confirmed
-            and wheel_confirmed
             and odom_queue_drained
         ):
             expected_fence = TerminalSensorFence(
                 odom_sequence=odom.sequence,
                 wheel_sequence=wheel_sequence,
-                detection_sequence=self.last_processed_detection_sequence,
-                invalid_camera_generation=self.session_invalid_camera_generation,
+                detection_sequence=0,
+                invalid_camera_generation=0,
                 invalid_odom_generation=self.session_invalid_odom_generation,
                 invalid_wheel_generation=self.session_invalid_wheel_generation,
                 chassis_fault_generation=self.session_chassis_fault_generation,
@@ -3221,8 +3222,7 @@ class FodVisualServoNode:
                     self._check_terminal_commit_health_locked()
                     self.phase = COMPLETE
                     self.reason = (
-                        "FOD passed the roller; recovery complete and stopped: "
-                        "net forward %.3fm, "
+                        "FOD recovery complete and stopped: net forward %.3fm, "
                         "path %.3fm" % (progress.forward_m, progress.path_m)
                     )
                     self.target_visible = False
@@ -3239,7 +3239,7 @@ class FodVisualServoNode:
             return
         self.reason = (
             "final stop: speed=%+.3fm/s wheel=%+.2fdeg forward=%.3fm path=%.3fm "
-            "stop_drift=%.4fm fresh_odom=%s fresh_wheel=%s odom_queue_drained=%s"
+            "stop_drift=%.4fm fresh_odom=%s odom_queue_drained=%s"
             % (
                 odom.linear_x,
                 math.degrees(wheel_angle),
@@ -3247,7 +3247,6 @@ class FodVisualServoNode:
                 progress.path_m,
                 final_stop_drift_m,
                 new_odom,
-                new_wheel,
                 odom_queue_drained,
             )
         )
@@ -3277,41 +3276,44 @@ class FodVisualServoNode:
         }
         return {
             "state": self.phase,
+            "pickup_hint": self.pickup_hint,
+            "pickup_review_required": self.phase == REVIEW_STATE,
+            "pickup_width_m": self.pickup_score.width,
+            "pickup_shift_m": self.pickup_score.shift,
+            "pickup_rejections": self.pickup_rejections,
+            "pickup_precheck_frame": self.pickup_precheck_frame,
+            "pickup_wait_sec": (round(max(0., (self.remote_pause_started or now) - self.pickup_acquire_started), 2)
+                                if self.phase == ACQUIRE and self.group_profile and self.pickup_acquire_started is not None else 0.),
+            "remote_paused": self._is_remote_paused(),
+            "roi_top_fraction": self.machine_config.roi_top_fraction,
+            "roi_bottom_fraction": self.machine_config.roi_bottom_fraction,
+            "recovery_region_px": list(self.machine_config.recovery_region(
+                self.expected_image_width, self.expected_image_height,
+                self.target_u_px if self.target_u_px is not None else
+                (camera.cx if camera is not None and not camera.error else self.expected_image_width * 0.5))),
+            "recovery_region_entered": self.machine.recovery_ready,
+            "vision_required": self._vision_required(),
             "reason": self.reason,
-            "min_confidence": round(self.min_confidence, 4),
-            "raw_can_query_owner": self.expected_driver_node,
-            "raw_can_timeout_sec": self.raw_can_timeout_sec,
             "allow_motion": self.allow_motion,
             "external_estop_override": self.external_estop_override,
             "can_vcu_safety_checks_enabled": not self.external_estop_override,
             "active": self.phase
-            not in (DISABLED, PRECHECK, COMPLETE, ABORT),
+            not in (DISABLED, PRECHECK, COMPLETE, ABORT, REVIEW_STATE, SEARCH_STATE),
             "completed": self.phase == COMPLETE,
             "target_visible": self.target_visible,
+            "steering_source": self.steering_source,
+            "off_center_steering_gain": self.off_center_steering_gain,
+            "target_lateral_m": self.target_lateral_m,
+            "edge_turn_state": self.edge_turn.state,
+            "edge_turn_limit_m": self.edge_turn.DISTANCE_M,
             "target_locked": target is not None,
-            "locked_depth_invalid_frames": self.locked_depth_invalid_frames,
-            "locked_depth_invalid_abort_frames": (
-                self.locked_depth_invalid_abort_frames
-            ),
+            "acquire_frames": self.machine.config.acquire_frames,
+            "target_track_id": target.track_id if target is not None else 0,
+            "target_depth_m": round(target.depth_m, 3) if target and target.depth_valid else None,
+            "target_range_m": round(target.range_m, 3) if target and target.depth_valid else None,
+            "selection_mode": "nearest_depth_single" if self.machine_config.select_nearest_by_depth else "single_pixel_target",
             "target_class": target.class_name if target is not None else "",
             "target_confidence": round(target.confidence, 4) if target is not None else None,
-            "target_depth_m": (
-                round(target.depth_m, 4)
-                if target is not None
-                and target.depth_valid
-                and math.isfinite(target.depth_m)
-                else None
-            ),
-            "target_depth_mad_m": (
-                round(target.depth_mad_m, 4)
-                if target is not None
-                and target.depth_valid
-                and math.isfinite(target.depth_mad_m)
-                else None
-            ),
-            "target_depth_sample_count": (
-                target.depth_sample_count if target is not None else None
-            ),
             "target_anchor_u_px": (
                 round(self.machine.filtered_u, 3)
                 if self.machine.filtered_u is not None
@@ -3336,7 +3338,11 @@ class FodVisualServoNode:
             "approach_path_m": round(self.approach_path_m, 4),
             "blind_distance_m": round(blind_distance, 4),
             "blind_forward_m": round(blind_forward, 4),
+            "blind_lateral_m": round(self.blind_progress.lateral_m, 4) if self.blind_progress else 0.0,
+            "blind_heading_change_deg": round(math.degrees(self.blind_progress.yaw_change_rad), 3) if self.blind_progress else 0.0,
+            "stop_overshoot_m": round(max(0.0, blind_forward - self.blind_distance_m), 4),
             "blind_target_m": self.blind_distance_m,
+            "group_blind_target_m": GROUP_BLIND_DISTANCE_M,
             "command_linear_x_mps": round(command_speed, 4),
             "command_curvature_per_m": round(command_curvature, 5),
             "command_angular_z_radps": round(command_speed * command_curvature, 5),
@@ -3388,14 +3394,12 @@ class FodVisualServoNode:
         diagnostic = DiagnosticStatus()
         diagnostic.name = "fod_visual_servo/control"
         diagnostic.hardware_id = "autolabor_m2"
-        if self.phase == ABORT:
+        if self.phase in (ABORT, REVIEW_STATE):
             diagnostic.level = DiagnosticStatus.ERROR
         elif self.phase in (
             PRECHECK,
             ACQUIRE,
-            REACQUIRE,
-            LOSS_CONFIRM,
-            STEER_SETTLE,
+            TRACK_WAIT,
             FINAL_STOP,
         ):
             diagnostic.level = DiagnosticStatus.WARN

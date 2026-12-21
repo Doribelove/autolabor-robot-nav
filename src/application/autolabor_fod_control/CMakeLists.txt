@@ -6,8 +6,8 @@ find_package(catkin REQUIRED COMPONENTS
   autolabor_canbus_driver
   autolabor_fod_msgs
   diagnostic_msgs
-  dynamic_reconfigure
   geometry_msgs
+  gps_module
   move_base_msgs
   nav_msgs
   rosgraph
@@ -15,13 +15,10 @@ find_package(catkin REQUIRED COMPONENTS
   sensor_msgs
   std_msgs
   std_srvs
+  tf2_ros
 )
 
 catkin_python_setup()
-
-generate_dynamic_reconfigure_options(
-  cfg/VisualServo.cfg
-)
 
 catkin_package(
   CATKIN_DEPENDS
@@ -29,8 +26,8 @@ catkin_package(
   autolabor_canbus_driver
   autolabor_fod_msgs
   diagnostic_msgs
-  dynamic_reconfigure
   geometry_msgs
+  gps_module
   move_base_msgs
   nav_msgs
   rosgraph
@@ -38,6 +35,7 @@ catkin_package(
   sensor_msgs
   std_msgs
   std_srvs
+  tf2_ros
 )
 
 catkin_install_python(PROGRAMS
@@ -46,19 +44,25 @@ catkin_install_python(PROGRAMS
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
 
-install(PROGRAMS
-  cfg/VisualServo.cfg
-  DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/cfg
-)
-
 install(DIRECTORY config launch
   DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}
 )
 
 if(CATKIN_ENABLE_TESTING)
   catkin_add_nosetests(test/test_mode_manager.py)
+  catkin_add_nosetests(test/test_gps_recovery.py)
+  catkin_add_nosetests(test/test_goal_target_matching.py)
+  catkin_add_nosetests(test/test_group_profile.py)
+  catkin_add_nosetests(test/test_pickup_review.py)
+  catkin_add_nosetests(test/test_recovery_verification.py)
+  catkin_add_nosetests(test/test_direct_recovery.py)
+  catkin_add_nosetests(test/test_pt3_dropout.py)
   catkin_add_nosetests(test/test_visual_servo.py)
+  catkin_add_nosetests(test/test_duplicate_track_rejoin.py)
+  catkin_add_nosetests(test/test_detector_model_contract.py)
   find_package(rostest REQUIRED)
   add_rostest(test/fod_navigation_mode.test)
   add_rostest(test/visual_servo_integration.test)
+  add_rostest(test/full_recovery.test)
+  add_rostest(test/gps_loss_recovery.test)
 endif()

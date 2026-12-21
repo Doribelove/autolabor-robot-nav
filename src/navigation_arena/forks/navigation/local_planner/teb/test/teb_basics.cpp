@@ -1,11 +1,10 @@
 #include <gtest/gtest.h>
 
-#include <teb_local_planner/g2o_types/edge_velocity.h>
-#include <teb_local_planner/g2o_types/edge_via_point.h>
 #include <teb_local_planner/g2o_types/edge_kinematics.h>
 #include <teb_local_planner/optimal_planner.h>
-#include <teb_local_planner/teb_local_planner_ros.h>
 #include <teb_local_planner/timed_elastic_band.h>
+#include <teb_local_planner/recovery_behaviors.h>
+#include <costmap_2d/cost_values.h>
 
 namespace
 {
@@ -15,17 +14,7 @@ class TestableTebOptimalPlanner : public teb_local_planner::TebOptimalPlanner
 public:
   using teb_local_planner::TebOptimalPlanner::TebOptimalPlanner;
   using teb_local_planner::TebOptimalPlanner::AddEdgesKinematicsCarlike;
-  using teb_local_planner::TebOptimalPlanner::AddEdgesViaPoints;
   using teb_local_planner::TebOptimalPlanner::AddTEBVertices;
-};
-
-class TestableTebLocalPlannerROS : public teb_local_planner::TebLocalPlannerROS
-{
-public:
-  using teb_local_planner::TebLocalPlannerROS::saturateVelocityCommand;
-  using teb_local_planner::TebLocalPlannerROS::enforceMotionDirectionCommand;
-  using teb_local_planner::TebLocalPlannerROS::enforceMinimumTurningRadiusCommand;
-  using teb_local_planner::TebLocalPlannerROS::motionDirectionChangeRequiresReinitialization;
 };
 
 } // namespace
@@ -134,28 +123,6 @@ TEST(TEBKinematicsCarlike, KeepsTurningRadiusAsThirdConstraint)
   EXPECT_NEAR(0.7, edge.error()[2], 1e-12);
 }
 
-TEST(TEBKinematicsCarlike, ReverseOnlyPenalizesForwardButNotReverseMotion)
-{
-  teb_local_planner::TebConfig cfg;
-  cfg.robot.motion_direction_mode = -1;
-  cfg.robot.min_turning_radius = 1.35;
-
-  teb_local_planner::VertexPose start(0., 0., 0.);
-  teb_local_planner::VertexPose forward(1., 0., 0.);
-  teb_local_planner::VertexPose reverse(-1., 0., 0.);
-  teb_local_planner::EdgeKinematicsCarlike edge;
-  edge.setVertex(0, &start);
-  edge.setTebConfig(cfg);
-
-  edge.setVertex(1, &forward);
-  edge.computeError();
-  EXPECT_DOUBLE_EQ(1., edge.error()[1]);
-
-  edge.setVertex(1, &reverse);
-  edge.computeError();
-  EXPECT_DOUBLE_EQ(0., edge.error()[1]);
-}
-
 TEST(TEBKinematicsCarlike, GraphUsesConfiguredForwardDriveWeight)
 {
   teb_local_planner::TebConfig cfg;
@@ -183,268 +150,182 @@ TEST(TEBKinematicsCarlike, GraphUsesConfiguredForwardDriveWeight)
   EXPECT_DOUBLE_EQ(1., edge->error()[1]);
 }
 
-TEST(TEBVelocity, ZeroBackwardLimitKeepsStopFeasibleAndPenalizesReverse)
+TEST(TEBRecovery, LocalWindowUsesGlobalEndpointIndex)
 {
-  teb_local_planner::TebConfig cfg;
-  cfg.robot.max_vel_x_backwards = 0.;
-  cfg.optim.penalty_epsilon = 0.03;
-
-  teb_local_planner::VertexPose start(0., 0., 0.);
-  teb_local_planner::VertexPose next(0., 0., 0.);
-  teb_local_planner::VertexTimeDiff dt(1.0);
-  teb_local_planner::EdgeVelocity edge;
-  edge.setVertex(0, &start);
-  edge.setVertex(1, &next);
-  edge.setVertex(2, &dt);
-  edge.setTebConfig(cfg);
-
-  edge.computeError();
-  EXPECT_DOUBLE_EQ(0., edge.error()[0]);
-
-  next.pose().x() = -0.2;
-  edge.computeError();
-  EXPECT_GT(edge.error()[0], 0.);
+  std::vector<geometry_msgs::PoseStamped> plan(21);
+  for (int i = 0; i < 21; ++i)
+    plan[i].pose.position.x = 30 + i;
+  int global_goal_idx = 50;
+  ASSERT_TRUE(teb_local_planner::reduceHorizon(plan, global_goal_idx, 100, 1));
+  EXPECT_EQ(11u, plan.size());
+  EXPECT_EQ(40, global_goal_idx);
+  EXPECT_DOUBLE_EQ(global_goal_idx, plan.back().pose.position.x);
+  EXPECT_DOUBLE_EQ(30., plan.front().pose.position.x);
 }
 
-TEST(TEBVelocity, ZeroBackwardLimitClampsResidualReverseCommand)
+TEST(TEBRecovery, RepeatedFailuresFurtherShortenRatherThanLengthenHorizon)
 {
-  double vx = -0.2;
-  double vy = 0.;
-  double omega = 0.1;
-
-  TestableTebLocalPlannerROS::saturateVelocityCommand(
-      vx, vy, omega, 0.8, 0., 0.6, 0., false);
-
-  EXPECT_DOUBLE_EQ(0., vx);
-  EXPECT_DOUBLE_EQ(0., vy);
-  EXPECT_DOUBLE_EQ(0.1, omega);
-
-  vx = -0.2;
-  omega = 0.1;
-  TestableTebLocalPlannerROS::saturateVelocityCommand(
-      vx, vy, omega, 0.8, 0., 0.6, 0., true);
-
-  EXPECT_DOUBLE_EQ(0., vx);
-  EXPECT_DOUBLE_EQ(0., vy);
-  EXPECT_DOUBLE_EQ(0., omega);
+  std::vector<geometry_msgs::PoseStamped> plan(21);
+  for (int i = 0; i < 21; ++i)
+    plan[i].pose.position.x = 30 + i;
+  int global_goal_idx = 50;
+  ASSERT_TRUE(teb_local_planner::reduceHorizon(plan, global_goal_idx, 100, 10));
+  EXPECT_EQ(6u, plan.size());
+  EXPECT_EQ(35, global_goal_idx);
+  EXPECT_DOUBLE_EQ(global_goal_idx, plan.back().pose.position.x);
 }
 
-TEST(TEBVelocity, FixedGearRejectsOppositeDirectionCommand)
+TEST(TEBRecovery, FinalGoalAndItsOrientationRemainAuthoritative)
 {
-  double vx = -0.2;
-  double vy = 0.0;
-  double omega = 0.1;
-  EXPECT_FALSE(TestableTebLocalPlannerROS::enforceMotionDirectionCommand(
-      vx, vy, omega, 1));
-  EXPECT_DOUBLE_EQ(0.0, vx);
-  EXPECT_DOUBLE_EQ(0.0, omega);
-
-  vx = -0.2;
-  omega = 0.1;
-  EXPECT_TRUE(TestableTebLocalPlannerROS::enforceMotionDirectionCommand(
-      vx, vy, omega, -1));
-  EXPECT_DOUBLE_EQ(-0.2, vx);
-  EXPECT_DOUBLE_EQ(0.1, omega);
-
-  vx = 0.2;
-  EXPECT_FALSE(TestableTebLocalPlannerROS::enforceMotionDirectionCommand(
-      vx, vy, omega, -1));
-  EXPECT_DOUBLE_EQ(0.0, vx);
+  std::vector<geometry_msgs::PoseStamped> plan(21);
+  plan.back().pose.orientation.z = 0.5;
+  int global_goal_idx = 99;
+  EXPECT_FALSE(teb_local_planner::reduceHorizon(plan, global_goal_idx, 100, 10));
+  EXPECT_EQ(21u, plan.size());
+  EXPECT_EQ(99, global_goal_idx);
+  EXPECT_DOUBLE_EQ(0.5, plan.back().pose.orientation.z);
 }
 
-TEST(TEBVelocity, FixedGearChangeInvalidatesWarmStartBand)
+TEST(TEBRecovery, SmallAndPrunedWindowsKeepAtLeastStartAndGoal)
 {
-  EXPECT_FALSE(TestableTebLocalPlannerROS::
-      motionDirectionChangeRequiresReinitialization(-1, -1));
-  EXPECT_FALSE(TestableTebLocalPlannerROS::
-      motionDirectionChangeRequiresReinitialization(1, 1));
-  EXPECT_TRUE(TestableTebLocalPlannerROS::
-      motionDirectionChangeRequiresReinitialization(1, -1));
-  EXPECT_TRUE(TestableTebLocalPlannerROS::
-      motionDirectionChangeRequiresReinitialization(-1, 1));
-  EXPECT_TRUE(TestableTebLocalPlannerROS::
-      motionDirectionChangeRequiresReinitialization(0, -1));
-}
-
-TEST(TEBVelocity, TwistCommandHonorsHardAckermannTurningRadius)
-{
-  double omega = 0.60;
-  TestableTebLocalPlannerROS::enforceMinimumTurningRadiusCommand(
-      0.405, 1.35, omega);
-  EXPECT_NEAR(0.30, omega, 1.0e-12);
-
-  omega = -0.60;
-  TestableTebLocalPlannerROS::enforceMinimumTurningRadiusCommand(
-      -0.27, 1.35, omega);
-  EXPECT_NEAR(-0.20, omega, 1.0e-12);
-
-  omega = 0.40;
-  TestableTebLocalPlannerROS::enforceMinimumTurningRadiusCommand(
-      0.0, 1.35, omega);
-  EXPECT_DOUBLE_EQ(0.0, omega);
-}
-
-TEST(TEBViaPointDirection, MeasuresLateralAndWrappedHeadingError)
-{
-  teb_local_planner::TebConfig cfg;
-  teb_local_planner::VertexPose pose(2., 1.25, -M_PI + 0.1);
-  teb_local_planner::EdgeViaPointDirection edge;
-  edge.setVertex(0, &pose);
-  edge.setParameters(cfg, Eigen::Vector2d(1., 1.), M_PI);
-
-  edge.computeError();
-
-  EXPECT_NEAR(-0.25, edge.error()[0], 1e-12);
-  EXPECT_NEAR(0.1, edge.error()[1], 1e-12);
-}
-
-TEST(TEBViaPointDirection, GraphUsesConfiguredLateralAndHeadingWeights)
-{
-  teb_local_planner::TebConfig cfg;
-  cfg.trajectory.via_points_ordered = true;
-  cfg.optim.weight_viapoint = 0.;
-  cfg.optim.weight_viapoint_lateral = 12.;
-  cfg.optim.weight_viapoint_heading = 34.;
-
-  teb_local_planner::ObstContainer obstacles;
-  teb_local_planner::ViaPointContainer via_points;
-  via_points.push_back(Eigen::Vector2d(0.5, 0.));
-  via_points.push_back(Eigen::Vector2d(1.5, 0.));
-
-  TestableTebOptimalPlanner planner(cfg, &obstacles);
-  planner.setViaPoints(&via_points);
-  planner.teb().addPose(teb_local_planner::PoseSE2(0., 0., 0.));
-  planner.teb().addPoseAndTimeDiff(teb_local_planner::PoseSE2(0.5, 0., 0.), 0.3);
-  planner.teb().addPoseAndTimeDiff(teb_local_planner::PoseSE2(1., 0., 0.), 0.3);
-  planner.teb().addPoseAndTimeDiff(teb_local_planner::PoseSE2(1.5, 0., 0.), 0.3);
-  planner.teb().addPoseAndTimeDiff(teb_local_planner::PoseSE2(2., 0., 0.), 0.3);
-  planner.AddTEBVertices();
-  planner.AddEdgesViaPoints();
-
-  ASSERT_EQ(2u, planner.optimizer()->edges().size());
-  for (const auto* optimizer_edge : planner.optimizer()->edges())
+  for (int size = 0; size < 10; ++size)
   {
-    auto* edge = dynamic_cast<const teb_local_planner::EdgeViaPointDirection*>(optimizer_edge);
-    ASSERT_NE(nullptr, edge);
-    EXPECT_DOUBLE_EQ(12., edge->information()(0, 0));
-    EXPECT_DOUBLE_EQ(34., edge->information()(1, 1));
+    std::vector<geometry_msgs::PoseStamped> plan(size);
+    int goal_idx = 30 + size - 1;
+    for (int i = 0; i < size; ++i)
+      plan[i].pose.position.x = 30 + i;
+    const bool changed = teb_local_planner::reduceHorizon(plan, goal_idx, 100, 10);
+    EXPECT_EQ(size > 2, changed);
+    if (changed)
+    {
+      EXPECT_GE(plan.size(), 2u);
+      EXPECT_LT(plan.size(), static_cast<size_t>(size));
+      EXPECT_DOUBLE_EQ(goal_idx, plan.back().pose.position.x);
+    }
   }
 }
 
-TEST(TEBViaPointDirection, ReverseGraphComparesVehicleHeadingAgainstTravelPlusPi)
+TEST(TEBRecovery, FullVehicleFootprintStillRejectsObstacles)
 {
   teb_local_planner::TebConfig cfg;
-  cfg.robot.motion_direction_mode = -1;
-  cfg.trajectory.via_points_ordered = true;
-  cfg.optim.weight_viapoint = 0.;
-  cfg.optim.weight_viapoint_lateral = 12.;
-  cfg.optim.weight_viapoint_heading = 34.;
-
   teb_local_planner::ObstContainer obstacles;
-  teb_local_planner::ViaPointContainer via_points;
-  via_points.push_back(Eigen::Vector2d(-0.5, 0.));
-  via_points.push_back(Eigen::Vector2d(-1.5, 0.));
-
-  TestableTebOptimalPlanner planner(cfg, &obstacles);
-  planner.setViaPoints(&via_points);
+  teb_local_planner::TebOptimalPlanner planner(cfg, &obstacles);
   planner.teb().addPose(teb_local_planner::PoseSE2(0., 0., 0.));
-  planner.teb().addPoseAndTimeDiff(teb_local_planner::PoseSE2(-0.5, 0., 0.), 0.3);
-  planner.teb().addPoseAndTimeDiff(teb_local_planner::PoseSE2(-1., 0., 0.), 0.3);
-  planner.teb().addPoseAndTimeDiff(teb_local_planner::PoseSE2(-1.5, 0., 0.), 0.3);
-  planner.teb().addPoseAndTimeDiff(teb_local_planner::PoseSE2(-2., 0., 0.), 0.3);
-  planner.AddTEBVertices();
-  planner.AddEdgesViaPoints();
+  planner.teb().addPoseAndTimeDiff(teb_local_planner::PoseSE2(0.2, 0., 0.05), 0.4);
+  planner.teb().addPoseAndTimeDiff(teb_local_planner::PoseSE2(0.4, 0.02, 0.1), 0.4);
+  costmap_2d::Costmap2D map(200, 200, 0.05, -5., -5., 0);
+  base_local_planner::CostmapModel model(map);
+  std::vector<geometry_msgs::Point> footprint(4);
+  footprint[0].x = footprint[1].x = 0.9;
+  footprint[2].x = footprint[3].x = -0.9;
+  footprint[0].y = footprint[3].y = 0.5;
+  footprint[1].y = footprint[2].y = -0.5;
+  EXPECT_TRUE(planner.isTrajectoryFeasible(&model, footprint, 0.5, 1.03, 2));
+  unsigned int mx, my;
+  ASSERT_TRUE(map.worldToMap(0.9, 0., mx, my));
+  map.setCost(mx, my, costmap_2d::LETHAL_OBSTACLE);
+  EXPECT_FALSE(planner.isTrajectoryFeasible(&model, footprint, 0.5, 1.03, 2));
+}
 
-  ASSERT_EQ(2u, planner.optimizer()->edges().size());
-  for (auto* optimizer_edge : planner.optimizer()->edges())
+TEST(TEBVelocityCommand, DoesNotAverageAcrossForwardReverseCusps)
+{
+  for (const double direction : {-1., 1.})
   {
-    auto* edge = dynamic_cast<teb_local_planner::EdgeViaPointDirection*>(optimizer_edge);
-    ASSERT_NE(nullptr, edge);
-    edge->computeError();
-    EXPECT_NEAR(0., edge->error()[0], 1e-12);
-    EXPECT_NEAR(0., edge->error()[1], 1e-12);
+    teb_local_planner::TebConfig cfg;
+    cfg.robot.min_turning_radius = 1.35;
+    teb_local_planner::TebOptimalPlanner planner(cfg);
+    planner.teb().addPose(0., 0., 0.);
+    planner.teb().addPoseAndTimeDiff(direction * 0.18, 0., 0., 0.3);
+    planner.teb().addPoseAndTimeDiff(direction * -0.04, 0., 0., 0.3);
+    double vx, vy, omega;
+    ASSERT_TRUE(planner.getVelocityCommand(vx, vy, omega, 2));
+    EXPECT_NEAR(direction * 0.6, vx, 1e-12);
+    EXPECT_DOUBLE_EQ(0., vy);
+    EXPECT_DOUBLE_EQ(0., omega);
   }
 }
 
-namespace
+TEST(TEBVelocityCommand, RecordedM2TurnKeepsFirstGearAndTurningRadius)
 {
-
-double straightLineCommand(double initial_velocity,
-                           double weight_optimaltime,
-                           double weight_acc_lim_x,
-                           double maximum_velocity = 1.20)
-{
+  // Field capture: each segment has radius 1.35 m. Averaging across their
+  // cusp used to reverse the first command and collapse its radius to 0.23 m.
   teb_local_planner::TebConfig cfg;
-  cfg.trajectory.dt_ref = 0.3;
-  cfg.trajectory.dt_hysteresis = 0.03;
-  cfg.trajectory.min_samples = 3;
-  cfg.trajectory.max_samples = 500;
-  cfg.robot.max_vel_x = maximum_velocity;
-  cfg.robot.max_vel_x_backwards = 0.3;
-  cfg.robot.max_vel_theta = 0.9;
-  cfg.robot.acc_lim_x = 1.0;
-  cfg.robot.acc_lim_theta = 0.7;
   cfg.robot.min_turning_radius = 1.35;
-  cfg.optim.no_inner_iterations = 10;
-  cfg.optim.no_outer_iterations = 6;
-  cfg.optim.penalty_epsilon = 0.03;
-  cfg.optim.weight_max_vel_x = 5.0;
-  cfg.optim.weight_max_vel_theta = 10.0;
-  cfg.optim.weight_acc_lim_x = weight_acc_lim_x;
-  cfg.optim.weight_acc_lim_theta = 100.0;
-  cfg.optim.weight_kinematics_nh = 1000.0;
-  cfg.optim.weight_kinematics_forward_drive = 1000.0;
-  cfg.optim.weight_kinematics_turning_radius = 700.0;
-  cfg.optim.weight_optimaltime = weight_optimaltime;
-  cfg.optim.weight_shortest_path = 4.0;
-  cfg.optim.weight_obstacle = 50.0;
-  cfg.optim.weight_inflation = 0.2;
-  cfg.optim.weight_viapoint = 50.0;
-  cfg.optim.weight_viapoint_lateral = 200.0;
-  cfg.optim.weight_viapoint_heading = 100.0;
-
-  teb_local_planner::ObstContainer obstacles;
-  teb_local_planner::ViaPointContainer via_points;
-  for (double x = 0.3; x < 7.5; x += 0.3)
-    via_points.push_back(Eigen::Vector2d(x, 0.0));
-
-  TestableTebOptimalPlanner planner(cfg, &obstacles,
-      boost::make_shared<teb_local_planner::PointRobotFootprint>(),
-      teb_local_planner::TebVisualizationPtr(), &via_points);
-  geometry_msgs::Twist start_velocity;
-  start_velocity.linear.x = initial_velocity;
-  EXPECT_TRUE(planner.plan(teb_local_planner::PoseSE2(0.0, 0.0, 0.0),
-                           teb_local_planner::PoseSE2(7.5, 0.0, 0.0),
-                           &start_velocity, false));
-  double vx = 0.0;
-  double vy = 0.0;
-  double omega = 0.0;
-  EXPECT_TRUE(planner.getVelocityCommand(vx, vy, omega, 2));
-  EXPECT_NEAR(0.0, vy, 1.0e-6);
-  EXPECT_NEAR(0.0, omega, 1.0e-3);
-  return vx;
+  teb_local_planner::TebOptimalPlanner planner(cfg);
+  planner.teb().addPose(1.2381639998488156, -2.222195672230098,
+                       -2.0755298385083885);
+  planner.teb().addPoseAndTimeDiff(1.15853226852593, -2.3932582008963488,
+                                  -1.935716533014051, 0.361269271);
+  planner.teb().addPoseAndTimeDiff(1.2261756114370648, -2.149301105810842,
+                                  -1.7481108008635926, 0.390362014);
+  double vx, vy, omega;
+  ASSERT_TRUE(planner.getVelocityCommand(vx, vy, omega, 2));
+  EXPECT_NEAR(0.5222950887253943, vx, 1e-10);
+  EXPECT_NEAR(0.387005806243447, omega, 1e-10);
+  EXPECT_GT(vx / omega, 1.34);
+  EXPECT_LT(vx / omega, 1.36);
 }
 
-}  // namespace
-
-TEST(TEBStraightCruise, UsesWheelSpeedToReachConfiguredCeiling)
+TEST(TEBVelocityCommand, SameDirectionRetainsLookaheadSmoothing)
 {
-  const double falsely_stationary = straightLineCommand(0.0, 12.0, 10.0);
-  double vx = straightLineCommand(0.80, 12.0, 10.0);
+  for (const double direction : {-1., 1.})
+  {
+    teb_local_planner::TebConfig cfg;
+    cfg.robot.min_turning_radius = 1.35;
+    teb_local_planner::TebOptimalPlanner planner(cfg);
+    planner.teb().addPose(0., 0., 0.);
+    planner.teb().addPoseAndTimeDiff(direction * 0.1, 0., 0., 0.2);
+    planner.teb().addPoseAndTimeDiff(direction * 0.4, 0., 0., 0.4);
+    planner.teb().addPoseAndTimeDiff(direction * 0.2, 0., 0., 0.3);
+    double vx, vy, omega;
+    ASSERT_TRUE(planner.getVelocityCommand(vx, vy, omega, 2));
+    EXPECT_NEAR(direction * (0.4 / 0.6), vx, 1e-12);
+  }
+}
 
-  // A pose-only odometry source that always reports zero twist keeps every
-  // receding-horizon solve below cruise speed.  With the real M2 wheel speed,
-  // the same obstacle-free straight reaches the configured ceiling; normal
-  // ROS command saturation then provides the hard upper bound.
-  EXPECT_LT(falsely_stationary, 0.80);
-  EXPECT_GE(vx, 1.20);
-  double vy = 0.0;
-  double omega = 0.0;
-  TestableTebLocalPlannerROS::saturateVelocityCommand(
-      vx, vy, omega, 1.20, 0.30, 0.90, 0.0, true);
-  EXPECT_NEAR(1.20, vx, 1.0e-9);
-  EXPECT_DOUBLE_EQ(0.0, vy);
-  EXPECT_NEAR(0.0, omega, 1.0e-3);
+TEST(TEBVelocityCommand, LongLookaheadIncludesOnlyTimeBeforeFirstCusp)
+{
+  teb_local_planner::TebConfig cfg;
+  cfg.robot.min_turning_radius = 1.35;
+  teb_local_planner::TebOptimalPlanner planner(cfg);
+  planner.teb().addPose(0., 0., 0.);
+  planner.teb().addPoseAndTimeDiff(0.1, 0., 0., 0.1);
+  planner.teb().addPoseAndTimeDiff(0.3, 0., 0., 0.2);
+  planner.teb().addPoseAndTimeDiff(0.1, 0., 0., 0.3);
+  double vx, vy, omega;
+  ASSERT_TRUE(planner.getVelocityCommand(vx, vy, omega, 5));
+  EXPECT_NEAR(1., vx, 1e-12);
+}
+
+TEST(TEBVelocityCommand, LeadingStationaryIntervalDoesNotHideReverseCusp)
+{
+  teb_local_planner::TebConfig cfg;
+  cfg.robot.min_turning_radius = 1.35;
+  teb_local_planner::TebOptimalPlanner planner(cfg);
+  planner.teb().addPose(0., 0., 0.);
+  planner.teb().addPoseAndTimeDiff(0., 0., 0., 0.1);
+  planner.teb().addPoseAndTimeDiff(-0.18, 0., 0., 0.3);
+  planner.teb().addPoseAndTimeDiff(0.04, 0., 0., 0.3);
+  double vx, vy, omega;
+  ASSERT_TRUE(planner.getVelocityCommand(vx, vy, omega, 3));
+  EXPECT_NEAR(-0.45, vx, 1e-12);
+}
+
+TEST(TEBVelocityCommand, DifferentialDriveAndHolonomicBehaviorIsUnchanged)
+{
+  for (const bool holonomic : {false, true})
+  {
+    teb_local_planner::TebConfig cfg;
+    cfg.robot.min_turning_radius = holonomic ? 1.35 : 0.;
+    cfg.robot.max_vel_y = holonomic ? 0.4 : 0.;
+    teb_local_planner::TebOptimalPlanner planner(cfg);
+    planner.teb().addPose(0., 0., 0.);
+    planner.teb().addPoseAndTimeDiff(0.18, 0., 0., 0.3);
+    planner.teb().addPoseAndTimeDiff(-0.04, 0., 0., 0.3);
+    double vx, vy, omega;
+    ASSERT_TRUE(planner.getVelocityCommand(vx, vy, omega, 2));
+    EXPECT_NEAR(-0.04 / 0.6, vx, 1e-12);
+  }
 }
 
 int main(int argc, char** argv)

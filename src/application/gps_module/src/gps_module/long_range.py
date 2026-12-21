@@ -39,13 +39,7 @@ def gps_to_xy(latitude, longitude, origin_latitude, origin_longitude):
         origin_latitude, origin_longitude
     )
     d_lat = math.radians(latitude - origin_latitude)
-    longitude_delta = longitude - origin_longitude
-    # Adjacent points can straddle +180/-180; keep the shorter east/west arc.
-    if longitude_delta > 180.0:
-        longitude_delta -= 360.0
-    elif longitude_delta < -180.0:
-        longitude_delta += 360.0
-    d_lon = math.radians(longitude_delta)
+    d_lon = math.radians(longitude - origin_longitude)
     reference_latitude = math.radians(origin_latitude)
     x = EARTH_RADIUS_M * d_lon * math.cos(reference_latitude)
     y = EARTH_RADIUS_M * d_lat
@@ -103,7 +97,7 @@ class RollingGoalRoute:
         final_x,
         final_y,
         lookahead_distance=15.0,
-        advance_distance=5.0,
+        advance_distance=8.0,
     ):
         self.final_x = _finite_number("final_x", final_x)
         self.final_y = _finite_number("final_y", final_y)
@@ -144,7 +138,7 @@ class RollingGoalRoute:
         ):
             return True
 
-        # A detour can pass the subgoal outside its 5m radius. Advance once the
+        # A detour can pass the subgoal outside its advance radius. Advance once the
         # vehicle has made the same radial progress expected on the straight
         # route, or has crossed the plane through the subgoal perpendicular to
         # the remaining route, so move_base is never asked to turn back.

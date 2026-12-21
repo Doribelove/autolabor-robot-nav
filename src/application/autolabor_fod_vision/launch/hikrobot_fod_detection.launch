@@ -1,4 +1,5 @@
 <launch>
+  <arg name="camera_driver" default="hikrobot"/>
   <!--
     The camera driver is expected to be running already by default. Set
     start_camera:=true only when /fod_camera/driver is not running.
@@ -19,12 +20,15 @@
   <arg name="expected_model_sha256"
        default="7bf99d4c61343e8cdb37289f2eece6cf18342b508f9b7f80723592edce398500"/>
   <arg name="detector_python"
-       default="$(find autolabor_fod_vision)/../../../.venv/fod_yolo/bin/python3"/>
-  <arg name="image_quality_python" default="$(arg detector_python)"/>
+       default="$(env HOME)/python_env/fod_yolo/bin/python3"/>
   <arg name="device" default="auto"/>
-  <arg name="image_size" default="640"/>
-  <arg name="confidence" default="0.20"/>
-  <arg name="iou" default="0.45"/>
+  <!-- Airport operation prioritizes recall. Explicit arguments still override. -->
+  <arg name="detector_profile" default="airport_recall"/>
+  <arg name="image_size" default="$(eval 960 if arg('detector_profile') == 'airport_recall' else 640)"/>
+  <arg name="confidence" default="$(eval 0.10 if arg('detector_profile') == 'airport_recall' else 0.25)"/>
+  <arg name="iou" default="$(eval 0.60 if arg('detector_profile') == 'airport_recall' else 0.45)"/>
+  <arg name="agnostic_nms" default="$(eval arg('detector_profile') == 'airport_recall')"/>
+  <arg name="stabilize_preview" default="$(eval arg('detector_profile') == 'airport_recall')"/>
   <arg name="max_detections" default="100"/>
   <arg name="required_class_names"
        default="Metal,Soft,Plastic,Wire,Tool,w"/>
@@ -47,7 +51,6 @@
           type="fod_image_quality_controller_node.py"
           name="fod_image_quality_controller"
           output="screen"
-          launch-prefix="$(arg image_quality_python)"
           respawn="false">
       <rosparam command="load"
                 file="$(find autolabor_fod_vision)/config/image_quality_controller.yaml"/>
@@ -71,6 +74,9 @@
     <arg name="confidence" value="$(arg confidence)"/>
     <arg name="iou" value="$(arg iou)"/>
     <arg name="max_detections" value="$(arg max_detections)"/>
+    <arg name="detector_profile" value="$(arg detector_profile)"/>
+    <arg name="agnostic_nms" value="$(arg agnostic_nms)"/>
+    <arg name="stabilize_preview" value="$(arg stabilize_preview)"/>
     <arg name="smoke_test_only" value="false"/>
     <arg name="required_class_names" value="$(arg required_class_names)"/>
     <arg name="enable_projection" value="$(arg enable_projection)"/>
@@ -78,4 +84,22 @@
     <arg name="tracking_frame" value="$(arg tracking_frame)"/>
     <arg name="allowed_class_names" value="$(arg required_class_names)"/>
   </include>
+  <rosparam if="$(eval arg('camera_driver') == 'zed')" command="load"
+            ns="/fod_detector"
+            file="$(find autolabor_fod_vision)/../../../config/fod_zed_ground_roi.yaml"/>
+  <param name="/fod_detector/use_registered_depth"
+         value="$(eval arg('camera_driver') == 'zed')"/>
+  <param if="$(optenv FOD_AIRPORT_CANDIDATES 0)" name="/fod_detector/airport_filter_file"
+         value="$(find autolabor_fod_vision)/config/airport_candidates_v1.yml.gz"/>
+  <node if="$(eval arg('camera_driver') == 'zed')"
+        pkg="autolabor_fod_vision" type="fod_person_risk_node.py"
+        name="fod_person_risk" output="screen" launch-prefix="$(arg detector_python)">
+    <env name="PYTHONNOUSERSITE" value="1"/>
+    <env name="YOLO_OFFLINE" value="true"/>
+    <env name="YOLO_AUTOINSTALL" value="false"/>
+    <env name="OMP_NUM_THREADS" value="1"/>
+    <env name="OPENBLAS_NUM_THREADS" value="1"/>
+    <param name="weights" value="$(find autolabor_fod_vision)/../../yolo/yolo11n.pt"/>
+    <rosparam command="load" file="$(find autolabor_fod_vision)/../../../config/fod_zed_ground_roi.yaml"/>
+  </node>
 </launch>
