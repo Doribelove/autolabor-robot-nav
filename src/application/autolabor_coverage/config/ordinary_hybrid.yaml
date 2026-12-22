@@ -1,0 +1,18 @@
+# Ordinary point-to-point goals and coverage entry/inter-region navigation.
+# Enforced sweeps and dedicated transitions retain their task-owned hand-off.
+planning_timeout: 0.8
+motion_step: 0.30
+collision_check_step: 0.05
+state_resolution: 0.15
+heading_bins: 72
+steering_samples: 5
+max_expansions: 120000
+heuristic_weight: 1.15
+analytic_improvement_timeout: 0.03
+analytic_gearchange_improvement_timeout: 0.08
+analytic_connector_improvement_timeout: 0.06
+# Prefer facing the destination; short reverse adjustments remain available.
+reverse_cost_weight: 4.0
+# Retain the collision-checked route through small tracking deviations.
+cache_max_deviation: 0.60
+cache_max_heading_error: 0.60

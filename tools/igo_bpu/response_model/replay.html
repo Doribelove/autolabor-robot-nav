@@ -1,0 +1,21 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>IGO 增强模型对照实验</title>
+<style>body{font:16px system-ui,'Microsoft YaHei',sans-serif;margin:24px auto;max-width:1120px;color:#173246;background:#f5f7fa}h1{font-size:27px}p{line-height:1.7}select,button{font:inherit;padding:8px;margin:5px}canvas{width:100%;background:white;border-radius:12px}table{border-collapse:collapse;width:100%;background:white;margin:14px 0}td,th{text-align:left;padding:10px;border-bottom:1px solid #e1e8ef}small{color:#526779}#slider{width:70%}</style>
+<h1>更复杂的预测模型，会让 IGO 走得更好吗？</h1>
+<p>这是独立车辆模型中的离线闭环对照。蓝色为当前物理预测，橙色加入车速与转角学习补偿，绿色只加入车速补偿。三种方案使用相同的全局参考、车体约束和终点容差。轨迹不是实车新测试。</p>
+<select id="scene"></select><button id="play">播放 / 暂停</button><input type="range" id="slider" min="0" max="1000" value="1000"><span id="clock"></span>
+<canvas id="plot" width="1080" height="620"></canvas><div id="table"></div>
+<small>矩形为含规划余量的车辆外廓，灰色格子为输入地图中的障碍/未知格。横纵坐标单位为米。拖动进度条可按同一模拟时间比较三种方案。本文件离线运行，不连接车辆。</small>
+<script>
+const DATA=__DATA__,colors={baseline:'#1767ad',full:'#df711b',speed:'#20936b'},labels={baseline:'当前物理预测',full:'速度＋转角补偿',speed:'仅速度补偿'},scene=document.getElementById('scene'),slider=document.getElementById('slider'),canvas=document.getElementById('plot'),ctx=canvas.getContext('2d');let playing=false;
+const names={leg2_stall:'实测停滞位置：第二段',yaw90_stall:'实测停滞位置：90°调姿',straight7:'前进7米',fixed_reverse2:'倒车2米'};
+for(const key of Object.keys(DATA)){const [plant,n]=key.split('/');const o=document.createElement('option');o.value=key;o.textContent=(plant==='nominal'?'名义响应 / ':'慢响应 / ')+names[n];scene.append(o)}
+function draw(){const d=DATA[scene.value],all=Object.values(d.paths),duration=Math.max(...all.map(p=>p.summary.duration)),t=duration*slider.value/1000;document.getElementById('clock').textContent=t.toFixed(1)+' s';ctx.clearRect(0,0,1080,620);const [lo,hi]=d.bounds,s=Math.min(960/(hi[0]-lo[0]),510/(hi[1]-lo[1])),ox=(1080-(hi[0]-lo[0])*s)/2,oy=(620-(hi[1]-lo[1])*s)/2;
+const xy=(x,y)=>[ox+(x-lo[0])*s,620-oy-(y-lo[1])*s];ctx.font='13px sans-serif';ctx.lineWidth=1;
+for(let x=Math.ceil(lo[0]);x<=hi[0];x++){const a=xy(x,lo[1]),b=xy(x,hi[1]);ctx.strokeStyle='#e7edf2';ctx.beginPath();ctx.moveTo(...a);ctx.lineTo(...b);ctx.stroke();ctx.fillStyle='#637b8b';ctx.fillText(x.toString(),a[0],a[1]+20)}
+for(let y=Math.ceil(lo[1]);y<=hi[1];y++){const a=xy(lo[0],y),b=xy(hi[0],y);ctx.strokeStyle='#e7edf2';ctx.beginPath();ctx.moveTo(...a);ctx.lineTo(...b);ctx.stroke();ctx.fillStyle='#637b8b';ctx.fillText(y.toString(),a[0]-25,a[1])}
+ctx.fillStyle='#919da8';for(const q of d.obstacles){const a=xy(...q),w=d.resolution*s;ctx.fillRect(a[0]-w/2,a[1]-w/2,w,w)}
+const goal=xy(...d.goal);ctx.strokeStyle='#9c1739';ctx.lineWidth=2;ctx.beginPath();ctx.arc(...goal,.5*s,0,Math.PI*2);ctx.stroke();ctx.beginPath();ctx.moveTo(...goal);ctx.lineTo(...xy(d.goal[0]+.8*Math.cos(d.goal[2]),d.goal[1]+.8*Math.sin(d.goal[2])));ctx.stroke();
+let rows='';for(const [mode,p]of Object.entries(d.paths)){ctx.strokeStyle=colors[mode];ctx.lineWidth=2.5;const index=Math.min(p.states.length-1,Math.floor(t/p.dt));ctx.beginPath();p.states.slice(0,index+1).forEach((q,i)=>{const a=xy(q[0],q[1]);i?ctx.lineTo(...a):ctx.moveTo(...a)});ctx.stroke();const q=p.states[index];ctx.beginPath();d.footprint.forEach((v,i)=>{const a=xy(q[0]+v[0]*Math.cos(q[2])-v[1]*Math.sin(q[2]),q[1]+v[0]*Math.sin(q[2])+v[1]*Math.cos(q[2]));i?ctx.lineTo(...a):ctx.moveTo(...a)});ctx.closePath();ctx.stroke();const z=p.summary;rows+=`<tr><td style="color:${colors[mode]}">${labels[mode]}</td><td>${z.duration.toFixed(2)} s</td><td>${z.gear_switches}</td><td>${z.xy.toFixed(3)} m</td><td>${(z.yaw*180/Math.PI).toFixed(1)}°</td><td>${q[3].toFixed(2)} m/s</td></tr>`}
+document.getElementById('table').innerHTML='<table><tr><th>方案</th><th>到达并停稳</th><th>换向次数</th><th>终点位置差</th><th>终点朝向差</th><th>当前车速</th></tr>'+rows+'</table>';}
+scene.onchange=()=>{playing=false;slider.value=1000;draw()};slider.oninput=draw;document.getElementById('play').onclick=()=>{if(slider.value>=1000)slider.value=0;playing=!playing};setInterval(()=>{if(playing){slider.value=Math.min(1000,+slider.value+3);if(slider.value>=1000)playing=false;draw()}},50);draw();
+</script></html>

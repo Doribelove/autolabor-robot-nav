@@ -1,0 +1,12 @@
+{
+  "schema": "conbine.bev.ground_filter.v1",
+  "enabled": true,
+  "classes": {
+    "cigarette": {"min_ground_fraction": 0.65, "max_contact_width_m": 0.18, "max_apparent_height_m": 0.15, "max_ground_diagonal_m": 0.22},
+    "paper": {"min_ground_fraction": 0.55, "max_contact_width_m": 0.85, "max_apparent_height_m": 0.40},
+    "leaf": {"min_ground_fraction": 0.65, "max_contact_width_m": 0.50, "max_apparent_height_m": 0.30},
+    "stone": {"min_ground_fraction": 0.60, "max_contact_width_m": 0.35, "max_apparent_height_m": 0.30},
+    "bottle": {"min_ground_fraction": 0.0, "max_contact_width_m": 0.35, "max_apparent_height_m": 0.65}
+  },
+  "note": "Calibrated ray-plane candidate area and apparent box size, not a measured object height or semantic floor segmentation. Standing bottles may extend above the horizon while their feet remain on the ground. No depth input."
+}

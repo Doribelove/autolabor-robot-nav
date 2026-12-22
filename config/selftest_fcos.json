@@ -1,0 +1,253 @@
+{
+  "schema": "conbine.selftest.fcos.v1",
+  "task": "2026挑战杯自测规程3.8垃圾识别",
+  "required_classes": [
+    "cigarette",
+    "paper",
+    "leaf",
+    "stone",
+    "bottle",
+    "person"
+  ],
+  "trash_classes": [
+    "cigarette",
+    "paper",
+    "leaf",
+    "stone",
+    "bottle"
+  ],
+  "non_trash_classes": [
+    "person"
+  ],
+  "minimum_recognized_classes": 3,
+  "active_model": "trained_selftest6",
+  "active_classes": {
+    "0": "cigarette",
+    "1": "paper",
+    "2": "leaf",
+    "3": "stone",
+    "4": "bottle",
+    "5": "person"
+  },
+  "cleaning_classes": [
+    "cigarette",
+    "paper",
+    "leaf",
+    "stone",
+    "bottle"
+  ],
+  "confidence": 0.4,
+  "class_score_threshold": 0.05,
+  "nms_iou": 0.6,
+  "training_required": [],
+  "class_note": "Six learned classes from the pinned float checkpoint; person is never cleaning trash.",
+  "deployment_stage": "garage_target_bpu_validated_on_saved_inputs",
+  "deployment": {
+    "model": "/userdata/conbine_navigation/models/fcos_garage/d6f35babec32c8fc8312685acccd22a28fac06c86a141484f1bc5c86bd214fb6/model.hbm",
+    "model_sha256": "d6f35babec32c8fc8312685acccd22a28fac06c86a141484f1bc5c86bd214fb6",
+    "model_name": "fcos_selftest6",
+    "library": "/map/conbine_navigation/fcos-binding-qZs7nf9Y/tensor_executor.so",
+    "library_sha256": "f28f55288156b95236762dcf6b57c620bf8465b9961295485591bd9f672c1d23",
+    "runtime_library_path": "/map/conbine_navigation/fcos-binding-qZs7nf9Y/lib",
+    "architecture": "official",
+    "strides": [
+      8,
+      16,
+      32,
+      64,
+      128
+    ],
+    "input_size": 1280,
+    "preprocess_workers": 4,
+    "float_input_contract": "normalized_yuv444",
+    "compiler_preprocessing": {
+      "mean": 128.0,
+      "scale": 0.0078125
+    },
+    "checkpoint_sha256": "5b2f5b853bf88a8318e56c65c337c5b53df7c378ee82689fe63d38fdf99da362"
+  },
+  "class_confidence_thresholds": {
+    "cigarette": 0.62,
+    "paper": 0.6082130074501038,
+    "leaf": 0.4,
+    "stone": 0.58,
+    "bottle": 0.39562660455703735,
+    "person": 0.5126294493675232
+  },
+  "threshold_selection": {
+    "source": "Actual JPEG94 BPU validation protocol; person uses original public validation",
+    "vehicle_report_sha256": "5af45d5e5853fcf61451eda8f37f653d98e5cf1f39d59181693691fb55fd26fb",
+    "public_report_sha256": "51f3fc4610675ffc1c9ed27ece9685b89a69c0b96274ebe1da3b25221b9c6d01",
+    "operating_points": {
+      "cigarette": {
+        "threshold": 0.5677410960197449,
+        "tp": 100,
+        "fp": 0,
+        "precision": 1.0,
+        "recall": 1.0
+      },
+      "paper": {
+        "threshold": 0.6082130074501038,
+        "tp": 12,
+        "fp": 1,
+        "precision": 0.9230769230769231,
+        "recall": 1.0
+      },
+      "leaf": {
+        "threshold": 0.4579240381717682,
+        "tp": 186,
+        "fp": 27,
+        "precision": 0.8732394366197183,
+        "recall": 0.7530364372469636
+      },
+      "stone": {
+        "threshold": 0.3158809244632721,
+        "tp": 9,
+        "fp": 1,
+        "precision": 0.9,
+        "recall": 1.0
+      },
+      "bottle": {
+        "threshold": 0.39562660455703735,
+        "tp": 23,
+        "fp": 3,
+        "precision": 0.8846153846153846,
+        "recall": 0.7931034482758621
+      },
+      "person": {
+        "threshold": 0.5126294493675232,
+        "tp": 78,
+        "fp": 3,
+        "precision": 0.9629629629629629,
+        "recall": 1.0
+      }
+    },
+    "final_test_used": false,
+    "fallback_rule": "Validation bestF1 only if no P85/R75 operating point; actual point values retained",
+    "evaluated_model_sha256": "fefcced06d575f0a9539b2632e47e8519c4b616a41175c9420c92e0ec67b626a",
+    "reused_without_retuning_for_model_sha256": "d6f35babec32c8fc8312685acccd22a28fac06c86a141484f1bc5c86bd214fb6"
+  },
+  "user_acceptance": {
+    "quote": "效果足够了,足够好了",
+    "mode": "Keep current measured version; do not continue numerical optimization",
+    "previous_numeric_targets_are_not_claimed_met": true,
+    "applies_to_model_sha256": "fefcced06d575f0a9539b2632e47e8519c4b616a41175c9420c92e0ec67b626a"
+  },
+  "runtime_threshold_adjustments": [
+    {
+      "at": "2026-11-09T11:08:02.383068+08:00",
+      "requested_by_user": "识别框有点敏感,把雨伞也识别进去了,可以适当增大阈值",
+      "class": "stone",
+      "before": 0.3158809244632721,
+      "after": 0.6,
+      "reason": "Live umbrella misclassified as stone at about0.47-0.52 confidence; increase the stone display/observation threshold. Model weights unchanged.",
+      "source": "live_scene_manual_adjustment",
+      "previous_profile_backup": "/home/slam/robot_j6m_ws_conbine/validation/bpu6_threshold_20261109_110802/selftest_fcos.before.json",
+      "new_validation_precision_recall_measured": false
+    },
+    {
+      "at": "2026-11-09T15:54:13.504573+08:00",
+      "class": "stone",
+      "before": 0.6,
+      "after": 0.58,
+      "source": "saved_actual_J6M_BPU_known_scene_retest",
+      "reason": "Joint score-threshold and same-class second NMS tuning; model weights unchanged.",
+      "previous_profile_backup": "runtime/fcos_lowcost_20261109/selftest_fcos.before.json",
+      "new_validation_precision_recall_measured": true
+    },
+    {
+      "at": "2026-11-09T15:54:13.504573+08:00",
+      "class": "leaf",
+      "before": 0.4579240381717682,
+      "after": 0.4,
+      "source": "saved_actual_J6M_BPU_known_scene_retest",
+      "reason": "Joint score-threshold and same-class second NMS tuning; model weights unchanged.",
+      "previous_profile_backup": "runtime/fcos_lowcost_20261109/selftest_fcos.before.json",
+      "new_validation_precision_recall_measured": true
+    },
+    {
+      "at": "2026-11-09T16:24:09.960792+08:00",
+      "class": "leaf",
+      "before": 0.4,
+      "after": 0.318,
+      "source": "same_HBM_actual_BPU_output_Gaussian_Soft_NMS",
+      "reason": "Replace leaf hard NMS with Gaussian sigma0.5; threshold applies to decayed scores. Stone and other classes unchanged.",
+      "previous_profile_backup": "runtime/fcos_soft_integration_20261109/selftest_fcos.before.json",
+      "new_validation_precision_recall_measured": true
+    },
+    {
+      "at": "2026-11-10T11:02:26.579079+08:00",
+      "class": "cigarette",
+      "before": 0.5677410960197449,
+      "after": 0.62,
+      "source": "20261110_live_background_false_positives",
+      "reason": "Moderate threshold increase plus calibrated ground-region/size filtering. Higher candidate thresholds were rejected after cached positive-sample review.",
+      "new_validation_precision_recall_measured": false,
+      "previous_profile_backup": "validation/ground_detection_20261110/selftest_fcos.json.before"
+    },
+    {
+      "at": "2026-11-10T11:02:26.579079+08:00",
+      "class": "leaf",
+      "before": 0.318,
+      "after": 0.4,
+      "source": "20261110_live_background_false_positives",
+      "reason": "Moderate threshold increase plus calibrated ground-region/size filtering. Higher candidate thresholds were rejected after cached positive-sample review.",
+      "new_validation_precision_recall_measured": false,
+      "previous_profile_backup": "validation/ground_detection_20261110/selftest_fcos.json.before"
+    }
+  ],
+  "class_nms_iou": {
+    "stone": 0.3
+  },
+  "postprocessing_tuning": {
+    "at": "2026-11-09T16:24:09.960792+08:00",
+    "status": "enabled_for_next_detector_start",
+    "report": "docs/reports/FCOS_SOFT_NMS_20261109.md",
+    "original_model_and_worker_unchanged": true,
+    "classes_changed": [
+      "leaf"
+    ],
+    "second_nms_position": "native NMS0.6, then host stone hard NMS0.3 / leaf Gaussian Soft-NMS sigma0.5, then per-class confidence thresholds",
+    "score_semantics": "Leaf confidence is Gaussian-decayed; original score is retained as soft_nms_input_confidence when changed.",
+    "evaluation_scope": "Known-scene tuning on the original physical-object images and splits. Leaf24 val/247 GT.",
+    "leaf_full_candidate_ap50": 0.870985321963349,
+    "retrained": false,
+    "recompiled": false
+  },
+  "class_soft_nms": {
+    "leaf": {
+      "sigma": 0.5,
+      "score_floor": 0.05
+    }
+  },
+  "postprocessing_history": [
+    {
+      "at": "2026-11-09T15:54:13.504573+08:00",
+      "status": "enabled_for_next_detector_start",
+      "report": "docs/reports/FCOS_LOWCOST_20261109.md",
+      "original_model_and_worker_unchanged": true,
+      "second_nms_position": "host after native NMS=0.6, before per-class confidence filtering",
+      "classes_changed": [
+        "leaf",
+        "stone"
+      ],
+      "evaluation_scope": "Known-scene tuning on user-supplied physical objects; 16 stone test images/46 GT, 24 leaf val images/247 GT. Original splits and labels unchanged.",
+      "leaf_ap_candidate_policy": "Same saved BPU tensors, max1000/class gate0.05; max300 AP identical. Production request floor already avoids the cap.",
+      "independent_leaf_ap_check": "runtime/fcos_lowcost_20261109/leaf_independent_verification/pycocotools_verification.json",
+      "retrained": false,
+      "recompiled": false
+    }
+  ],
+  "garage_model_update": {
+    "training_epoch": 4,
+    "training_data": "runtime/fcos_garage_20261114/data_v2",
+    "validation": "validation/fcos_garage_switch_20261114/comparison_summary.json",
+    "previous_profile": "validation/fcos_garage_switch_20261114/before/selftest_fcos.json",
+    "thresholds_changed": false,
+    "final_test_used": false,
+    "labels": "Garage AI-redrawn validation labels; same garage objects, not independent human ground truth",
+    "activation_requested_by_user": "很好,现在按你的建议切换新模型",
+    "activated_at": "2026-11-14T20:20:38.396662+08:00",
+    "comparison_summary_sha256": "fa952dd110baaf70e0a43ed959b68cb63c1dbb372fbd66920f66e7f912c61357"
+  }
+}
