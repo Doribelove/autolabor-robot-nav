@@ -1,11 +1,13 @@
 # AGX 与 J6M 双机项目备份
 
-这两个目录保存了 2026 年 12 月 22 日在 AGX 上核对的两套工作区。选定版本时请看下表。分支根目录保留原有的双机工程和项目展示。
+下表列出 2026 年 12 月 22 日在 AGX 上核对的两套双机工作区。每个 ZIP 只含对应版本。
 
-| 版本 | 主要用途 | 本机分支及基线提交 |
-| --- | --- | --- |
-| [9 月稳定版](robot_j6m_ws_navigation_20260907/) | FAST-LIO、已知地图 ICP 定位、Hybrid A* 转场、TEB 和区域覆盖清扫 | `0914` · `5d1028efa93cf34d2179b03384085c87a456402a` |
-| [11 月综合版](robot_j6m_ws_conbine/) | 单 MID360、四路环视与 BEV、J6M 前视六类 FCOS、IGO 规划、Qt 自测、语音与区域清扫 | `1027` · `b6c37394d61da3b8af2f0ebe213e2685c122cd9f` |
+| 版本 | 主要用途 | 本机分支及基线提交 | 下载 |
+| --- | --- | --- | --- |
+| [9 月稳定版](robot_j6m_ws_navigation_20260907/) | FAST-LIO、已知地图 ICP 定位、Hybrid A* 转场、TEB 和区域覆盖清扫 | `0914` · `5d1028efa93cf34d2179b03384085c87a456402a` | [下载 ZIP](https://github.com/Doribelove/autolabor-robot-nav/archive/refs/tags/v1.0.zip) |
+| [11 月综合版](robot_j6m_ws_conbine/) | 单 MID360、四路环视与 BEV、J6M 前视六类 FCOS、IGO 规划、Qt 自测、语音与区域清扫 | `1027` · `b6c37394d61da3b8af2f0ebe213e2685c122cd9f` | [下载 ZIP](https://github.com/Doribelove/autolabor-robot-nav/archive/refs/tags/v2.0.zip) |
+
+AGX 单机项目见 [v3.0 · 机场验收版](https://github.com/Doribelove/autolabor-robot-nav/releases/tag/v3.0)，可单独[下载 v3.0 ZIP](https://github.com/Doribelove/autolabor-robot-nav/archive/refs/tags/v3.0.zip)。
 
 两个目录都包含基线提交之后的本地修改。9 月版保留 29 个已改文件、23 个新增文件及现场 Livox 的 ROS 1 包清单。11 月版保留 92 个已改文件和 146 个新增文件。目录名 `conbine` 沿用项目原拼写。不要把两份 `src` 合并编译，父目录的 `CATKIN_IGNORE` 用于防止根工程重复发现同名 ROS 包。
 
@@ -25,7 +27,7 @@
 
 ## 下载与离线核对
 
-在新的空目录里运行以下命令。检查不会启动车辆或连接 J6M。
+阅读或使用单个版本时，点击表中的 ZIP 即可。需要同时获取两套工作区和逐文件校验清单时，在新的空目录里运行以下命令。检查不会启动车辆或连接 J6M。
 
 ```bash
 git clone --depth 1 --single-branch --branch robot_j6m_ws https://github.com/Doribelove/autolabor-robot-nav.git dual-host-backup

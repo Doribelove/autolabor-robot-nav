@@ -9,9 +9,15 @@ TEB 局部规划、垃圾检测与深度定位连接到同一套 ROS Noetic 任�
 [在线作品集](https://doribelove.github.io/projects/#autolabor) ·
 [双机架构](docs/ARCHITECTURE.md)
 
-**双机工作区备份（2026-12-22）**  [9 月稳定版](versions/robot_j6m_ws_navigation_20260907/) · [11 月综合版](versions/robot_j6m_ws_conbine/) · [版本对照、下载及校验说明](versions/README.md)
+## 版本下载
 
-两套工作区独立保存在 `versions/` 下，包含现场未提交的源码修改。原分支根目录的工程和下方项目展示继续保留。
+| 版本 | 硬件 | 主要功能 | 下载 |
+| --- | --- | --- | --- |
+| [v3.0 · 机场验收版](https://github.com/Doribelove/autolabor-robot-nav/releases/tag/v3.0) | AGX Orin 单机 | 双天线 GNSS 定位、机场异物识别与回收 | [下载 ZIP](https://github.com/Doribelove/autolabor-robot-nav/archive/refs/tags/v3.0.zip) |
+| [v2.0 · 11 月综合版](https://github.com/Doribelove/autolabor-robot-nav/releases/tag/v2.0) | J6M + AGX Orin | 四路环视 BEV、前视 FCOS 检测、IGO 规划 | [下载 ZIP](https://github.com/Doribelove/autolabor-robot-nav/archive/refs/tags/v2.0.zip) |
+| [v1.0 · 9 月稳定版](https://github.com/Doribelove/autolabor-robot-nav/releases/tag/v1.0) | J6M + AGX Orin | FAST-LIO 建图、ICP 定位、分区覆盖清扫 | [下载 ZIP](https://github.com/Doribelove/autolabor-robot-nav/archive/refs/tags/v1.0.zip) |
+
+**双机源码**　[9 月稳定版](versions/robot_j6m_ws_navigation_20260907/) · [11 月综合版](versions/robot_j6m_ws_conbine/) · [版本对照与校验](versions/README.md)
 
 ![Autolabor M2 整车与已安装的刷扫收集机构](docs/media/autolabor-robot.jpg)
 
