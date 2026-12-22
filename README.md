@@ -11,7 +11,19 @@
 | 操作台 | Qt 综合地图与 5 米相机视野、转向自检、完整录包、远程任务排序、取消及返航 |
 | 平台联调 | FOD-102 定向收件、首单手动启动、后续任务排队、回收结果上报 |
 
+## 版本下载
+
+| 版本 | 硬件 | 主要功能 | 下载 |
+| --- | --- | --- | --- |
+| [v3.0 · 机场验收版](https://github.com/Doribelove/autolabor-robot-nav/releases/tag/v3.0) | AGX Orin 单机 | 双天线 GNSS 定位、机场异物识别与回收 | [下载 ZIP](https://github.com/Doribelove/autolabor-robot-nav/archive/refs/tags/v3.0.zip) |
+| [v2.0 · 11 月综合版](https://github.com/Doribelove/autolabor-robot-nav/releases/tag/v2.0) | J6M + AGX Orin | 四路环视 BEV、前视 FCOS 检测、IGO 规划 | [下载 ZIP](https://github.com/Doribelove/autolabor-robot-nav/archive/refs/tags/v2.0.zip) |
+| [v1.0 · 9 月稳定版](https://github.com/Doribelove/autolabor-robot-nav/releases/tag/v1.0) | J6M + AGX Orin | FAST-LIO 建图、ICP 定位、分区覆盖清扫 | [下载 ZIP](https://github.com/Doribelove/autolabor-robot-nav/archive/refs/tags/v1.0.zip) |
+
+[双机版对照与校验说明](https://github.com/Doribelove/autolabor-robot-nav/blob/robot_j6m_ws/versions/README.md) · [全部发布记录](https://github.com/Doribelove/autolabor-robot-nav/releases)
+
 ## 获取与部署
+
+解压 v3.0 后进入工作区根目录，或用 Git 获取 `main` 分支的最新源码。
 
 ```bash
 git clone --depth 1 --branch main https://github.com/Doribelove/autolabor-robot-nav.git robot_ws_agx
