@@ -1,0 +1,75 @@
+<launch>
+  <!-- Only used inside validate_igo.sh's private network/PID namespace. -->
+  <arg name="output"/>
+  <arg name="controller_frequency" default="10.0"/>
+  <arg name="planner_frequency" default="1.0"/>
+  <arg name="local_window" default="20.0"/>
+  <arg name="xy_tolerance" default="0.20"/>
+  <arg name="yaw_tolerance" default="0.25"/>
+  <arg name="long_route" default="false"/>
+  <arg name="global_planner" default="navfn"/>
+  <arg name="response_plant" default="false"/>
+  <arg name="replay_fixture" default=""/>
+  <node pkg="igo_local_planner" type="ros_simulation.py" name="igo_simulated_vehicle" output="screen" required="true">
+    <param name="output" value="$(arg output)"/>
+    <param name="long_route" value="$(arg long_route)"/>
+    <param name="global_planner" value="$(arg global_planner)"/>
+    <param name="response_plant" value="$(arg response_plant)"/>
+    <param name="replay_fixture" value="$(arg replay_fixture)"/>
+  </node>
+  <node pkg="move_base" type="move_base" name="move_base" output="screen">
+    <param name="base_local_planner" value="igo_local_planner/IGOLocalPlannerROS"/>
+    <param name="base_global_planner" value="$(eval 'autolabor_coverage/CoverageGlobalPlanner' if arg('global_planner') == 'hybrid_astar' else 'navfn/NavfnROS')"/>
+    <param name="local_planner_namespace" value="/move_base/IGOLocalPlannerROS"/>
+    <param name="CoverageGlobalPlanner/ordinary_planner" value="$(arg global_planner)"/>
+    <param name="CoverageGlobalPlanner/tuning_state_file" value="/tmp/ros-home/hybrid_tuning.json"/>
+    <rosparam if="$(eval arg('global_planner') == 'hybrid_astar')"
+              file="$(find autolabor_coverage)/config/ordinary_hybrid.yaml" ns="CoverageGlobalPlanner/ordinary_hybrid"/>
+    <param name="controller_frequency" value="$(arg controller_frequency)"/>
+    <env name="OMP_WAIT_POLICY" value="PASSIVE"/>
+    <param name="planner_frequency" value="$(arg planner_frequency)"/>
+    <param name="controller_patience" value="3.0"/>
+    <param name="recovery_behavior_enabled" value="false"/>
+    <rosparam file="$(find igo_local_planner)/config/igo.yaml"/>
+    <rosparam>
+      IGOLocalPlannerROS:
+        odom_topic: /odom
+        xy_goal_tolerance: 0.20
+        yaw_goal_tolerance: 0.25
+      global_costmap:
+        global_frame: map
+        robot_base_frame: base_link
+        update_frequency: 10.0
+        publish_frequency: 2.0
+        transform_tolerance: 0.5
+        footprint: [[1.22,0.35],[1.22,-0.35],[-0.52,-0.35],[-0.52,0.35]]
+        footprint_padding: 0.10
+        plugins: [{name: static, type: "costmap_2d::StaticLayer"}, {name: inflation, type: "costmap_2d::InflationLayer"}]
+        inflation: {inflation_radius: 0.6, cost_scaling_factor: 3.0}
+      local_costmap:
+        global_frame: map
+        robot_base_frame: base_link
+        update_frequency: 10.0
+        publish_frequency: 2.0
+        transform_tolerance: 0.5
+        rolling_window: true
+        width: 20.0
+        height: 20.0
+        resolution: 0.10
+        footprint: [[1.22,0.35],[1.22,-0.35],[-0.52,-0.35],[-0.52,0.35]]
+        footprint_padding: 0.10
+        plugins: [{name: static, type: "costmap_2d::StaticLayer"}, {name: inflation, type: "costmap_2d::InflationLayer"}]
+        inflation: {inflation_radius: 0.6, cost_scaling_factor: 3.0}
+    </rosparam>
+    <param name="IGOLocalPlannerROS/xy_goal_tolerance" value="$(arg xy_tolerance)"/>
+    <param name="IGOLocalPlannerROS/yaw_goal_tolerance" value="$(arg yaw_tolerance)"/>
+    <param name="local_costmap/width" value="$(arg local_window)"/>
+    <param name="local_costmap/height" value="$(arg local_window)"/>
+    <param if="$(eval arg('replay_fixture') != '')" name="global_costmap/update_frequency" value="5.0"/>
+    <param if="$(eval arg('replay_fixture') != '')" name="local_costmap/update_frequency" value="20.0"/>
+    <param if="$(eval arg('replay_fixture') != '')" name="global_costmap/inflation/inflation_radius" value="0.8"/>
+    <param if="$(eval arg('replay_fixture') != '')" name="global_costmap/inflation/cost_scaling_factor" value="3.0"/>
+    <param if="$(eval arg('replay_fixture') != '')" name="local_costmap/inflation/inflation_radius" value="0.8"/>
+    <param if="$(eval arg('replay_fixture') != '')" name="local_costmap/inflation/cost_scaling_factor" value="3.0"/>
+  </node>
+</launch>

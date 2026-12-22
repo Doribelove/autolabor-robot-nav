@@ -1,0 +1,113 @@
+IGOLocalPlannerROS:
+  # 2026-11-14: operator requested 60% of the previous velocity/acceleration profile.
+  # Chassis previously reports max speed 1.63284 m/s and max wheel angle 28 deg.
+  max_vel_x: 0.96
+  max_vel_x_backwards: 0.48
+  max_vel_theta: 0.84
+  acc_lim_x: 1.2
+  acc_lim_theta: 0.6
+  max_global_plan_lookahead_dist: 8.0
+  samples: 48
+  # Three CPU threads; same candidates and deterministic sample-order reduction.
+  worker_threads: 3
+  iterations: 4
+  knots: 10
+  horizon: 4.0
+  mean_rate: 0.65
+  variance_rate: 0.25
+  elite_fraction: 0.25
+  path_weight: 5.0
+  heading_weight: 1.0
+  obstacle_weight: 5.0
+  progress_weight: 5.0
+  # M2 supervised stopping trials, 2026-11-09. Separate from start acceleration.
+  decel_lim_x: 0.18
+  stopping_delay: 1.2
+  # 2026-11-11: response hypotheses checked against recorded inputs and
+  # independent delayed-vehicle simulations; awaiting a new real-vehicle test.
+  command_delay: 0.15
+  speed_time_constant: 0.5
+  steering_time_constant: 0.2
+  yaw_response: 0.75
+  speed_deadband: 0.12
+  # 11 Nov recording: sustained ~0.13 m/s requests produced zero wheel speed.
+  # Search over effective drive requests; preserve actual low-speed prediction.
+  # The emitted command retains acceleration/steering limits and can be zero.
+  drive_speed_floor: 0.22
+  velocity_resolution: 0.00618501054
+  max_steering_rate: 0.6
+  steering_change_weight: 0.5
+  steering_topic: /m2_driver/wheel_angle
+  # M2 parameter service: wheelbase 0.65 m, steering limit 28 deg.
+  # 1.23 m requests at most 27.85 deg; angular speed remains bounded separately.
+  min_turning_radius: 1.23
+  xy_goal_tolerance: 0.5
+  yaw_goal_tolerance: 0.3
+  cusp_xy_tolerance: 0.2
+  cusp_yaw_tolerance: 0.15
+  allow_init_with_backwards_motion: true
+  treat_unknown_as_obstacle: true
+
+# 2026-11-14: reduce far-range noise at the current 0.96 m/s speed cap.
+# Local scan/marking/clearing 7 m; retain a 24 m rolling window.
+local_costmap:
+  width: 24.0
+  height: 24.0
+  update_frequency: 20.0
+  obstacle_range: 7.0
+  raytrace_range: 7.0
+  inflater_layer:
+    inflation_radius: 0.4
+    cost_scaling_factor: 3.0
+  obstacles_layer:
+    observation_sources: scan scan_clearing
+    obstacle_range: 7.0
+    raytrace_range: 7.0
+    scan:
+      marking: true
+      clearing: false
+      inf_is_valid: false
+      obstacle_range: 7.0
+      raytrace_range: 7.0
+    scan_clearing:
+      sensor_frame: base_link
+      data_type: LaserScan
+      topic: /scan
+      marking: false
+      clearing: true
+      inf_is_valid: true
+      obstacle_range: 7.0
+      raytrace_range: 7.0
+      min_obstacle_height: -50.0
+      max_obstacle_height: 50.0
+
+# Preserve the measured padded footprint; reduce only the soft inflation halo.
+# Obstacle refresh was 1 Hz although the selected global planner ran at 2 Hz.
+global_costmap:
+  update_frequency: 5.0
+  obstacle_range: 7.0
+  raytrace_range: 7.0
+  obstacles_layer:
+    observation_sources: scan scan_clearing
+    obstacle_range: 7.0
+    raytrace_range: 7.0
+    scan:
+      marking: true
+      clearing: false
+      inf_is_valid: false
+      obstacle_range: 7.0
+      raytrace_range: 7.0
+    scan_clearing:
+      sensor_frame: base_link
+      data_type: LaserScan
+      topic: /scan
+      marking: false
+      clearing: true
+      inf_is_valid: true
+      obstacle_range: 7.0
+      raytrace_range: 7.0
+      min_obstacle_height: -50.0
+      max_obstacle_height: 50.0
+  inflater_layer:
+    inflation_radius: 0.4
+    cost_scaling_factor: 3.0

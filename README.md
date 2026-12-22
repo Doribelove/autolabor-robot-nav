@@ -9,6 +9,10 @@ TEB 局部规划、垃圾检测与深度定位连接到同一套 ROS Noetic 任�
 [在线作品集](https://doribelove.github.io/projects/#autolabor) ·
 [双机架构](docs/ARCHITECTURE.md)
 
+**双机工作区备份（2026-12-22）**  [9 月稳定版](versions/robot_j6m_ws_navigation_20260907/) · [11 月综合版](versions/robot_j6m_ws_conbine/) · [版本对照、下载及校验说明](versions/README.md)
+
+两套工作区独立保存在 `versions/` 下，包含现场未提交的源码修改。原分支根目录的工程和下方项目展示继续保留。
+
 ![Autolabor M2 整车与已安装的刷扫收集机构](docs/media/autolabor-robot.jpg)
 
 2026 年 9 月竞赛材料展示了室内外导航、机场覆盖与刷扫收集功能。

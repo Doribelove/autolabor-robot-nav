@@ -1,0 +1,17 @@
+# /scan is already height-filtered in base_link before planar projection.
+# Its projected z=0 becomes the vehicle's elevation in map/camera_init. Do not
+# apply the old world-z [-1, 3] slab to these otherwise valid 2-D observations.
+# Use the stock ObstacleLayer's finite height range (dynamic max is 50 m).
+# Physical ground/ceiling filtering stays in scan_mid360_avoidance.launch.
+local_costmap:
+  obstacles_layer:
+    max_obstacle_height: 50.0
+    scan:
+      min_obstacle_height: -50.0
+      max_obstacle_height: 50.0
+global_costmap:
+  obstacles_layer:
+    max_obstacle_height: 50.0
+    scan:
+      min_obstacle_height: -50.0
+      max_obstacle_height: 50.0
