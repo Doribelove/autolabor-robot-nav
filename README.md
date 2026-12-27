@@ -122,7 +122,7 @@ cd /home/robot/robot_ws
 ./scripts/bringup.sh fast_lio
 ```
 
-`bringup.sh` 支持 3 种导航模式。
+`bringup.sh` 支持 4 种导航模式。未连接 GNSS 接收机时，请使用 `fast_lio_indoor`。
 
 ### 与海康相机同时使用
 
@@ -194,7 +194,21 @@ TEB 的实际速度反馈使用底盘 `/odom`；FAST_LIO 的 `/Odometry` 仅用�
 FAST_LIO_GPS_YAW_OFFSET_DEG=10 ./scripts/bringup.sh fast_lio
 ```
 
-### 3. GPS 定位导航
+### 3. FAST_LIO 室内导航（无 GNSS）
+
+`fast_lio` 和 `fast_lio_gps` 都会打开 GPS 串口并等待 `/gps/fix`。
+室内模式跳过这两步，仍需 CAN 底盘和 MID360 的点云、IMU 数据。
+
+```bash
+# 第二个参数可选，示例将前进速度上限设为 0.5 m/s
+./scripts/bringup.sh fast_lio_indoor 0.5
+```
+
+室内模式不启动经纬度目标转换节点。使用 RViz 的 `2D Nav Goal` 时，将
+`Fixed Frame` 设为 `camera_init`。发目标前，可在已加载工作空间环境的另一终端
+运行 `rostopic info /move_base_simple/goal`，确认订阅者中有 `/move_base`。
+
+### 4. GPS 定位导航
 
 ```bash
 ./scripts/bringup.sh gps
@@ -925,7 +939,11 @@ cd /home/robot/robot_ws
 - GPS 模式默认检查三段速度链路：`/cmd_vel_navigation` 从 `/move_base` 到
   `/gps_goal_speed_limiter`，`/cmd_vel_gps` 与 `/cmd_vel_fod` 分别进入
   `/fod_navigation_mode`，最后仅由该仲裁器发布 `/cmd_vel` 到 `/m2_driver`。
-  FAST_LIO 模式仍是 `/move_base -> /cmd_vel -> /m2_driver`。
+- `fast_lio_indoor` 默认也启用 FOD 仲裁，速度链路为
+  `/move_base -> /cmd_vel_gps -> /fod_navigation_mode -> /cmd_vel -> /m2_driver`。
+  这里的 `/cmd_vel_gps` 是导航速度话题，无需 GNSS 输入。
+- `fast_lio`、`fast_lio_gps` 及关闭 FOD 仲裁的室内模式直接使用
+  `/move_base -> /cmd_vel -> /m2_driver`。
 
 常用手动检查命令：
 
